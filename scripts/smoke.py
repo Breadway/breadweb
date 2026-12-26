@@ -24,10 +24,10 @@ SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
 LEFT_EDGE, TOP_EDGE = 248, 8
 CTRL, SHIFT, ALT = 29, 42, 56
 MASKS = {CTRL: 4, SHIFT: 1, ALT: 8}
-KEYS = {"down": 108, "enter": 28, "backspace": 14, "end": 107, "tab": 15, "esc": 1, " ": 57, "/": 53, "=": 13, "f11": 87}
+KEYS = {"down": 108, "enter": 28, "backspace": 14, "end": 107, "tab": 15, "esc": 1, " ": 57, "/": 53, "=": 13, "f11": 87, ".": 52}
 for row, first in (("1234567890", 2), ("qwertyuiop", 16), ("asdfghjkl;", 30), ("zxcvbnm", 44)):
     KEYS.update({c: first + i for i, c in enumerate(row)})
-LEFT = 272
+LEFT, RIGHT = 272, 273
 
 
 class Input:
@@ -123,17 +123,22 @@ class Input:
 
     def type(self, text):
         for c in text:
-            self.tap(";", SHIFT) if c == ":" else self.tap(c)
+            if c == ":":
+                self.tap(";", SHIFT)
+            elif c.isupper():
+                self.tap(c.lower(), SHIFT)
+            else:
+                self.tap(c)
 
     def move(self, x, y):
         self.send(self.pointer, 1, struct.pack("IIIII", self.now(), x, y, 1920, 1200))
         self.send(self.pointer, 4, b"")
         time.sleep(0.05)
 
-    def click(self, x, y):
+    def click(self, x, y, button=272):
         self.move(x, y)
         for down in (1, 0):
-            self.send(self.pointer, 2, struct.pack("III", self.now(), LEFT, down))
+            self.send(self.pointer, 2, struct.pack("III", self.now(), button, down))
             self.send(self.pointer, 4, b"")
             time.sleep(0.05)
 
@@ -198,12 +203,35 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(f"<title>{'let in' if allowed else 'kept out'}</title>".encode())
             return
+        if self.path in ("/loaf.txt", "/slow.bin"):
+            size = 11 if self.path == "/loaf.txt" else 50_000_000
+            self.send_response(200)
+            self.send_header("Content-Disposition", 'attachment; filename="' + ("../../" if size > 11 else "") + self.path[1:] + '"')
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            try:
+                if size == 11:
+                    self.wfile.write(b"fresh bread")
+                else:
+                    for _ in range(100):
+                        self.wfile.write(b"x" * 100_000)
+                        time.sleep(0.1)
+            except OSError:
+                pass
+            return
         self.send_response(200)
         if self.path == "/set":
             self.send_header("Set-Cookie", "bread=1; Max-Age=9999")
         self.send_header("Content-Type", "text/html")
         self.end_headers()
         pages = {
+            "/upload": """<title>upload</title><body style="margin:0">
+                <input type=file id=f style="position:absolute;left:0;top:0;width:300px;height:100px">
+                <script>f.onchange = async () => document.title = `sent ${f.files[0].name} ${await f.files[0].text()}`</script>""",
+            "/menu": """<title>menu</title><body style="margin:0">
+                <a href="/linked" style="position:absolute;left:0;top:0;width:300px;height:100px;background:#eee">link</a>
+                <input id=i value="crumbs" style="position:absolute;left:0;top:200px;width:300px;height:100px">
+                <script>i.oninput = () => document.title = 'typed ' + i.value</script>""",
             "/size": """<title>s</title><body style="margin:0">loaf crumb loaf crust loaf
                 <button style="position:absolute;left:0;top:200px;width:300px;height:200px"
                     onclick="document.documentElement.requestFullscreen()">whole</button>
@@ -300,6 +328,80 @@ def basics():
     pointer.tap("f11")
     time.sleep(1)
     check("and undoes it", width() == normal, width())
+
+
+def files():
+    """The right-click menu, and files that come and go."""
+    downloads = os.environ["HOME"] + "/Downloads"
+    visit("menu")
+    expect("a page to right-click", r"^menu")
+    pointer.click(*at(150, 50), RIGHT)
+    time.sleep(0.5)
+    shot("menu-link")
+    pointer.tap("down")
+    pointer.tap("enter")
+    expect("a link opens from its menu", r"/linked")
+    pointer.tap("w", CTRL)
+    expect("back to the menus", r"^menu")
+    pointer.click(*at(150, 250))
+    pointer.click(*at(150, 250), RIGHT)
+    time.sleep(0.5)
+    shot("menu-field")
+    pointer.tap("esc")
+    pointer.tap("a", CTRL)
+    pointer.click(*at(20, 250), RIGHT)
+    time.sleep(0.5)
+    for _ in range(9):
+        pointer.tap("down")
+    shot("menu-selected")
+    pointer.tap("esc")
+    pointer.type("rye")
+    expect("Escape closes a menu, and typing goes to the page", r"^typed .*rye")
+
+    visit("loaf.txt")
+    path = downloads + "/loaf.txt"
+    until(lambda: os.path.exists(path))
+    check("a file is saved where it belongs", os.path.exists(path) and open(path).read() == "fresh bread",
+          os.listdir(downloads) if os.path.isdir(downloads) else "no folder")
+    visit("loaf.txt")
+    until(lambda: os.path.exists(downloads + "/loaf (1).txt"))
+    check("another does not replace it", os.path.exists(downloads + "/loaf (1).txt"), os.listdir(downloads))
+    check("nothing is put outside the folder", not os.path.exists(os.path.dirname(os.environ["HOME"]) + "/loaf.txt"))
+    visit("slow.bin")
+    time.sleep(2)
+    shot("saving")
+    # The cross of the newest file, which is the top one of three.
+    pointer.click(222, 1015)
+    time.sleep(1.5)
+    shot("stopped")
+    check("a file can be stopped", not any("slow" in name for name in os.listdir(downloads)), os.listdir(downloads))
+
+    given = os.environ["HOME"] + "/dough.txt"
+    with open(given, "w") as out:
+        out.write("rising")
+    visit("upload")
+    expect("a page that takes a file", r"^upload")
+    pointer.click(*at(50, 50))
+    time.sleep(3)
+    # The chooser can wake other programs, which take the keyboard.
+    sway('[title="Choose what to send"] focus')
+    time.sleep(0.5)
+    shot("chooser")
+    pointer.type(given)
+    time.sleep(0.7)
+    pointer.tap("enter")
+    time.sleep(0.5)
+    shot("chosen")
+    expect("a file is sent through the desktop's chooser", r"^sent dough.txt rising", 6)
+    # Whatever the chooser woke must not get the keys of the next tests.
+    sway('[title="Breadweb$"] focus')
+    time.sleep(0.5)
+
+
+def until(test, seconds=6):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and not test():
+        time.sleep(0.1)
 
 
 def page_processes():
@@ -534,6 +636,7 @@ try:
     app = start(f"http://localhost:{port}/get")
     expect("a page opens for the questions", r"/get", 15)
     basics()
+    files()
     questions()
     stop(app)
 
