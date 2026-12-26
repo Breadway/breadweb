@@ -12,6 +12,9 @@ export struct TabItem {
     loading: bool,
     // Not opened since breadweb started.
     asleep: bool,
+    // Just added, or on its way out.
+    fresh: bool,
+    leaving: bool,
 }
 
 export struct SpaceItem {
@@ -19,6 +22,7 @@ export struct SpaceItem {
     name: string,
     icon: string,
     active: bool,
+    fresh: bool,
 }
 
 export struct Hit {
@@ -31,57 +35,113 @@ component TabRow inherits Rectangle {
     in property <TabItem> tab;
     callback show;
     callback close;
-    height: 36px;
-    border-radius: Theme.radius-control;
-    background: tab.active ? Theme.raise2 : touch.has-hover || cross.has-hover ? Theme.raise : transparent;
+    property <bool> here;
+    property <float> amount: here && !tab.leaving ? 1 : 0;
+    animate amount { duration: Theme.motion; easing: ease-out-quint; }
+    // Reading the amount first makes it start from 0.
+    init => {
+        if (!root.tab.fresh || root.amount < 1) {
+            root.here = true;
+        }
+    }
+    height: 38px * amount;
+    opacity: amount;
+    clip: amount < 1;
     accessible-role: AccessibleRole.tab;
     accessible-label: tab.title;
     accessible-item-selected: tab.active;
     accessible-action-default => { root.show(); }
 
-    touch := TouchArea {
-        mouse-cursor: MouseCursor.pointer;
-        clicked => { root.show(); }
-        pointer-event(event) => {
-            if (event.kind == PointerEventKind.up && event.button == PointerEventButton.middle) {
-                root.close();
+    Rectangle {
+        x: (root.amount - 1) * 24px;
+        y: 0;
+        height: 36px;
+        border-radius: Theme.radius-control;
+        background: !root.tab.active && (touch.has-hover || cross.has-hover) ? Theme.raise : Theme.raise.with-alpha(0%);
+        animate background { duration: Theme.fade; }
+
+        touch := TouchArea {
+            enabled: !root.tab.leaving;
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.show(); }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.up && event.button == PointerEventButton.middle) {
+                    root.close();
+                }
+            }
+        }
+        Rectangle {
+            x: Theme.space-base;
+            width: 20px;
+            height: 20px;
+            border-radius: 6px;
+            background: root.tab.loading ? Theme.button-hover.with-alpha(0%) : Theme.button-hover;
+            animate background { duration: Theme.fade; }
+            Words {
+                text: root.tab.letter;
+                font-size: root.tab.loading ? 9px : Theme.text-note;
+            }
+            if root.tab.loading: Path {
+                width: 18px;
+                height: 18px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: "M12 2a10 10 0 0 1 10 10";
+                stroke: Theme.accent;
+                stroke-width: 2px;
+                stroke-line-cap: round;
+                transform-rotation: Theme.motion == 0ms ? 0deg : 360deg * mod(animation-tick(), 900ms) / 900ms;
+            }
+        }
+        Words {
+            x: 36px;
+            width: parent.width - 36px - (cross.visible ? 32px : Theme.space-base);
+            text: root.tab.title;
+            overflow: elide;
+            color: root.tab.asleep ? Theme.mute : Theme.fg;
+            animate color { duration: Theme.motion; }
+        }
+        cross := TouchArea {
+            x: parent.width - 30px;
+            width: 26px;
+            height: 26px;
+            enabled: !root.tab.leaving;
+            visible: root.tab.active || touch.has-hover || self.has-hover;
+            mouse-cursor: MouseCursor.pointer;
+            accessible-role: button;
+            accessible-label: "Close " + root.tab.title;
+            accessible-action-default => { root.close(); }
+            clicked => { root.close(); }
+            Glyph {
+                name: "x";
+                size: 12px;
+                tint: cross.has-hover ? Theme.fg : Theme.mute;
+                animate tint { duration: Theme.fade; }
             }
         }
     }
-    Rectangle {
-        x: Theme.space-base;
-        width: 20px;
-        height: 20px;
-        border-radius: 6px;
-        background: root.tab.loading ? Theme.accent : Theme.button-hover;
-        Words {
-            text: root.tab.letter;
-            font-size: Theme.text-note;
-            color: root.tab.loading ? Theme.on : Theme.fg;
+}
+
+component SpaceButton inherits Rectangle {
+    in property <SpaceItem> space;
+    callback clicked <=> button.clicked;
+    callback menu <=> button.menu;
+    property <bool> here;
+    property <float> amount: here ? 1 : 0;
+    animate amount { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
+    init => {
+        if (!root.space.fresh || root.amount < 1) {
+            root.here = true;
         }
     }
-    Words {
-        x: 36px;
-        width: parent.width - 36px - (cross.visible ? 32px : Theme.space-base);
-        text: root.tab.title;
-        overflow: elide;
-        color: root.tab.asleep ? Theme.mute : Theme.fg;
-    }
-    cross := TouchArea {
-        x: parent.width - 30px;
-        width: 26px;
-        height: 26px;
-        visible: root.tab.active || touch.has-hover || self.has-hover;
-        mouse-cursor: MouseCursor.pointer;
-        accessible-role: button;
-        accessible-label: "Close " + root.tab.title;
-        accessible-action-default => { root.close(); }
-        clicked => { root.close(); }
-        Glyph {
-            name: "x";
-            size: 12px;
-            tint: cross.has-hover ? Theme.fg : Theme.mute;
-        }
+    width: 32px;
+    height: 32px;
+    button := IconButton {
+        icon: root.space.icon;
+        label: root.space.name;
+        on: root.space.active;
+        bare: true;
+        glyph: 18px * root.amount;
     }
 }
 
@@ -107,6 +167,8 @@ export component MainWindow inherits Window {
     in property <length> popup-y;
     in property <length> popup-width;
     in property <length> popup-height;
+    // The page before this one, which it fades in over.
+    in property <image> old-page;
     out property <length> page-width: area.width;
     out property <length> page-height: area.height;
     callback page-resized();
@@ -122,6 +184,10 @@ export component MainWindow inherits Window {
     in property <string> space-name;
     in property <bool> space-own-logins;
     in property <bool> sidebar: true;
+    // Which row is shown, counting from the first pinned one, and which icon.
+    in property <int> active-row: -1;
+    in property <int> pinned-count;
+    in property <int> active-space;
     // True if it was a shortcut.
     callback shortcut(text: string, modifiers: KeyboardModifiers) -> bool;
     callback go-back();
@@ -137,6 +203,8 @@ export component MainWindow inherits Window {
 
     // The field for addresses and searches
     in property <bool> ask-open;
+    // Changes each time a panel opens, to give it the keyboard.
+    in property <int> panel-turn;
     in-out property <string> ask-text;
     in property <[Hit]> hits;
     in property <int> hit;
@@ -160,6 +228,47 @@ export component MainWindow inherits Window {
         keys.focus();
     }
 
+    // 1 while the sidebar is there, and between while it moves.
+    property <float> side: sidebar ? 1 : 0;
+    animate side { duration: Theme.motion; easing: ease-out-quint; }
+    property <float> ask-amount: ask-open ? 1 : 0;
+    animate ask-amount { duration: Theme.fade; easing: ease-out; }
+    property <float> editor-amount: editor-open ? 1 : 0;
+    animate editor-amount { duration: Theme.fade; easing: ease-out; }
+
+    // These start at once and then run down to 0.
+    property <bool> jump;
+    property <float> list-shift;
+    animate list-shift { duration: jump ? 0ms : Theme.motion; easing: ease-out-quint; }
+    property <float> page-shift;
+    animate page-shift { duration: jump ? 0ms : Theme.motion; easing: ease-out-quint; }
+    property <float> page-veil;
+    animate page-veil { duration: jump ? 0ms : Theme.fade; easing: ease-out; }
+
+    // Tabs of another space come in from this side: -1 is the left.
+    public function turn-list(from: float) {
+        root.jump = true;
+        root.list-shift = from;
+        // Reading it makes the next change start from there.
+        if (root.list-shift == from) {
+            root.jump = false;
+        }
+        root.jump = false;
+        root.list-shift = 0;
+    }
+
+    public function turn-page(from: float) {
+        root.jump = true;
+        root.page-shift = from;
+        root.page-veil = 1;
+        if (root.page-shift == from && root.page-veil == 1) {
+            root.jump = false;
+        }
+        root.jump = false;
+        root.page-shift = 0;
+        root.page-veil = 0;
+    }
+
     forward-focus: keys;
 
     FocusScope {
@@ -167,9 +276,11 @@ export component MainWindow inherits Window {
             root.shortcut(event.text, event.modifiers) ? accept : reject
         }
 
-        HorizontalLayout {
-            if root.sidebar: Rectangle {
+        Rectangle {
+            if root.sidebar || root.side > 0: Rectangle {
+                x: (root.side - 1) * 240px;
                 width: 240px;
+                opacity: root.side;
                 VerticalLayout {
                     padding: Theme.space-base;
                     padding-right: 0px;
@@ -180,13 +291,14 @@ export component MainWindow inherits Window {
                         alignment: start;
                         IconButton { icon: "back"; label: "Back"; enabled: root.can-go-back; clicked => { root.go-back(); } }
                         IconButton { icon: "forward"; label: "Forward"; enabled: root.can-go-forward; clicked => { root.go-forward(); } }
-                        IconButton { icon: "reload"; label: "Reload"; enabled: root.has-page; clicked => { root.reload(); } }
+                        IconButton { property <int> turns; icon: "reload"; label: "Reload"; enabled: root.has-page; turn: turns * 360deg; clicked => { self.turns += 1; root.reload(); } }
                     }
 
                     Rectangle {
                         height: Theme.size-button;
                         border-radius: Theme.radius-control;
                         background: address.has-hover ? Theme.raise2 : Theme.raise;
+                        animate background { duration: Theme.fade; }
                         accessible-role: button;
                         accessible-label: "Address: " + root.page-address;
                         accessible-action-default => { root.edit-address(); }
@@ -221,38 +333,58 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Flickable {
+                    list := Flickable {
                         vertical-stretch: 1;
                         content-height: rows.preferred-height;
-                        rows := VerticalLayout {
-                            alignment: start;
-                            spacing: 2px;
-                            for tab in root.pinned: TabRow {
-                                tab: tab;
-                                show => { root.show-tab(tab.id); }
-                                close => { root.close-tab(tab.id); }
-                            }
-                            if root.pinned.length > 0: Rectangle {
-                                height: 9px;
-                                Rectangle { height: 1px; background: Theme.line-rest; }
-                            }
-                            for tab in root.tabs: TabRow {
-                                tab: tab;
-                                show => { root.show-tab(tab.id); }
-                                close => { root.close-tab(tab.id); }
-                            }
+                        Rectangle {
+                            x: root.list-shift * 60px;
+                            y: 0;
+                            width: list.width;
+                            height: rows.preferred-height;
+                            opacity: 1 - abs(root.list-shift);
+
+                            // Slides to the tab that is shown.
                             Rectangle {
+                                y: max(root.active-row, 0) * 38px + (root.pinned-count > 0 && root.active-row >= root.pinned-count ? 11px : 0px);
                                 height: 36px;
                                 border-radius: Theme.radius-control;
-                                background: add.has-hover ? Theme.raise : transparent;
-                                accessible-role: button;
-                                accessible-label: "New tab";
-                                accessible-action-default => { root.new-tab(); }
-                                Glyph { x: 10px; name: "plus"; tint: Theme.mute; }
-                                Words { x: 36px; text: "New tab"; color: Theme.mute; }
-                                add := TouchArea {
-                                    mouse-cursor: MouseCursor.pointer;
-                                    clicked => { root.new-tab(); }
+                                background: Theme.raise2;
+                                opacity: root.active-row < 0 ? 0 : 1;
+                                animate y { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
+                                animate opacity { duration: Theme.fade; }
+                            }
+                            rows := VerticalLayout {
+                                alignment: start;
+                                for tab in root.pinned: TabRow {
+                                    tab: tab;
+                                    show => { root.show-tab(tab.id); }
+                                    close => { root.close-tab(tab.id); }
+                                }
+                                Rectangle {
+                                    height: root.pinned-count > 0 ? 11px : 0px;
+                                    animate height { duration: Theme.motion; easing: ease-out-quint; }
+                                    clip: true;
+                                    Rectangle { y: 4px; height: 1px; background: Theme.line-rest; }
+                                }
+                                for tab in root.tabs: TabRow {
+                                    tab: tab;
+                                    show => { root.show-tab(tab.id); }
+                                    close => { root.close-tab(tab.id); }
+                                }
+                                Rectangle {
+                                    height: 36px;
+                                    border-radius: Theme.radius-control;
+                                    background: add.has-hover ? Theme.raise : Theme.raise.with-alpha(0%);
+                                    animate background { duration: Theme.fade; }
+                                    accessible-role: button;
+                                    accessible-label: "New tab";
+                                    accessible-action-default => { root.new-tab(); }
+                                    Glyph { x: 10px; name: "plus"; tint: Theme.mute; }
+                                    Words { x: 36px; text: "New tab"; color: Theme.mute; }
+                                    add := TouchArea {
+                                        mouse-cursor: MouseCursor.pointer;
+                                        clicked => { root.new-tab(); }
+                                    }
                                 }
                             }
                         }
@@ -263,11 +395,20 @@ export component MainWindow inherits Window {
                         alignment: space-between;
                         HorizontalLayout {
                             spacing: Theme.space-tight;
-                            for space in root.spaces: IconButton {
-                                icon: space.icon;
-                                label: space.name;
-                                on: space.active;
-                                glyph: 18px;
+                            // Slides to the space that is shown, and takes no room.
+                            Rectangle {
+                                width: 0px;
+                                Rectangle {
+                                    x: Theme.space-tight + root.active-space * 36px;
+                                    width: 32px;
+                                    height: 32px;
+                                    border-radius: Theme.radius-chip;
+                                    background: Theme.raise2;
+                                    animate x { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
+                                }
+                            }
+                            for space in root.spaces: SpaceButton {
+                                space: space;
                                 clicked => { root.show-space(space.id); }
                                 menu => { root.edit-space(space.id); }
                             }
@@ -277,9 +418,14 @@ export component MainWindow inherits Window {
                 }
             }
 
-            VerticalLayout {
-                padding: root.sidebar ? Theme.space-base : 0px;
-                horizontal-stretch: 1;
+            // The page takes its new size at once and only its place moves, so
+            // that sites are not laid out again for every frame.
+            Rectangle {
+                property <length> inset: root.sidebar ? Theme.space-base : 0px;
+                x: 240px * root.side + Theme.space-base * root.side;
+                y: Theme.space-base * root.side;
+                width: parent.width - (root.sidebar ? 240px : 0px) - 2 * inset;
+                height: parent.height - 2 * inset;
 
                 keys := FocusScope {
                     key-pressed(event) => {
@@ -295,7 +441,7 @@ export component MainWindow inherits Window {
 
                     area := Rectangle {
                         clip: true;
-                        border-radius: root.sidebar ? Theme.radius-control : 0px;
+                        border-radius: Theme.radius-control * root.side;
                         background: Theme.raise;
                         changed width => { root.page-resized(); }
                         changed height => { root.page-resized(); }
@@ -304,7 +450,17 @@ export component MainWindow inherits Window {
                             text: "Ctrl+T opens a page";
                             color: Theme.mute;
                         }
+                        if root.page-veil > 0: Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.old-page;
+                            image-fit: fill;
+                            // Stays under the new page, unless that has nothing to show yet.
+                            opacity: root.has-page && root.page.width > 0 ? 1 : root.page-veil;
+                        }
                         if root.has-page: Image {
+                            x: root.page-shift * 60px;
+                            opacity: 1 - root.page-veil;
                             width: 100%;
                             height: 100%;
                             source: root.page;
@@ -348,20 +504,36 @@ export component MainWindow inherits Window {
             }
         }
 
-        if root.ask-open: Rectangle {
+        if root.ask-open || root.ask-amount > 0: Rectangle {
+            property <int> turn: root.panel-turn;
             background: Theme.shade;
+            opacity: root.ask-amount;
             init => { ask.take-focus(); }
-            TouchArea { clicked => { root.ask-closed(); } }
+            changed turn => { if (root.ask-open) { ask.take-focus(); } }
+            TouchArea { enabled: root.ask-open; clicked => { root.ask-closed(); } }
             Rectangle {
-                y: parent.height * 22%;
+                y: parent.height * 22% - (1 - root.ask-amount) * 16px;
                 width: min(640px, parent.width - 48px);
-                height: list.preferred-height;
+                height: 2 * Theme.space-wider + Theme.size-field + root.hits.length * 44px;
+                animate height { duration: Theme.fade; easing: ease-out; }
+                clip: true;
                 border-radius: Theme.radius-panel;
                 background: Theme.bg;
                 border-width: 1px;
                 border-color: Theme.line-rest;
                 TouchArea { }
-                list := VerticalLayout {
+                if root.hits.length > 0: Rectangle {
+                    x: Theme.space-wider;
+                    y: Theme.space-wider + Theme.size-field + 2px + root.hit * 44px;
+                    width: parent.width - 2 * Theme.space-wider;
+                    height: Theme.size-row;
+                    border-radius: Theme.radius-row;
+                    background: Theme.raise2;
+                    animate y { duration: Theme.fade; easing: ease-out; }
+                }
+                VerticalLayout {
+                    y: 0;
+                    height: self.preferred-height;
                     padding: Theme.space-wider;
                     spacing: 2px;
                     ask := Field {
@@ -375,7 +547,7 @@ export component MainWindow inherits Window {
                     for hit[i] in root.hits: Rectangle {
                         height: Theme.size-row;
                         border-radius: Theme.radius-row;
-                        background: i == root.hit ? Theme.raise2 : over.has-hover ? Theme.raise : transparent;
+                        background: i != root.hit && over.has-hover ? Theme.raise : transparent;
                         accessible-role: button;
                         accessible-label: hit.title;
                         accessible-action-default => { root.ask-chosen(i); }
@@ -396,12 +568,21 @@ export component MainWindow inherits Window {
             }
         }
 
-        if root.editor-open: Rectangle {
+        if root.editor-open || root.editor-amount > 0: Rectangle {
             property <bool> sure;
+            property <int> turn: root.panel-turn;
             background: Theme.shade;
+            opacity: root.editor-amount;
             init => { name.take-focus(); }
-            TouchArea { clicked => { root.editor-closed(); } }
+            changed turn => {
+                if (root.editor-open) {
+                    sure = false;
+                    name.take-focus();
+                }
+            }
+            TouchArea { enabled: root.editor-open; clicked => { root.editor-closed(); } }
             Rectangle {
+                y: (parent.height - self.height) / 2 - (1 - root.editor-amount) * 16px;
                 width: 380px;
                 height: form.preferred-height;
                 border-radius: Theme.radius-panel;

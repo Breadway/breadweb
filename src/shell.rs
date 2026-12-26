@@ -15,7 +15,7 @@ use cef::{RequestContext, RequestContextSettings, request_context_create_context
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, platform::Key};
 
 use crate::{
-    Hit, Icons, MainWindow, SpaceItem, TabItem,
+    Hit, Icons, MainWindow, SpaceItem, TabItem, Theme,
     gpu::Gpu,
     state::{Id, State},
     web::{Event, Page},
@@ -47,6 +47,13 @@ pub struct Shell {
     /// The space that is being edited, if it is not a new one.
     editing: Cell<Option<Id>>,
     saving: Timer,
+    /// What the sidebar shows. Rows stay the same ones, so that they can move.
+    pinned: Rc<VecModel<TabItem>>,
+    tabs: Rc<VecModel<TabItem>>,
+    spaces: Rc<VecModel<SpaceItem>>,
+    /// The space whose tabs those are, and its place.
+    listed: Cell<Option<(Id, usize)>>,
+    sweeping: Timer,
 }
 
 impl Shell {
@@ -86,7 +93,15 @@ impl Shell {
             for_new_tab: Cell::default(),
             editing: Cell::default(),
             saving: Timer::default(),
+            pinned: Rc::default(),
+            tabs: Rc::default(),
+            spaces: Rc::default(),
+            listed: Cell::default(),
+            sweeping: Timer::default(),
         });
+        window.set_pinned(shell.pinned.clone().into());
+        window.set_tabs(shell.tabs.clone().into());
+        window.set_spaces(shell.spaces.clone().into());
         shell.connect(window);
         shell.refresh();
         Ok(shell)
@@ -156,7 +171,7 @@ impl Shell {
 
     /// Show the tab that should be, opening it if it has not been yet.
     fn show(self: &Rc<Self>) {
-        self.refresh();
+        let from = self.refresh();
         let Some(gpu) = self.gpu.get() else { return };
         let (tab, space) = {
             let state = self.state.borrow();
@@ -168,6 +183,11 @@ impl Shell {
         if self.shown.get() != id || self.page().is_none() {
             let before = self.page();
             self.shown.set(id);
+            let window = self.window.upgrade();
+            if let Some(window) = &window {
+                window.set_old_page(window.get_page());
+                window.set_page(Default::default());
+            }
             if let Some(page) = before {
                 page.hide();
             }
@@ -197,6 +217,9 @@ impl Shell {
                     page
                 });
                 page.show();
+            }
+            if let Some(window) = window {
+                window.invoke_turn_page(from);
             }
         }
         self.refresh();
@@ -422,6 +445,7 @@ impl Shell {
         if let Some(window) = self.window.upgrade() {
             window.set_ask_text(text.as_str().into());
             self.suggest(&text);
+            window.set_panel_turn(window.get_panel_turn().wrapping_add(1));
             window.set_ask_open(true);
         }
     }
@@ -502,6 +526,7 @@ impl Shell {
         window.set_editor_name(space.as_ref().map_or("", |s| s.name.as_str()).into());
         window.set_editor_icon(space.as_ref().map_or(unused, |s| s.icon.as_str().into()));
         window.set_editor_own_logins(space.is_some_and(|s| s.own_logins));
+        window.set_panel_turn(window.get_panel_turn().wrapping_add(1));
         window.set_editor_open(true);
     }
 
@@ -564,41 +589,94 @@ impl Shell {
         self.show();
     }
 
-    /// Draw what is known now, and keep it soon.
-    fn refresh(self: &Rc<Self>) {
+    /// Draw what is known now, and keep it soon. Returns the side that another
+    /// space comes in from, or 0.
+    fn refresh(self: &Rc<Self>) -> f32 {
         let Some(window) = self.window.upgrade() else {
-            return;
+            return 0.0;
         };
         let state = self.state.borrow();
         let pages = self.pages.borrow();
         let space = state.space();
-        let items = |pinned: bool| {
-            let tabs = space.tabs.iter().filter(|t| t.pinned == pinned);
-            let items: Vec<TabItem> = tabs
-                .map(|t| TabItem {
-                    id: t.id,
-                    title: name(&t.title, &t.url).into(),
-                    letter: letter(name(&t.title, &t.url)).into(),
-                    active: space.active == Some(t.id),
-                    loading: pages.get(&t.id).is_some_and(|p| p.loading()),
-                    asleep: !pages.contains_key(&t.id),
-                })
-                .collect();
-            ModelRc::new(VecModel::from(items))
+        let place = state.spaces.iter().position(|s| s.id == space.id);
+        let place = place.unwrap_or(0);
+        let before = self.listed.replace(Some((space.id, place)));
+        let same = before.is_some_and(|(id, _)| id == space.id);
+        let from = match before {
+            Some((_, old)) if !same => {
+                if place > old {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            _ => 0.0,
         };
-        window.set_pinned(items(true));
-        window.set_tabs(items(false));
-        let spaces: Vec<SpaceItem> = state
-            .spaces
-            .iter()
-            .map(|s| SpaceItem {
-                id: s.id,
-                name: s.name.as_str().into(),
-                icon: s.icon.as_str().into(),
-                active: s.id == space.id,
-            })
-            .collect();
-        window.set_spaces(ModelRc::new(VecModel::from(spaces)));
+        let mut leaving = false;
+        for (pinned, rows) in [(true, &self.pinned), (false, &self.tabs)] {
+            let tabs = space.tabs.iter().filter(|t| t.pinned == pinned);
+            let items = tabs.map(|t| TabItem {
+                id: t.id,
+                title: name(&t.title, &t.url).into(),
+                letter: letter(name(&t.title, &t.url)).into(),
+                active: space.active == Some(t.id),
+                loading: pages.get(&t.id).is_some_and(|p| p.loading()),
+                asleep: !pages.contains_key(&t.id),
+                fresh: false,
+                leaving: false,
+            });
+            if same {
+                leaving |= update_rows(rows, items.collect());
+            } else {
+                rows.set_vec(items.collect::<Vec<_>>());
+            }
+        }
+        if leaving {
+            let time = window.global::<Theme>().get_motion().max(0) as u64;
+            let rows = [self.pinned.clone(), self.tabs.clone()];
+            // Starts again for each one, so that none is cut short.
+            let time = Duration::from_millis(time + 20);
+            self.sweeping.start(TimerMode::SingleShot, time, move || {
+                for rows in &rows {
+                    for i in (0..rows.row_count()).rev() {
+                        if rows.row_data(i).is_some_and(|r| r.leaving) {
+                            rows.remove(i);
+                        }
+                    }
+                }
+            });
+        }
+        let order = space.order();
+        let row = order.iter().position(|t| Some(t.id) == space.active);
+        window.set_active_row(row.map_or(-1, |r| r as i32));
+        window.set_pinned_count(order.iter().filter(|t| t.pinned).count() as i32);
+
+        let known: Vec<Id> = self.spaces.iter().map(|s| s.id).collect();
+        let items = state.spaces.iter().map(|s| SpaceItem {
+            id: s.id,
+            name: s.name.as_str().into(),
+            icon: s.icon.as_str().into(),
+            active: s.id == space.id,
+            fresh: !known.is_empty() && !known.contains(&s.id),
+        });
+        let items: Vec<_> = items.collect();
+        // Spaces are only ever added at the end.
+        for i in (0..known.len()).rev() {
+            if !items.iter().any(|s| s.id == known[i]) {
+                self.spaces.remove(i);
+            }
+        }
+        for (i, item) in items.into_iter().enumerate() {
+            match self.spaces.row_data(i) {
+                None => self.spaces.push(item),
+                Some(old) if old != item => self.spaces.set_row_data(i, item),
+                Some(_) => {}
+            }
+        }
+        window.set_active_space(place as i32);
+        if from != 0.0 {
+            window.invoke_turn_list(from);
+        }
         window.set_space_name(space.name.as_str().into());
         window.set_space_own_logins(space.own_logins);
         let tab = space.active.and_then(|id| state.tab(id));
@@ -619,7 +697,49 @@ impl Shell {
                 eprintln!("breadweb: could not save the spaces: {error}");
             }
         });
+        from
     }
+}
+
+/// Make the rows these ones, touching only what differs. Rows that are not
+/// wanted are marked as leaving, and it returns whether any were just now.
+fn update_rows(rows: &VecModel<TabItem>, wanted: Vec<TabItem>) -> bool {
+    let mut leaving = false;
+    for (i, mut row) in rows.iter().enumerate() {
+        if !row.leaving && !wanted.iter().any(|w| w.id == row.id) {
+            row.leaving = true;
+            rows.set_row_data(i, row);
+            leaving = true;
+        }
+    }
+    let mut i = 0;
+    for mut item in wanted {
+        while rows.row_data(i).is_some_and(|r| r.leaving) {
+            i += 1;
+        }
+        match rows.row_data(i) {
+            Some(old) if old.id == item.id => {
+                item.fresh = old.fresh;
+                if old != item {
+                    rows.set_row_data(i, item);
+                }
+            }
+            _ => {
+                // It may have been further down.
+                let later = (i..rows.row_count()).find(|n| {
+                    rows.row_data(*n)
+                        .is_some_and(|r| r.id == item.id && !r.leaving)
+                });
+                item.fresh = later.is_none();
+                if let Some(later) = later {
+                    rows.remove(later);
+                }
+                rows.insert(i, item);
+            }
+        }
+        i += 1;
+    }
+    leaving
 }
 
 fn name<'a>(title: &'a str, url: &'a str) -> &'a str {
@@ -655,5 +775,43 @@ fn forget_removed_spaces(profile: &std::path::Path, state: &State) {
                 entry.path().display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(id: Id) -> TabItem {
+        TabItem {
+            id,
+            ..Default::default()
+        }
+    }
+
+    fn told(rows: &VecModel<TabItem>) -> Vec<(Id, bool, bool)> {
+        rows.iter().map(|r| (r.id, r.fresh, r.leaving)).collect()
+    }
+
+    #[test]
+    fn rows_come_and_go_beside_the_ones_that_stay() {
+        let rows = VecModel::from(vec![tab(1), tab(2), tab(3)]);
+        assert!(!update_rows(&rows, vec![tab(1), tab(4), tab(2), tab(3)]));
+        assert_eq!(told(&rows)[1], (4, true, false));
+        assert!(update_rows(&rows, vec![tab(1), tab(4), tab(3)]));
+        assert_eq!(told(&rows)[2], (2, false, true));
+        // One that comes back while its old row is still leaving.
+        assert!(!update_rows(&rows, vec![tab(1), tab(4), tab(2), tab(3)]));
+        let here: Vec<Id> = rows.iter().filter(|r| !r.leaving).map(|r| r.id).collect();
+        assert_eq!(here, [1, 4, 2, 3]);
+        assert_eq!(rows.row_count(), 5);
+    }
+
+    #[test]
+    fn a_row_that_moves_is_not_new() {
+        let rows = VecModel::from(vec![tab(1), tab(2), tab(3)]);
+        assert!(!update_rows(&rows, vec![tab(3), tab(1), tab(2)]));
+        let same = [(3, false, false), (1, false, false), (2, false, false)];
+        assert_eq!(told(&rows), same);
     }
 }

@@ -407,7 +407,12 @@ wrap_render_handler! {
                 Ok(picture) => {
                     *self.page.picture.borrow_mut() = picture.clone();
                     if self.page.shown.get() {
+                        let first = window.get_page().size().width == 0;
                         window.set_page(picture);
+                        if first {
+                            window.set_old_page(Default::default());
+                            window.invoke_turn_page(0.0);
+                        }
                         FRAMES.set(FRAMES.get() + 1);
                     }
                 }

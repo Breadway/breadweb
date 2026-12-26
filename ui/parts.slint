@@ -32,7 +32,11 @@ export component IconButton inherits Rectangle {
     width: 32px;
     height: 32px;
     border-radius: Theme.radius-chip;
-    background: on ? Theme.raise2 : touch.has-hover && enabled ? Theme.raise : transparent;
+    // Something else shows which one is on.
+    in property <bool> bare;
+    in property <angle> turn;
+    background: on && !bare ? Theme.raise2 : touch.has-hover && enabled ? Theme.raise : Theme.raise.with-alpha(0%);
+    animate background { duration: Theme.fade; }
     accessible-role: button;
     accessible-label: label;
     accessible-enabled: enabled;
@@ -41,6 +45,10 @@ export component IconButton inherits Rectangle {
         name: root.icon;
         size: root.glyph;
         tint: root.on ? Theme.accent : root.enabled ? Theme.fg : Theme.mute.with-alpha(40%);
+        transform-rotation: root.turn;
+        transform-scale: touch.pressed ? 0.8 : 1;
+        animate tint, transform-scale { duration: Theme.fade; easing: ease-out; }
+        animate transform-rotation { duration: Theme.motion * 2; easing: ease-out-quint; }
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -62,6 +70,7 @@ export component Button inherits Rectangle {
     height: Theme.size-button;
     border-radius: Theme.radius-control;
     background: alarm ? Theme.red : primary ? Theme.accent : touch.has-hover ? Theme.button-hover : Theme.raise2;
+    animate background { duration: Theme.fade; }
     accessible-role: button;
     accessible-label: text;
     accessible-action-default => { root.clicked(); }
@@ -99,6 +108,7 @@ export component Switch inherits Rectangle {
     height: 24px;
     border-radius: Theme.radius-row;
     background: on ? Theme.accent : Theme.raise2;
+    animate background { duration: Theme.fade; }
     accessible-role: switch;
     accessible-label: label;
     accessible-checked: on;
@@ -109,7 +119,7 @@ export component Switch inherits Rectangle {
         height: 18px;
         border-radius: Theme.radius-chip;
         background: root.on ? Theme.on : Theme.fg;
-        animate x { duration: 120ms; easing: ease-out; }
+        animate x { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
     }
     border-width: keys.has-focus ? 2px : 0px;
     border-color: Theme.fg;

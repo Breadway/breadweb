@@ -1,7 +1,14 @@
 //! The desktop's colours: Knead's inside Knead, and bread-theme's elsewhere.
 
-use std::{cell::Cell, path::PathBuf, time::SystemTime};
+use std::{
+    cell::Cell,
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
+use serde_json::Value;
 use slint::{Color, ComponentHandle};
 
 use crate::{MainWindow, Theme};
@@ -47,6 +54,55 @@ fn from_bread(text: &str) -> Option<Colours> {
         on: colour("on-accent")?,
         day: false,
     })
+}
+
+/// How long a spring takes to settle, in milliseconds, and whether it goes
+/// noticeably too far.
+fn motion(settings: &Value) -> Option<(i64, bool)> {
+    let spring = &settings["spring"];
+    if spring["instant"] == true {
+        return Some((0, false));
+    }
+    let stiffness = spring["stiffness"].as_f64()?.max(1.0);
+    let half = spring["damping"].as_f64()?.max(0.1) / 2.0;
+    let slowest = half - (half * half - stiffness).max(0.0).sqrt();
+    let bouncy = half / stiffness.sqrt() < 0.6;
+    Some(((4000.0 / slowest).clamp(80.0, 600.0) as i64, bouncy))
+}
+
+/// Move the way Knead does, now and whenever its settings change.
+pub fn follow_motion(window: &MainWindow) {
+    let Some(socket) = std::env::var_os("KNEAD_SOCKET") else {
+        return;
+    };
+    let weak = window.as_weak();
+    std::thread::spawn(move || {
+        let ask = |request: &str| {
+            let mut knead = UnixStream::connect(Path::new(&socket))?;
+            writeln!(knead, r#"{{"request":"{request}"}}"#)?;
+            Ok::<_, std::io::Error>(BufReader::new(knead).lines())
+        };
+        let use_it = |line: &str| {
+            let message: Value = serde_json::from_str(line).unwrap_or_default();
+            if let Some((time, bouncy)) = motion(&message["data"]) {
+                let _ = weak.upgrade_in_event_loop(move |window| {
+                    let theme = window.global::<Theme>();
+                    theme.set_motion(time);
+                    theme.set_bouncy(bouncy);
+                });
+            }
+        };
+        // Listen first, so that no change is missed.
+        let events = ask("subscribe");
+        if let Ok(Some(Ok(line))) = ask("settings").map(|mut lines| lines.next()) {
+            use_it(&line);
+        }
+        for line in events.into_iter().flatten().map_while(Result::ok) {
+            if line.starts_with(r#"{"event":"settings""#) {
+                use_it(&line);
+            }
+        }
+    });
 }
 
 pub struct Watch {
@@ -118,6 +174,19 @@ mod tests {
         let colours = from_bread(bread).unwrap();
         assert_eq!(colours.accent, Color::from_rgb_u8(0x33, 0x99, 0xa4));
         assert_eq!(colours.on, Color::from_rgb_u8(0x11, 0x11, 0x1b));
+    }
+
+    #[test]
+    fn motion_takes_as_long_as_the_spring() {
+        let time = |stiffness: f64, damping: f64, instant: bool| {
+            motion(&serde_json::json!({
+                "spring": { "stiffness": stiffness, "damping": damping, "instant": instant }
+            }))
+        };
+        assert_eq!(time(420.0, 32.0, false), Some((250, false)));
+        assert_eq!(time(380.0, 18.0, false), Some((444, true)));
+        assert_eq!(time(420.0, 32.0, true), Some((0, false)));
+        assert_eq!(motion(&Value::Null), None);
     }
 
     #[test]

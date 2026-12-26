@@ -229,6 +229,8 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    theme::follow_motion(&window);
+
     let shell = Shell::new(&window, profile)?;
     connect(&window, &shell);
     if let Some(url) = std::env::args().skip(1).find(|a| !a.starts_with('-')) {

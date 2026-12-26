@@ -14,6 +14,13 @@ export global Theme {
     out property <color> line-rest: accent.with-alpha(28%);
     out property <color> shade: #00000073;
 
+    // How long things take to move, from Knead's spring. 0 is no motion.
+    in-out property <duration> motion: 250ms;
+    // Whether they go a little too far and come back.
+    in-out property <bool> bouncy: false;
+    // For colours and fading.
+    out property <duration> fade: motion * 0.5;
+
     out property <string> font: "Varela Round";
     out property <length> text-note: 12px;
     out property <length> text-body: 13.5px;
