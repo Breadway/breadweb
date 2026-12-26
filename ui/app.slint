@@ -1,73 +1,478 @@
+import { Icons, Theme } from "theme.slint";
+import { Button, Field, Glyph, IconButton, Switch, Words } from "parts.slint";
+
+export { Icons, Theme }
+
+export struct TabItem {
+    id: int,
+    title: string,
+    // Stands in for the icon of the site.
+    letter: string,
+    active: bool,
+    loading: bool,
+    // Not opened since breadweb started.
+    asleep: bool,
+}
+
+export struct SpaceItem {
+    id: int,
+    name: string,
+    icon: string,
+    active: bool,
+}
+
+export struct Hit {
+    icon: string,
+    title: string,
+    note: string,
+}
+
+component TabRow inherits Rectangle {
+    in property <TabItem> tab;
+    callback show;
+    callback close;
+    height: 36px;
+    border-radius: Theme.radius-control;
+    background: tab.active ? Theme.raise2 : touch.has-hover || cross.has-hover ? Theme.raise : transparent;
+    accessible-role: AccessibleRole.tab;
+    accessible-label: tab.title;
+    accessible-item-selected: tab.active;
+    accessible-action-default => { root.show(); }
+
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.show(); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.up && event.button == PointerEventButton.middle) {
+                root.close();
+            }
+        }
+    }
+    Rectangle {
+        x: Theme.space-base;
+        width: 20px;
+        height: 20px;
+        border-radius: 6px;
+        background: root.tab.loading ? Theme.accent : Theme.button-hover;
+        Words {
+            text: root.tab.letter;
+            font-size: Theme.text-note;
+            color: root.tab.loading ? Theme.on : Theme.fg;
+        }
+    }
+    Words {
+        x: 36px;
+        width: parent.width - 36px - (cross.visible ? 32px : Theme.space-base);
+        text: root.tab.title;
+        overflow: elide;
+        color: root.tab.asleep ? Theme.mute : Theme.fg;
+    }
+    cross := TouchArea {
+        x: parent.width - 30px;
+        width: 26px;
+        height: 26px;
+        visible: root.tab.active || touch.has-hover || self.has-hover;
+        mouse-cursor: MouseCursor.pointer;
+        accessible-role: button;
+        accessible-label: "Close " + root.tab.title;
+        accessible-action-default => { root.close(); }
+        clicked => { root.close(); }
+        Glyph {
+            name: "x";
+            size: 12px;
+            tint: cross.has-hover ? Theme.fg : Theme.mute;
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: page-title == "" ? "Breadweb" : page-title + " - Breadweb";
     preferred-width: 1280px;
     preferred-height: 800px;
-    background: #0c0c0c;
+    background: Theme.bg;
+    default-font-family: Theme.font;
 
+    // The page
     in property <string> page-title;
+    in property <string> page-address;
     in property <image> page;
+    in property <bool> has-page;
+    in property <bool> can-go-back;
+    in property <bool> can-go-forward;
+    // 0 is an arrow. The others are numbered in web.rs.
+    in property <int> page-cursor;
     in property <image> popup;
     in property <bool> popup-open;
     in property <length> popup-x;
     in property <length> popup-y;
     in property <length> popup-width;
     in property <length> popup-height;
-
     out property <length> page-width: area.width;
     out property <length> page-height: area.height;
-
     callback page-resized();
     callback pointer(kind: PointerEventKind, button: PointerEventButton, x: length, y: length, modifiers: KeyboardModifiers);
     callback scrolled(x: length, y: length, dx: length, dy: length, modifiers: KeyboardModifiers);
     callback key(text: string, modifiers: KeyboardModifiers, pressed: bool);
     callback page-focused(focused: bool);
 
+    // Everything around it
+    in property <[TabItem]> pinned;
+    in property <[TabItem]> tabs;
+    in property <[SpaceItem]> spaces;
+    in property <string> space-name;
+    in property <bool> space-own-logins;
+    in property <bool> sidebar: true;
+    // True if it was a shortcut.
+    callback shortcut(text: string, modifiers: KeyboardModifiers) -> bool;
+    callback go-back();
+    callback go-forward();
+    callback reload();
+    callback show-tab(id: int);
+    callback close-tab(id: int);
+    callback new-tab();
+    callback edit-address();
+    callback show-space(id: int);
+    callback edit-space(id: int);
+    callback new-space();
+
+    // The field for addresses and searches
+    in property <bool> ask-open;
+    in-out property <string> ask-text;
+    in property <[Hit]> hits;
+    in property <int> hit;
+    callback ask-edited(text: string);
+    callback ask-chosen(index: int);
+    callback ask-closed();
+
+    // The panel for a space
+    in property <bool> editor-open;
+    in property <bool> editor-new;
+    in property <bool> editor-can-delete;
+    in-out property <string> editor-name;
+    in-out property <string> editor-icon;
+    in-out property <bool> editor-own-logins;
+    callback editor-icon-moved(by: int);
+    callback editor-saved();
+    callback editor-deleted();
+    callback editor-closed();
+
+    public function focus-page() {
+        keys.focus();
+    }
+
     forward-focus: keys;
 
-    keys := FocusScope {
-        key-pressed(event) => {
-            root.key(event.text, event.modifiers, true);
-            accept
+    FocusScope {
+        capture-key-pressed(event) => {
+            root.shortcut(event.text, event.modifiers) ? accept : reject
         }
-        key-released(event) => {
-            root.key(event.text, event.modifiers, false);
-            accept
-        }
-        focus-gained => { root.page-focused(true); }
-        focus-lost => { root.page-focused(false); }
 
-        area := Rectangle {
-            clip: true;
-            changed width => { root.page-resized(); }
-            changed height => { root.page-resized(); }
+        HorizontalLayout {
+            if root.sidebar: Rectangle {
+                width: 240px;
+                VerticalLayout {
+                    padding: Theme.space-base;
+                    padding-right: 0px;
+                    spacing: Theme.space-base;
 
-            Image {
-                width: 100%;
-                height: 100%;
-                source: root.page;
-                image-fit: fill;
-            }
-
-            // Dropdowns are drawn by CEF as a second picture.
-            if root.popup-open: Image {
-                x: root.popup-x;
-                y: root.popup-y;
-                width: root.popup-width;
-                height: root.popup-height;
-                source: root.popup;
-                image-fit: fill;
-            }
-
-            touch := TouchArea {
-                pointer-event(event) => {
-                    if (event.kind == PointerEventKind.down) {
-                        keys.focus();
+                    HorizontalLayout {
+                        spacing: Theme.space-tight;
+                        alignment: start;
+                        IconButton { icon: "back"; label: "Back"; enabled: root.can-go-back; clicked => { root.go-back(); } }
+                        IconButton { icon: "forward"; label: "Forward"; enabled: root.can-go-forward; clicked => { root.go-forward(); } }
+                        IconButton { icon: "reload"; label: "Reload"; enabled: root.has-page; clicked => { root.reload(); } }
                     }
-                    root.pointer(event.kind, event.button, self.mouse-x, self.mouse-y, event.modifiers);
+
+                    Rectangle {
+                        height: Theme.size-button;
+                        border-radius: Theme.radius-control;
+                        background: address.has-hover ? Theme.raise2 : Theme.raise;
+                        accessible-role: button;
+                        accessible-label: "Address: " + root.page-address;
+                        accessible-action-default => { root.edit-address(); }
+                        Words {
+                            x: Theme.space-wider;
+                            width: parent.width - 2 * Theme.space-wider;
+                            text: root.page-address == "" ? "Search or go to" : root.page-address;
+                            color: Theme.mute;
+                            overflow: elide;
+                        }
+                        address := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.edit-address(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 20px;
+                        padding-left: Theme.space-base;
+                        spacing: Theme.space-small;
+                        Words {
+                            text: root.space-name;
+                            color: Theme.mute;
+                            font-size: Theme.text-note;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if root.space-own-logins: Words {
+                            text: "Own logins";
+                            color: Theme.accent;
+                            font-size: Theme.text-note;
+                        }
+                    }
+
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-height: rows.preferred-height;
+                        rows := VerticalLayout {
+                            alignment: start;
+                            spacing: 2px;
+                            for tab in root.pinned: TabRow {
+                                tab: tab;
+                                show => { root.show-tab(tab.id); }
+                                close => { root.close-tab(tab.id); }
+                            }
+                            if root.pinned.length > 0: Rectangle {
+                                height: 9px;
+                                Rectangle { height: 1px; background: Theme.line-rest; }
+                            }
+                            for tab in root.tabs: TabRow {
+                                tab: tab;
+                                show => { root.show-tab(tab.id); }
+                                close => { root.close-tab(tab.id); }
+                            }
+                            Rectangle {
+                                height: 36px;
+                                border-radius: Theme.radius-control;
+                                background: add.has-hover ? Theme.raise : transparent;
+                                accessible-role: button;
+                                accessible-label: "New tab";
+                                accessible-action-default => { root.new-tab(); }
+                                Glyph { x: 10px; name: "plus"; tint: Theme.mute; }
+                                Words { x: 36px; text: "New tab"; color: Theme.mute; }
+                                add := TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => { root.new-tab(); }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-tight;
+                        alignment: space-between;
+                        HorizontalLayout {
+                            spacing: Theme.space-tight;
+                            for space in root.spaces: IconButton {
+                                icon: space.icon;
+                                label: space.name;
+                                on: space.active;
+                                glyph: 18px;
+                                clicked => { root.show-space(space.id); }
+                                menu => { root.edit-space(space.id); }
+                            }
+                        }
+                        IconButton { icon: "plus"; label: "New space"; glyph: 18px; clicked => { root.new-space(); } }
+                    }
                 }
-                scroll-event(event) => {
-                    root.scrolled(self.mouse-x, self.mouse-y, event.delta-x, event.delta-y, event.modifiers);
-                    accept
+            }
+
+            VerticalLayout {
+                padding: root.sidebar ? Theme.space-base : 0px;
+                horizontal-stretch: 1;
+
+                keys := FocusScope {
+                    key-pressed(event) => {
+                        root.key(event.text, event.modifiers, true);
+                        accept
+                    }
+                    key-released(event) => {
+                        root.key(event.text, event.modifiers, false);
+                        accept
+                    }
+                    focus-gained => { root.page-focused(true); }
+                    focus-lost => { root.page-focused(false); }
+
+                    area := Rectangle {
+                        clip: true;
+                        border-radius: root.sidebar ? Theme.radius-control : 0px;
+                        background: Theme.raise;
+                        changed width => { root.page-resized(); }
+                        changed height => { root.page-resized(); }
+
+                        if !root.has-page: Words {
+                            text: "Ctrl+T opens a page";
+                            color: Theme.mute;
+                        }
+                        if root.has-page: Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.page;
+                            image-fit: fill;
+                        }
+                        // Dropdowns are drawn by CEF as a second picture.
+                        if root.popup-open: Image {
+                            x: root.popup-x;
+                            y: root.popup-y;
+                            width: root.popup-width;
+                            height: root.popup-height;
+                            source: root.popup;
+                            image-fit: fill;
+                        }
+                        touch := TouchArea {
+                            mouse-cursor: root.page-cursor == 1 ? MouseCursor.pointer
+                                : root.page-cursor == 2 ? MouseCursor.text
+                                : root.page-cursor == 3 ? MouseCursor.crosshair
+                                : root.page-cursor == 4 ? MouseCursor.wait
+                                : root.page-cursor == 5 ? MouseCursor.not-allowed
+                                : root.page-cursor == 6 ? MouseCursor.move
+                                : root.page-cursor == 7 ? MouseCursor.grab
+                                : root.page-cursor == 8 ? MouseCursor.grabbing
+                                : root.page-cursor == 9 ? MouseCursor.ew-resize
+                                : root.page-cursor == 10 ? MouseCursor.ns-resize
+                                : root.page-cursor == 11 ? MouseCursor.none
+                                : MouseCursor.default;
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down) {
+                                    keys.focus();
+                                }
+                                root.pointer(event.kind, event.button, self.mouse-x, self.mouse-y, event.modifiers);
+                            }
+                            scroll-event(event) => {
+                                root.scrolled(self.mouse-x, self.mouse-y, event.delta-x, event.delta-y, event.modifiers);
+                                accept
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.ask-open: Rectangle {
+            background: Theme.shade;
+            init => { ask.take-focus(); }
+            TouchArea { clicked => { root.ask-closed(); } }
+            Rectangle {
+                y: parent.height * 22%;
+                width: min(640px, parent.width - 48px);
+                height: list.preferred-height;
+                border-radius: Theme.radius-panel;
+                background: Theme.bg;
+                border-width: 1px;
+                border-color: Theme.line-rest;
+                TouchArea { }
+                list := VerticalLayout {
+                    padding: Theme.space-wider;
+                    spacing: 2px;
+                    ask := Field {
+                        height: Theme.size-field;
+                        background: transparent;
+                        font-size: Theme.text-input;
+                        hint: "Search or go to";
+                        text <=> root.ask-text;
+                        edited(text) => { root.ask-edited(text); }
+                    }
+                    for hit[i] in root.hits: Rectangle {
+                        height: Theme.size-row;
+                        border-radius: Theme.radius-row;
+                        background: i == root.hit ? Theme.raise2 : over.has-hover ? Theme.raise : transparent;
+                        accessible-role: button;
+                        accessible-label: hit.title;
+                        accessible-action-default => { root.ask-chosen(i); }
+                        Glyph { x: Theme.space-wider; name: hit.icon; tint: i == root.hit ? Theme.accent : Theme.mute; }
+                        HorizontalLayout {
+                            x: 40px;
+                            width: parent.width - 52px;
+                            spacing: Theme.space-wider;
+                            Words { text: hit.title; overflow: elide; horizontal-stretch: 1; }
+                            Words { text: hit.note; color: Theme.mute; font-size: Theme.text-note; overflow: elide; max-width: 220px; }
+                        }
+                        over := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.ask-chosen(i); }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.editor-open: Rectangle {
+            property <bool> sure;
+            background: Theme.shade;
+            init => { name.take-focus(); }
+            TouchArea { clicked => { root.editor-closed(); } }
+            Rectangle {
+                width: 380px;
+                height: form.preferred-height;
+                border-radius: Theme.radius-panel;
+                background: Theme.bg;
+                border-width: 1px;
+                border-color: Theme.line-rest;
+                TouchArea { }
+                form := VerticalLayout {
+                    padding: Theme.space-section;
+                    spacing: Theme.space-section;
+                    Words { text: root.editor-new ? "New space" : "Edit space"; font-size: Theme.text-heading; }
+                    name := Field { hint: "Name"; text <=> root.editor-name; }
+                    icons := FocusScope {
+                        height: 76px;
+                        focus-on-click: false;
+                        key-pressed(event) => {
+                            if (event.text == Key.RightArrow || event.text == Key.LeftArrow) {
+                                root.editor-icon-moved(event.text == Key.RightArrow ? 1 : -1);
+                                return accept;
+                            }
+                            reject
+                        }
+                        Rectangle {
+                            border-radius: Theme.radius-control;
+                            border-width: icons.has-focus ? 2px : 0px;
+                            border-color: Theme.accent;
+                        }
+                        for icon[i] in Icons.spaces: IconButton {
+                            x: mod(i, 6) * 58px + 9px;
+                            y: floor(i / 6) * 40px + 2px;
+                            icon: icon;
+                            label: icon;
+                            glyph: 18px;
+                            on: root.editor-icon == icon;
+                            clicked => { root.editor-icon = icon; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-wider;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Words { text: "Own logins"; }
+                            Words {
+                                text: "Sites do not know you from other spaces. Changing this reloads its tabs.";
+                                color: Theme.mute;
+                                font-size: Theme.text-note;
+                                wrap: word-wrap;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Switch { label: "Own logins"; on <=> root.editor-own-logins; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-base;
+                        if root.editor-can-delete: Button {
+                            text: sure ? "Delete its tabs and logins" : "Delete";
+                            alarm: sure;
+                            clicked => {
+                                if (sure) {
+                                    root.editor-deleted();
+                                } else {
+                                    sure = true;
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: root.editor-new ? "Add" : "Save"; primary: true; clicked => { root.editor-saved(); } }
+                    }
                 }
             }
         }

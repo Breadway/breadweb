@@ -8,16 +8,51 @@ use slint::ComponentHandle;
 
 use crate::{MainWindow, gpu::Gpu, keys};
 
+thread_local! {
+    /// Pages that CEF has not let go of.
+    static OPEN: Cell<usize> = const { Cell::new(0) };
+    static FRAMES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// CEF must not be stopped before this is 0.
+pub fn open_pages() -> usize {
+    OPEN.get()
+}
+
+pub fn frames() -> u64 {
+    FRAMES.get()
+}
+
+/// What a page tells the window around it.
+pub enum Event {
+    Address(String),
+    Title(String),
+    Loading,
+    Open {
+        url: String,
+        show: bool,
+    },
+    /// The page closed itself.
+    Closed,
+}
+
 pub struct Page {
     window: slint::Weak<MainWindow>,
-    gpu: Gpu,
+    gpu: std::rc::Rc<Gpu>,
+    tell: std::rc::Rc<dyn Fn(Event)>,
     browser: RefCell<Option<Browser>>,
     size: Cell<(i32, i32)>,
     scale: Cell<f32>,
     /// The mouse buttons that are held.
     buttons: Cell<u32>,
     clicks: Cell<Clicks>,
-    pub frames: Cell<u64>,
+    shown: Cell<bool>,
+    closing: Cell<bool>,
+    loading: Cell<bool>,
+    ways: Cell<(bool, bool)>,
+    cursor: Cell<i32>,
+    /// The last frame, to show at once when the tab is chosen again.
+    picture: RefCell<slint::Image>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -29,16 +64,28 @@ struct Clicks {
 }
 
 impl Page {
-    pub fn open(window: slint::Weak<MainWindow>, gpu: Gpu, url: &str) -> std::rc::Rc<Self> {
+    pub fn open(
+        window: slint::Weak<MainWindow>,
+        gpu: std::rc::Rc<Gpu>,
+        url: &str,
+        logins: Option<&mut RequestContext>,
+        tell: std::rc::Rc<dyn Fn(Event)>,
+    ) -> std::rc::Rc<Self> {
         let page = std::rc::Rc::new(Self {
             window,
             gpu,
+            tell,
             browser: RefCell::default(),
             size: Cell::new((1280, 800)),
             scale: Cell::new(1.0),
             buttons: Cell::default(),
             clicks: Cell::default(),
-            frames: Cell::default(),
+            shown: Cell::default(),
+            closing: Cell::default(),
+            loading: Cell::new(true),
+            ways: Cell::default(),
+            cursor: Cell::default(),
+            picture: RefCell::default(),
         });
         page.measure();
         let info = WindowInfo {
@@ -55,16 +102,87 @@ impl Page {
             PageRender::new(page.clone()),
             PageDisplay::new(page.clone()),
             PageLife::new(page.clone()),
+            PageLoad::new(page.clone()),
+            PageRequests::new(page.clone()),
         );
-        browser_host_create_browser(
+        let started = browser_host_create_browser(
             Some(&info),
             Some(&mut client),
             Some(&url.into()),
             Some(&settings),
             None,
-            None,
+            logins,
         );
+        if started == 1 {
+            OPEN.set(OPEN.get() + 1);
+        } else {
+            eprintln!("breadweb: CEF did not open {url}");
+        }
         page
+    }
+
+    pub fn show(&self) {
+        self.shown.set(true);
+        if let Some(window) = self.window.upgrade() {
+            window.set_page(self.picture.borrow().clone());
+            window.set_page_cursor(self.cursor.get());
+        }
+        if let Some(host) = self.host() {
+            host.was_hidden(0);
+            host.set_focus(1);
+        }
+        self.resized();
+    }
+
+    pub fn hide(&self) {
+        self.shown.set(false);
+        self.buttons.set(0);
+        if let Some(window) = self.window.upgrade() {
+            window.set_popup_open(false);
+            window.set_popup(Default::default());
+        }
+        if let Some(host) = self.host() {
+            host.set_focus(0);
+            host.was_hidden(1);
+        }
+    }
+
+    pub fn go(&self, url: &str) {
+        let frame = self.browser.borrow().as_ref().and_then(|b| b.main_frame());
+        if let Some(frame) = frame {
+            frame.load_url(Some(&url.into()));
+        }
+    }
+
+    fn browser(&self) -> Option<Browser> {
+        self.browser.borrow().clone()
+    }
+
+    pub fn reload(&self) {
+        if let Some(browser) = self.browser() {
+            browser.reload();
+        }
+    }
+
+    pub fn back(&self) {
+        if let Some(browser) = self.browser() {
+            browser.go_back();
+        }
+    }
+
+    pub fn forward(&self) {
+        if let Some(browser) = self.browser() {
+            browser.go_forward();
+        }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.loading.get()
+    }
+
+    /// Whether it can go back, and forward.
+    pub fn ways(&self) -> (bool, bool) {
+        self.ways.get()
     }
 
     fn host(&self) -> Option<BrowserHost> {
@@ -178,19 +296,11 @@ impl Page {
         }
     }
 
-    /// Ask the page to go. True once it has.
-    pub fn close(&self) -> bool {
-        match self.host() {
-            Some(host) => {
-                host.close_browser(1);
-                false
-            }
-            None => true,
+    pub fn close(&self) {
+        self.closing.set(true);
+        if let Some(host) = self.host() {
+            host.close_browser(1);
         }
-    }
-
-    pub fn closed(&self) -> bool {
-        self.browser.borrow().is_none()
     }
 }
 
@@ -199,6 +309,8 @@ wrap_client! {
         render: RenderHandler,
         display: DisplayHandler,
         life: LifeSpanHandler,
+        load: LoadHandler,
+        requests: RequestHandler,
     }
 
     impl Client {
@@ -212,6 +324,14 @@ wrap_client! {
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(self.life.clone())
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(self.load.clone())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.requests.clone())
         }
     }
 }
@@ -235,6 +355,9 @@ wrap_render_handler! {
         }
 
         fn on_popup_show(&self, _browser: Option<&mut Browser>, show: i32) {
+            if !self.page.shown.get() {
+                return;
+            }
             if let Some(window) = self.page.window.upgrade() {
                 window.set_popup_open(show != 0);
                 if show == 0 {
@@ -276,10 +399,17 @@ wrap_render_handler! {
             };
             // SAFETY: this is the callback that the frame belongs to.
             match unsafe { self.page.gpu.picture(info) } {
-                Ok(picture) if kind == PaintElementType::POPUP => window.set_popup(picture),
+                Ok(picture) if kind == PaintElementType::POPUP => {
+                    if self.page.shown.get() {
+                        window.set_popup(picture);
+                    }
+                }
                 Ok(picture) => {
-                    window.set_page(picture);
-                    self.page.frames.set(self.page.frames.get() + 1);
+                    *self.page.picture.borrow_mut() = picture.clone();
+                    if self.page.shown.get() {
+                        window.set_page(picture);
+                        FRAMES.set(FRAMES.get() + 1);
+                    }
                 }
                 Err(error) => eprintln!("breadweb: could not show a frame: {error}"),
             }
@@ -294,9 +424,104 @@ wrap_display_handler! {
 
     impl DisplayHandler {
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
-            if let (Some(window), Some(title)) = (self.page.window.upgrade(), title) {
-                window.set_page_title(title.to_string().into());
+            if let Some(title) = title {
+                (self.page.tell)(Event::Title(title.to_string()));
             }
+        }
+
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            if let (Some(frame), Some(url)) = (frame, url)
+                && frame.is_main() == 1
+            {
+                (self.page.tell)(Event::Address(url.to_string()));
+            }
+        }
+
+        fn on_cursor_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cursor: std::os::raw::c_ulong,
+            kind: CursorType,
+            _custom: Option<&CursorInfo>,
+        ) -> i32 {
+            self.page.cursor.set(match kind {
+                CursorType::HAND => 1,
+                CursorType::IBEAM => 2,
+                CursorType::CROSS => 3,
+                CursorType::WAIT => 4,
+                CursorType::NOTALLOWED => 5,
+                CursorType::MOVE => 6,
+                CursorType::GRAB => 7,
+                CursorType::GRABBING => 8,
+                CursorType::COLUMNRESIZE | CursorType::EASTWESTRESIZE => 9,
+                CursorType::ROWRESIZE | CursorType::NORTHSOUTHRESIZE => 10,
+                CursorType::NONE => 11,
+                _ => 0,
+            });
+            if let Some(window) = self.page.window.upgrade()
+                && self.page.shown.get()
+            {
+                window.set_page_cursor(self.page.cursor.get());
+            }
+            1
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct PageLoad {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            loading: i32,
+            back: i32,
+            forward: i32,
+        ) {
+            self.page.loading.set(loading != 0);
+            self.page.ways.set((back != 0, forward != 0));
+            (self.page.tell)(Event::Loading);
+        }
+    }
+}
+
+/// Open a link in a tab of its own.
+fn in_a_tab(page: &Page, url: Option<&CefString>, how: WindowOpenDisposition) {
+    if let Some(url) = url.map(|u| u.to_string()).filter(|u| !u.is_empty()) {
+        (page.tell)(Event::Open {
+            url,
+            show: how != WindowOpenDisposition::NEW_BACKGROUND_TAB,
+        });
+    }
+}
+
+wrap_request_handler! {
+    struct PageRequests {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl RequestHandler {
+        // A link that was clicked with Ctrl or the middle button.
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+            how: WindowOpenDisposition,
+            user: i32,
+        ) -> i32 {
+            if user != 0 {
+                in_a_tab(&self.page, url, how);
+            }
+            1
         }
     }
 }
@@ -307,14 +532,49 @@ wrap_life_span_handler! {
     }
 
     impl LifeSpanHandler {
+        // The new tab is not tied to this page, so sites that log in through a
+        // popup window cannot answer it yet.
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: i32,
+            url: Option<&CefString>,
+            _name: Option<&CefString>,
+            how: WindowOpenDisposition,
+            user: i32,
+            _features: Option<&PopupFeatures>,
+            _info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra: Option<&mut Option<DictionaryValue>>,
+            _no_javascript: Option<&mut i32>,
+        ) -> i32 {
+            // Windows that nobody asked for are not opened.
+            if user != 0 {
+                in_a_tab(&self.page, url, how);
+            }
+            1
+        }
+
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             *self.page.browser.borrow_mut() = browser.cloned();
-            self.page.resized();
-            self.page.focused(true);
+            if self.page.closing.get() {
+                self.page.close();
+            } else if self.page.shown.get() {
+                self.page.show();
+            } else {
+                self.page.hide();
+            }
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            self.page.browser.borrow_mut().take();
+            let gone = self.page.browser.borrow_mut().take();
+            drop(gone);
+            OPEN.set(OPEN.get().saturating_sub(1));
+            if !self.page.closing.get() {
+                (self.page.tell)(Event::Closed);
+            }
         }
     }
 }

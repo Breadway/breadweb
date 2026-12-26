@@ -1,9 +1,14 @@
 mod gpu;
 mod keys;
+mod shell;
+mod state;
+mod theme;
 mod web;
+mod words;
 
 use std::{
-    cell::{Cell, OnceCell},
+    cell::Cell,
+    os::unix::fs::DirBuilderExt,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -16,12 +21,12 @@ use slint::{
     wgpu_30::{WGPUConfiguration, WGPUSettings, wgpu},
 };
 
-use web::Page;
+use shell::Shell;
 
 mod ui {
     slint::include_modules!();
 }
-pub use ui::MainWindow;
+pub use ui::{Hit, Icons, MainWindow, SpaceItem, TabItem, Theme};
 
 /// CEF may have work that it does not ask for, so it is never left for longer.
 const LONGEST_WAIT: Duration = Duration::from_millis(33);
@@ -112,22 +117,24 @@ fn flags(modifiers: &KeyboardModifiers) -> u32 {
     .fold(0, |all, (_, flag)| all | flag)
 }
 
-fn connect(window: &MainWindow, page: &std::rc::Rc<OnceCell<std::rc::Rc<Page>>>) {
-    let p = page.clone();
+fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
+    let shell = std::rc::Rc::downgrade(all);
     window.on_page_resized(move || {
-        if let Some(page) = p.get() {
+        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
             page.resized();
         }
     });
-    let p = page.clone();
+    let shell = std::rc::Rc::downgrade(all);
     window.on_page_focused(move |focused| {
-        if let Some(page) = p.get() {
+        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
             page.focused(focused);
         }
     });
-    let p = page.clone();
+    let shell = std::rc::Rc::downgrade(all);
     window.on_pointer(move |kind, button, x, y, modifiers| {
-        let Some(page) = p.get() else { return };
+        let Some(page) = shell.upgrade().and_then(|s| s.page()) else {
+            return;
+        };
         let modifiers = flags(&modifiers);
         let down = match kind {
             PointerEventKind::Move => return page.moved(x, y, modifiers),
@@ -142,15 +149,15 @@ fn connect(window: &MainWindow, page: &std::rc::Rc<OnceCell<std::rc::Rc<Page>>>)
         };
         page.button(button, down, x, y, modifiers);
     });
-    let p = page.clone();
+    let shell = std::rc::Rc::downgrade(all);
     window.on_scrolled(move |x, y, dx, dy, modifiers| {
-        if let Some(page) = p.get() {
+        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
             page.scrolled(x, y, dx, dy, flags(&modifiers));
         }
     });
-    let p = page.clone();
+    let shell = std::rc::Rc::downgrade(all);
     window.on_key(move |text, modifiers, down| {
-        if let Some(page) = p.get() {
+        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
             page.key(&text, flags(&modifiers), down);
         }
     });
@@ -178,15 +185,18 @@ fn main() -> anyhow::Result<()> {
     }
 
     let profile = profile()?;
-    std::fs::create_dir_all(&profile)?;
-    let profile = profile
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&profile)?;
+    let folder = profile
         .to_str()
         .context("the profile's path is not UTF-8")?;
     let settings = Settings {
         windowless_rendering_enabled: 1,
         external_message_pump: 1,
-        root_cache_path: profile.into(),
-        cache_path: profile.into(),
+        root_cache_path: folder.into(),
+        cache_path: folder.into(),
         ..Default::default()
     };
 
@@ -209,63 +219,63 @@ fn main() -> anyhow::Result<()> {
         "CEF did not start"
     );
 
-    let url = std::env::args()
-        .skip(1)
-        .find(|a| !a.starts_with('-'))
-        .unwrap_or_else(|| "https://bos.breadway.dev".into());
-    let page = std::rc::Rc::new(OnceCell::new());
-    connect(&window, &page);
-    {
-        let (page, weak) = (page.clone(), window.as_weak());
-        window
-            .window()
-            .set_rendering_notifier(move |state, api| {
-                if let (
-                    slint::RenderingState::RenderingSetup,
-                    slint::GraphicsAPI::WGPU30 { device, queue, .. },
-                ) = (state, api)
-                {
-                    let gpu = gpu::Gpu::new(device.clone(), queue.clone());
-                    let (page, weak, url) = (page.clone(), weak.clone(), url.clone());
-                    // After this frame, when the window has its size.
-                    Timer::single_shot(Duration::ZERO, move || {
-                        page.get_or_init(|| Page::open(weak, gpu, &url));
-                    });
-                }
-            })
-            .map_err(|e| anyhow::anyhow!("no rendering notifier: {e}"))?;
+    let look = theme::Watch::new();
+    look.apply(&window);
+    let looking = Timer::default();
+    let weak = window.as_weak();
+    looking.start(TimerMode::Repeated, Duration::from_secs(2), move || {
+        if let Some(window) = weak.upgrade() {
+            look.apply(&window);
+        }
+    });
+
+    let shell = Shell::new(&window, profile)?;
+    connect(&window, &shell);
+    if let Some(url) = std::env::args().skip(1).find(|a| !a.starts_with('-')) {
+        shell.open(&url);
     }
+    let weak = std::rc::Rc::downgrade(&shell);
+    window
+        .window()
+        .set_rendering_notifier(move |state, api| {
+            if let (
+                slint::RenderingState::RenderingSetup,
+                slint::GraphicsAPI::WGPU30 { device, queue, .. },
+            ) = (state, api)
+            {
+                let gpu = gpu::Gpu::new(device.clone(), queue.clone());
+                let shell = weak.clone();
+                // After this frame, when the window has its size.
+                Timer::single_shot(Duration::ZERO, move || {
+                    if let Some(shell) = shell.upgrade() {
+                        shell.start(gpu);
+                    }
+                });
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("no rendering notifier: {e}"))?;
 
     let stats = Timer::default();
     if std::env::var_os("BREADWEB_STATS").is_some() {
-        let (page, last, first) = (page.clone(), Cell::new(0), Cell::new(false));
-        stats.start(
-            TimerMode::Repeated,
-            Duration::from_millis(1000),
-            move || {
-                if let Some(page) = page.get() {
-                    let frames = page.frames.get();
-                    if frames > 0 && !first.replace(true) {
-                        eprintln!("stats: first frame within {:?}", started.elapsed());
-                    }
-                    eprintln!("stats: {} frames", frames - last.replace(frames));
-                }
-            },
-        );
+        let (last, first) = (Cell::new(0), Cell::new(false));
+        stats.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            let frames = web::frames();
+            if frames > 0 && !first.replace(true) {
+                eprintln!("stats: first frame within {:?}", started.elapsed());
+            }
+            eprintln!("stats: {} frames", frames - last.replace(frames));
+        });
     }
 
     pump();
     window.run()?;
 
-    // CEF must see the page go before it can stop.
-    if let Some(page) = page.get()
-        && !page.close()
-    {
-        let limit = Instant::now() + Duration::from_secs(3);
-        while !page.closed() && Instant::now() < limit {
-            do_message_loop_work();
-            std::thread::sleep(Duration::from_millis(5));
-        }
+    // CEF must see every page go before it can stop.
+    shell.close_all();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while web::open_pages() > 0 && Instant::now() < limit {
+        do_message_loop_work();
+        std::thread::sleep(Duration::from_millis(5));
     }
     shutdown();
     Ok(())

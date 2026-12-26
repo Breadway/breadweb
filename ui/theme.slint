@@ -1,0 +1,66 @@
+// The names and values are those of Knead's shell. theme.rs sets the colours.
+export global Theme {
+    in-out property <color> bg: #0c0c0c;
+    in-out property <color> fg: #e8e8e8;
+    in-out property <color> accent: #eab672;
+    in-out property <color> on: #11111b;
+    in-out property <bool> day: false;
+    out property <color> raise: bg.mix(accent, 93%);
+    out property <color> raise2: bg.mix(accent, 84%);
+    out property <color> mute: fg.mix(bg, 60%);
+    out property <color> red: day ? #b3261e : #ff8674;
+    out property <color> on-red: #2a0905;
+    out property <color> button-hover: raise2.mix(fg, 85%);
+    out property <color> line-rest: accent.with-alpha(28%);
+    out property <color> shade: #00000073;
+
+    out property <string> font: "Varela Round";
+    out property <length> text-note: 12px;
+    out property <length> text-body: 13.5px;
+    out property <length> text-input: 16px;
+    out property <length> text-heading: 17px;
+
+    out property <length> radius-chip: 9px;
+    out property <length> radius-control: 10px;
+    out property <length> radius-row: 12px;
+    out property <length> radius-card: 14px;
+    out property <length> radius-panel: 20px;
+
+    out property <length> space-tight: 4px;
+    out property <length> space-small: 7px;
+    out property <length> space-base: 8px;
+    out property <length> space-wider: 12px;
+    out property <length> space-section: 16px;
+
+    out property <length> size-button: 34px;
+    out property <length> size-row: 42px;
+    out property <length> size-field: 46px;
+}
+
+// Drawn on a 24 by 24 grid with a line 2 wide, as in Knead's shell.
+export global Icons {
+    // The ones a space can have.
+    out property <[string]> spaces: ["globe", "note", "term", "folder", "music", "bolt", "sun", "moon", "shield", "cloud", "cam", "pen"];
+
+    public pure function named(name: string) -> string {
+        return name == "globe" ? "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"
+            : name == "note" ? "M5 3h14v18H5zM9 8h6M9 12h6M9 16h3"
+            : name == "term" ? "M5 7l5 5-5 5M12.5 18H19"
+            : name == "folder" ? "M3 6h6l2 2.5h10V19H3z"
+            : name == "music" ? "M9 18V5l11-2v13M6.5 15.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5M17.5 13.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5"
+            : name == "bolt" ? "M13 2L4 14h7l-1 8 9-12h-7z"
+            : name == "sun" ? "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6L19 19M5 19l1.4-1.4M17.6 6.4L19 5"
+            : name == "moon" ? "M20 14A8.5 8.5 0 1 1 10 4a7 7 0 0 0 10 10"
+            : name == "shield" ? "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"
+            : name == "cloud" ? "M7 18a4.5 4.5 0 0 1-.5-9A6 6 0 0 1 18 10a4 4 0 0 1-.5 8z"
+            : name == "cam" ? "M3 8h4l2-3h6l2 3h4v11H3zM12 10a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7"
+            : name == "pen" ? "M4 20l4-1L19 8l-3-3L5 16z"
+            : name == "search" ? "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14M20 20l-4-4"
+            : name == "x" ? "M6 6l12 12M18 6L6 18"
+            : name == "plus" ? "M12 5v14M5 12h14"
+            : name == "back" ? "M19 12H5M11 6l-6 6 6 6"
+            : name == "forward" ? "M5 12h14M13 6l6 6-6 6"
+            : name == "reload" ? "M20 12a8 8 0 1 1-2.5-5.8L20 8.5M20 3.5v5h-5"
+            : "";
+    }
+}

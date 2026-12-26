@@ -1,0 +1,165 @@
+import { Icons, Theme } from "theme.slint";
+
+export component Glyph inherits Path {
+    in property <string> name;
+    in property <color> tint: Theme.fg;
+    in property <length> size: 16px;
+    width: size;
+    height: size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: Icons.named(name);
+    stroke: tint;
+    stroke-width: size / 12;
+    stroke-line-cap: round;
+}
+
+export component Words inherits Text {
+    color: Theme.fg;
+    font-family: Theme.font;
+    font-size: Theme.text-body;
+    vertical-alignment: center;
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    in property <length> glyph: 16px;
+    callback clicked;
+    callback menu;
+    width: 32px;
+    height: 32px;
+    border-radius: Theme.radius-chip;
+    background: on ? Theme.raise2 : touch.has-hover && enabled ? Theme.raise : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { root.clicked(); }
+    Glyph {
+        name: root.icon;
+        size: root.glyph;
+        tint: root.on ? Theme.accent : root.enabled ? Theme.fg : Theme.mute.with-alpha(40%);
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.menu();
+            }
+        }
+    }
+}
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> alarm;
+    callback clicked;
+    height: Theme.size-button;
+    border-radius: Theme.radius-control;
+    background: alarm ? Theme.red : primary ? Theme.accent : touch.has-hover ? Theme.button-hover : Theme.raise2;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        padding-left: Theme.space-wider;
+        padding-right: Theme.space-wider;
+        Words {
+            text: root.text;
+            color: root.alarm ? Theme.on-red : root.primary ? Theme.on : Theme.fg;
+            horizontal-alignment: center;
+        }
+    }
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.fg;
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Switch inherits Rectangle {
+    in-out property <bool> on;
+    in property <string> label;
+    width: 42px;
+    height: 24px;
+    border-radius: Theme.radius-row;
+    background: on ? Theme.accent : Theme.raise2;
+    accessible-role: switch;
+    accessible-label: label;
+    accessible-checked: on;
+    accessible-action-default => { root.on = !root.on; }
+    Rectangle {
+        x: root.on ? 21px : 3px;
+        width: 18px;
+        height: 18px;
+        border-radius: Theme.radius-chip;
+        background: root.on ? Theme.on : Theme.fg;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.fg;
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " ") {
+                root.on = !root.on;
+                return accept;
+            }
+            reject
+        }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.on = !root.on; }
+    }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> hint;
+    in property <length> font-size: Theme.text-body;
+    callback edited(string);
+    height: Theme.size-button;
+    border-radius: Theme.radius-control;
+    background: Theme.raise2;
+    clip: true;
+    public function take-focus() {
+        input.focus();
+        input.select-all();
+    }
+    input := TextInput {
+        x: Theme.space-wider;
+        width: parent.width - 2 * Theme.space-wider;
+        height: 100%;
+        single-line: true;
+        vertical-alignment: center;
+        color: Theme.fg;
+        font-family: Theme.font;
+        font-size: root.font-size;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.on;
+        accessible-label: root.hint;
+        edited => { root.edited(self.text); }
+    }
+    if input.text == "": Words {
+        x: Theme.space-wider;
+        text: root.hint;
+        color: Theme.mute;
+        font-size: root.font-size;
+    }
+}

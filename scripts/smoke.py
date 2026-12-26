@@ -5,6 +5,7 @@ Run it with: scripts/hidden.sh scripts/smoke.py [SCREENSHOT_DIR]
 """
 
 import array
+import http.server
 import json
 import os
 import re
@@ -12,22 +13,18 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
-CTRL = 29
-KEYS = {
-    "a": 30,
-    "b": 48,
-    "c": 46,
-    "v": 47,
-    "x": 45,
-    "down": 108,
-    "enter": 28,
-    "backspace": 14,
-    "end": 107,
-}
+# Where the page starts, beside the sidebar.
+LEFT_EDGE, TOP_EDGE = 248, 8
+CTRL, SHIFT, ALT = 29, 42, 56
+MASKS = {CTRL: 4, SHIFT: 1, ALT: 8}
+KEYS = {"down": 108, "enter": 28, "backspace": 14, "end": 107, "tab": 15, "esc": 1, " ": 57, "/": 53}
+for row, first in (("1234567890", 2), ("qwertyuiop", 16), ("asdfghjkl;", 30), ("zxcvbnm", 44)):
+    KEYS.update({c: first + i for i, c in enumerate(row)})
 LEFT = 272
 
 
@@ -110,17 +107,21 @@ class Input:
     def now():
         return int(time.monotonic() * 1000) & 0xFFFFFFFF
 
-    def tap(self, key, control=False):
-        if control:
-            self.send(self.keyboard, 1, struct.pack("III", self.now(), CTRL, 1))
-            self.send(self.keyboard, 2, struct.pack("IIII", 4, 0, 0, 0))
+    def tap(self, key, *mods):
+        for mod in mods:
+            self.send(self.keyboard, 1, struct.pack("III", self.now(), mod, 1))
+        self.send(self.keyboard, 2, struct.pack("IIII", sum(MASKS[m] for m in mods), 0, 0, 0))
         for down in (1, 0):
             self.send(self.keyboard, 1, struct.pack("III", self.now(), KEYS[key], down))
-            time.sleep(0.03)
-        if control:
-            self.send(self.keyboard, 1, struct.pack("III", self.now(), CTRL, 0))
-            self.send(self.keyboard, 2, struct.pack("IIII", 0, 0, 0, 0))
-        time.sleep(0.05)
+            time.sleep(0.02)
+        for mod in mods:
+            self.send(self.keyboard, 1, struct.pack("III", self.now(), mod, 0))
+        self.send(self.keyboard, 2, struct.pack("IIII", 0, 0, 0, 0))
+        time.sleep(0.04)
+
+    def type(self, text):
+        for c in text:
+            self.tap(";", SHIFT) if c == ":" else self.tap(c)
 
     def move(self, x, y):
         self.send(self.pointer, 1, struct.pack("IIIII", self.now(), x, y, 1920, 1200))
@@ -168,59 +169,172 @@ def expect(what, pattern, seconds=5):
         failures.append(what)
 
 
+def check(what, ok, detail=""):
+    print(("ok    " if ok else "FAIL  ") + what + (f": {detail}" if detail != "" else ""), flush=True)
+    if not ok:
+        failures.append(what)
+
+
 def shot(name):
     if SHOTS:
         os.makedirs(SHOTS, exist_ok=True)
         subprocess.run(["grim", f"{SHOTS}/{name}.png"], check=True, timeout=10)
 
 
+class Site(http.server.BaseHTTPRequestHandler):
+    """/set logs in, and any other page says whether it knows the visitor."""
+
+    def do_GET(self):
+        known = "bread=1" in (self.headers.get("Cookie") or "")
+        self.send_response(200)
+        if self.path == "/set":
+            self.send_header("Set-Cookie", "bread=1; Max-Age=9999")
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        what = "login" if self.path == "/set" else "known" if known else "stranger"
+        self.wfile.write(f"<title>{what} {self.path}</title><a href=/linked target=_blank>link</a>".encode())
+
+    def log_message(self, *_):
+        pass
+
+
+def start(*args):
+    return subprocess.Popen([f"{ROOT}/target/release/breadweb", *args], stderr=LOG)
+
+
+def stop(app):
+    subprocess.run(["swaymsg", '[title=".*"] kill'], stdout=subprocess.DEVNULL)
+    try:
+        ok = app.wait(10) == 0
+    except subprocess.TimeoutExpired:
+        ok = False
+    check("closing the window stops breadweb", ok)
+
+
+def saved():
+    return json.load(open(os.environ["BREADWEB_PROFILE"] + "/spaces.json"))
+
+
+def visit(path):
+    pointer.tap("t", CTRL)
+    time.sleep(0.2)
+    pointer.type(f"localhost:{port}/{path}")
+    pointer.tap("enter")
+
+
+LOG = open(os.environ.get("BREADWEB_LOG", "/dev/null"), "w")
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+port = server.server_port
+threading.Thread(target=server.serve_forever, daemon=True).start()
 pointer = Input()
-app = subprocess.Popen(
-    [f"{ROOT}/target/release/breadweb", f"file://{ROOT}/scripts/page.html"],
-    stderr=subprocess.DEVNULL,
-)
+app = start(f"file://{ROOT}/scripts/page.html")
+at = lambda x, y: (x + LEFT_EDGE, y + TOP_EDGE)
 try:
     expect("the page opens", r"^ready", 15)
     time.sleep(1)
-    pointer.click(250, 120)
-    for key in "abc":
-        pointer.tap(key)
+    pointer.click(*at(250, 120))
+    pointer.type("abc")
     expect("typing", r"text=abc ")
     pointer.tap("backspace")
     expect("backspace", r"text=ab ")
-    pointer.tap("a", control=True)
-    pointer.tap("c", control=True)
+    pointer.tap("a", CTRL)
+    pointer.tap("c", CTRL)
     pointer.tap("end")
-    pointer.tap("v", control=True)
+    pointer.tap("v", CTRL)
     expect("copy and paste", r"text=abab ")
-    pointer.click(250, 220)
+    pointer.click(*at(250, 220))
     time.sleep(0.7)
     shot("dropdown")
     pointer.tap("down")
     pointer.tap("enter")
     expect("choosing from a dropdown with the keyboard", r"pick=two")
-    pointer.click(250, 220)
+    pointer.click(*at(250, 220))
     time.sleep(0.7)
     # The rows start under the box, which ends at 240.
-    pointer.click(250, 252)
+    pointer.click(*at(250, 252))
     expect("choosing from a dropdown with the mouse", r"pick=one")
-    pointer.move(1000, 700)
+    pointer.move(*at(1000, 700))
     for _ in range(5):
         pointer.wheel(1)
     expect("scrolling down", r"scroll=[1-9]")
-    time.sleep(0.5)
-    shot("scrolled")
     for _ in range(8):
         pointer.wheel(-1)
     expect("scrolling back up", r"scroll=0 ")
-    subprocess.run(["swaymsg", '[title=".*"] kill'], stdout=subprocess.DEVNULL)
-    try:
-        ok = app.wait(8) == 0
-    except subprocess.TimeoutExpired:
-        ok = False
-    print(("ok    " if ok else "FAIL  ") + "closing the window stops breadweb")
-    if not ok:
-        failures.append("closing")
+
+    visit("set")
+    expect("Ctrl+T opens an address", r"^login")
+    visit("get")
+    expect("a login is kept", r"^known /get")
+    pointer.click(*at(15, 15))
+    expect("a link opens in a new tab", r"^known /linked")
+    pointer.tap("w", CTRL)
+    expect("Ctrl+W closes it", r"^known /get")
+    pointer.tap("t", CTRL, SHIFT)
+    expect("Ctrl+Shift+T brings it back", r"^known /linked")
+    pointer.tap("tab", CTRL, SHIFT)
+    expect("Ctrl+Shift+Tab steps back", r"^known /get")
+    pointer.tap("t", CTRL)
+    time.sleep(0.2)
+    pointer.type("abab")
+    time.sleep(0.3)
+    shot("asking")
+    pointer.tap("down")
+    pointer.tap("enter")
+    expect("an open tab is found by its title", r"text=abab")
+    pointer.tap("d", CTRL)
+
+    pointer.tap("n", ALT)
+    time.sleep(0.3)
+    pointer.type("work")
+    pointer.tap("enter")
+    visit("get")
+    expect("a new space shares logins", r"^known /get")
+    pointer.tap("n", ALT)
+    time.sleep(0.3)
+    pointer.type("school")
+    pointer.tap("tab")
+    pointer.tap("tab")
+    pointer.tap(" ")
+    time.sleep(0.3)
+    shot("editor")
+    pointer.tap("enter")
+    visit("get")
+    expect("a space with its own logins does not", r"^stranger /get")
+    visit("set")
+    expect("it can log in by itself", r"^login")
+    time.sleep(1.5)
+    shot("spaces")
+    pointer.tap("1", ALT)
+    expect("Alt+1 shows the first space", r"text=abab")
+    pointer.tap("3", ALT)
+    expect("Alt+3 shows the third", r"^login")
+    names = [(s["name"], s["own_logins"], len(s["tabs"])) for s in saved()["spaces"]]
+    check("spaces are saved", names == [("Personal", False, 5), ("work", False, 1), ("school", True, 2)], names)
+    icons = [s["icon"] for s in saved()["spaces"]]
+    check("new spaces get different icons", len(set(icons)) == 3, icons)
+    check("the pinned tab is saved", sum(t["pinned"] for s in saved()["spaces"] for t in s["tabs"]) == 1)
+    stop(app)
+
+    app = start()
+    expect("the same tab opens after a restart", r"^login", 15)
+    visit("get")
+    expect("a space's own login is kept", r"^known /get")
+    school = saved()["active"]
+    folder = f"{os.environ['BREADWEB_PROFILE']}/space-{school}"
+    check("its logins have their own folder", os.path.isdir(folder))
+    pointer.tap("e", ALT)
+    time.sleep(0.3)
+    for _ in range(3):
+        pointer.tap("tab")
+    pointer.tap(" ")
+    pointer.tap(" ")
+    time.sleep(1.5)
+    check("a space can be deleted from the keyboard", len(saved()["spaces"]) == 2, len(saved()["spaces"]))
+    stop(app)
+    app = start()
+    time.sleep(3)
+    check("its logins go at the next start", not os.path.exists(folder))
+    stop(app)
 finally:
     if app.poll() is None:
         app.kill()
