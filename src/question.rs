@@ -106,6 +106,8 @@ fn names(bits: u32, all: &[(u32, &'static str)]) -> String {
     }
 }
 
+pub const COMPUTER_SOUND: u32 = 1 << 2;
+
 /// The bits of `cef_media_access_permission_types_t`.
 pub fn media(bits: u32) -> String {
     names(
@@ -113,8 +115,7 @@ pub fn media(bits: u32) -> String {
         &[
             (1, "use your microphone"),
             (1 << 1, "use your camera"),
-            (1 << 2, "hear your computer's sound"),
-            (1 << 3, "see your screen"),
+            (1 << 3, "see a screen or window that you choose"),
         ],
     )
 }

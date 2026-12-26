@@ -39,6 +39,23 @@ thread_local! {
     static PUMPING: Cell<bool> = const { Cell::new(false) };
 }
 
+#[link(name = "glib-2.0")]
+unsafe extern "C" {
+    fn g_main_context_iteration(context: *mut std::ffi::c_void, may_block: i32) -> i32;
+}
+
+/// Chromium's screen sharing talks to the desktop through GLib, whose events
+/// nothing else in this program handles.
+fn pump_glib() {
+    // Not without end, in case there is always more.
+    for _ in 0..20 {
+        // SAFETY: null is the default context, and only this thread runs it.
+        if unsafe { g_main_context_iteration(std::ptr::null_mut(), 0) } == 0 {
+            break;
+        }
+    }
+}
+
 fn pump_in(delay: Duration) {
     PUMP.with(|timer| timer.start(TimerMode::SingleShot, delay.min(LONGEST_WAIT), pump));
 }
@@ -46,6 +63,7 @@ fn pump_in(delay: Duration) {
 fn pump() {
     pump_in(LONGEST_WAIT);
     if !PUMPING.replace(true) {
+        pump_glib();
         do_message_loop_work();
         PUMPING.set(false);
     }

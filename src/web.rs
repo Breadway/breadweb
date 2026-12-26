@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 use cef::{rc::Rc, *};
 
-use slint::ComponentHandle;
+use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
 
 use crate::question::{self, Kind, Question, Typed};
 use crate::{
@@ -78,6 +78,8 @@ pub struct Page {
     browser: RefCell<Option<Browser>>,
     size: Cell<(i32, i32)>,
     scale: Cell<f32>,
+    /// The size of the screen that the window is on.
+    screen: Cell<Option<(i32, i32)>>,
     /// The mouse buttons that are held.
     buttons: Cell<u32>,
     clicks: Cell<Clicks>,
@@ -125,6 +127,7 @@ impl Page {
             browser: RefCell::default(),
             size: Cell::new((1280, 800)),
             scale: Cell::new(1.0),
+            screen: Cell::default(),
             buttons: Cell::default(),
             clicks: Cell::default(),
             shown: Cell::default(),
@@ -363,7 +366,14 @@ impl Page {
                 (window.get_page_width() as i32).max(1),
                 (window.get_page_height() as i32).max(1),
             ));
-            self.scale.set(window.window().scale_factor());
+            let scale = window.window().scale_factor();
+            self.scale.set(scale);
+            let screen = window.window().with_winit_window(|w| {
+                let size = w.current_monitor()?.size();
+                let part = |n: u32| (n as f32 / scale).round() as i32;
+                Some((part(size.width), part(size.height)))
+            });
+            self.screen.set(screen.flatten());
         }
     }
 
@@ -530,6 +540,12 @@ wrap_render_handler! {
         fn screen_info(&self, _browser: Option<&mut Browser>, info: Option<&mut ScreenInfo>) -> i32 {
             let Some(info) = info else { return 0 };
             info.device_scale_factor = self.page.scale.get();
+            let (width, height) = self.page.size.get();
+            // Dropdowns are kept inside this one.
+            info.available_rect = Rect { x: 0, y: 0, width, height };
+            // A shared screen is made no bigger than this one.
+            let (w, h) = self.page.screen.get().unwrap_or((width, height));
+            info.rect = Rect { x: 0, y: 0, width: w.max(width), height: h.max(height) };
             1
         }
 
@@ -942,6 +958,12 @@ wrap_permission_handler! {
             let (Some(callback), Some(origin)) = (callback.cloned(), origin) else {
                 return 0;
             };
+            // Chromium cannot record the computer's sound here, and asking it to
+            // would fail the picture too.
+            let wanted = wanted & !question::COMPUTER_SOUND;
+            if wanted == 0 {
+                return 0;
+            }
             self.page.ask(Question::new(
                 Kind::Media,
                 format!("{} wants to", site(&origin.to_string())),

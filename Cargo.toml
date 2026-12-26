@@ -22,6 +22,7 @@ slint = { version = "~1.19", default-features = false, features = [
     "renderer-femtovg-wgpu",
     "std",
     "unstable-wgpu-30",
+    "unstable-winit-030",
 ] }
 
 [build-dependencies]
