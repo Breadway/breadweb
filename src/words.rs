@@ -118,7 +118,7 @@ pub fn target(text: &str) -> Option<(String, bool)> {
             b => format!("%{b:02X}"),
         })
         .collect();
-    Some((format!("https://duckduckgo.com/?q={query}"), true))
+    Some((format!("https://www.google.com/search?q={query}"), true))
 }
 
 /// An address without the parts that nobody reads.
@@ -159,7 +159,7 @@ mod tests {
             ("c++ & é", "c%2B%2B%20%26%20%C3%A9"),
             ("javascript:alert(1)", "javascript%3Aalert%281%29"),
         ] {
-            let url = format!("https://duckduckgo.com/?q={query}");
+            let url = format!("https://www.google.com/search?q={query}");
             assert_eq!(target(typed), Some((url, true)), "{typed}");
         }
         assert_eq!(target("  "), None);

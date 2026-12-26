@@ -43,6 +43,16 @@ export global Vault {
     in property <[LoginItem]> hints;
     callback hint-chosen(index: int);
 
+    // Asks whether to keep a login that was just used.
+    in-out property <bool> offer-open;
+    in property <string> offer-title;
+    in property <string> offer-text;
+    in property <string> offer-yes;
+    in property <string> offer-error;
+    callback offer-accepted();
+    callback offer-declined();
+    callback offer-never();
+
     callback compose();
     callback generate();
     callback closed();
@@ -99,6 +109,42 @@ export component VaultHints inherits Rectangle {
                 Words { x: 38px; y: login.user == "" ? (parent.height - self.height) / 2 : 5px; width: parent.width - 48px; text: login.name; overflow: elide; }
                 if login.user != "": Words { x: 38px; y: 24px; width: parent.width - 48px; text: login.user; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
             }
+        }
+    }
+}
+
+export component VaultOffer inherits Rectangle {
+    width: 360px;
+    height: body.preferred-height;
+    property <bool> here;
+    init => {
+        if (self.opacity < 1) {
+            self.here = true;
+        }
+    }
+    opacity: here ? 1 : 0;
+    animate opacity { duration: Theme.fade; easing: ease-out; }
+    border-radius: Theme.radius-panel;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.line-rest;
+    TouchArea { }
+    body := VerticalLayout {
+        padding: Theme.space-section;
+        spacing: Theme.space-base;
+        HorizontalLayout {
+            spacing: Theme.space-base;
+            VerticalLayout { alignment: center; Glyph { name: "shield"; tint: Theme.accent; } }
+            Words { horizontal-stretch: 1; text: Vault.offer-title; }
+        }
+        Words { text: Vault.offer-text; color: Theme.mute; overflow: elide; }
+        if Vault.offer-error != "": Words { text: Vault.offer-error; color: Theme.red; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: Theme.space-base;
+            Button { text: "Never here"; clicked => { Vault.offer-never(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "Not now"; clicked => { Vault.offer-declined(); } }
+            Button { text: Vault.offer-yes; primary: true; clicked => { Vault.offer-accepted(); } }
         }
     }
 }

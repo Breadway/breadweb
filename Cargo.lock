@@ -768,6 +768,7 @@ dependencies = [
  "slint",
  "slint-build",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

@@ -3,6 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     io::Write,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     rc::Rc,
     time::{Duration, Instant},
@@ -13,13 +14,15 @@ use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 
 use crate::{
     LoginItem, MainWindow, Vault,
-    fields::Field,
+    fields::{Field, Used},
     vault::{self, Reply},
     web::{Page, origin},
 };
 
 const ROWS: usize = 7;
 const HINTS: usize = 5;
+/// How long an offer to save waits.
+const OFFERED: Duration = Duration::from_secs(40);
 /// Suggestions cannot be clicked at once, so that a page cannot make them appear
 /// under a click that was meant for something else.
 const SETTLE: Duration = Duration::from_millis(300);
@@ -69,14 +72,22 @@ pub struct Passwords {
     hints: RefCell<Vec<Login>>,
     hint_rows: Rc<VecModel<LoginItem>>,
     hint_turn: Cell<u64>,
+    /// What is being saved was made in the panel, so the page lacks it.
+    made: Cell<bool>,
     hinted: Cell<Option<Instant>>,
+    /// A login that could be saved, and the page it was used on.
+    offered: RefCell<Option<(Rc<Page>, Value)>>,
+    offer_left: Timer,
+    /// Sites that are never asked about.
+    never: PathBuf,
     filled: Cell<Option<Instant>>,
     clipboard: RefCell<Option<Child>>,
     clearing: Timer,
 }
 
 impl Passwords {
-    pub fn new(window: &MainWindow) -> Rc<Self> {
+    pub fn new(window: &MainWindow, profile: &Path) -> Rc<Self> {
+        let never = profile.join("never-save.json");
         let all = Rc::new(Self {
             window: window.as_weak(),
             page: RefCell::default(),
@@ -93,7 +104,11 @@ impl Passwords {
             hints: RefCell::default(),
             hint_rows: Rc::default(),
             hint_turn: Cell::default(),
+            made: Cell::default(),
             hinted: Cell::default(),
+            offered: RefCell::default(),
+            offer_left: Timer::default(),
+            never,
             filled: Cell::default(),
             clipboard: RefCell::default(),
             clearing: Timer::default(),
@@ -118,6 +133,9 @@ impl Passwords {
         on!(on_compose, |me| me.compose(None));
         on!(on_generate, |me| me.generate());
         on!(on_hint_chosen, |me, i| me.take_hint(i as usize));
+        on!(on_offer_accepted, |me| me.accept_offer());
+        on!(on_offer_declined, |me| me.drop_offer());
+        on!(on_offer_never, |me| me.never_offer());
         on!(on_lock, |me| me.lock());
         on!(on_logout, |me| me.logout());
         all
@@ -375,6 +393,7 @@ impl Passwords {
             })
         });
         *self.saving.borrow_mut() = request;
+        self.made.set(true);
         self.send(None);
     }
 
@@ -396,6 +415,7 @@ impl Passwords {
             None => true,
         };
         let saved = request.clone();
+        let made = self.made.get();
         self.ask(request, move |me, reply| match reply {
             Err(error) if error == "guarded" => me.state("guarded"),
             Err(error) => {
@@ -407,7 +427,8 @@ impl Passwords {
                 let page = me.page.borrow().clone();
                 me.close();
                 me.filled.set(Some(Instant::now()));
-                if let Some(page) = page.filter(|_| here && !text("secret").is_empty()) {
+                // What was offered is in the page already.
+                if let Some(page) = page.filter(|_| made && here && !text("secret").is_empty()) {
                     page.fill(text("page"), text("user"), text("secret"), true);
                 }
             }
@@ -624,6 +645,135 @@ impl Passwords {
             self.close_hints();
         }
         is(Key::Escape)
+    }
+
+    fn never_saved(&self) -> Vec<String> {
+        let text = std::fs::read(&self.never).unwrap_or_default();
+        serde_json::from_slice(&text).unwrap_or_default()
+    }
+
+    /// A form was sent with a name and password: offer to keep them.
+    pub fn offer(self: &Rc<Self>, page: &Rc<Page>, used: Used) {
+        let address = page.address().unwrap_or_default();
+        let Some(site) = origin(&address) else {
+            return;
+        };
+        if self.never_saved().contains(&site) {
+            return;
+        }
+        let request = json!({
+            "do": "check", "page": address, "user": used.user, "secret": used.secret.as_str(),
+        });
+        let (me, page) = (Rc::downgrade(self), page.clone());
+        vault::ask(request, move |reply| {
+            let Some((me, reply)) = me.upgrade().zip(reply.ok()) else {
+                return;
+            };
+            if reply["offer"] != true {
+                return;
+            }
+            let host = site.split("://").last().unwrap_or_default();
+            let host = host.strip_prefix("www.").unwrap_or(host);
+            let old = &reply["login"];
+            let mut save = json!({
+                "do": "save", "id": null, "name": host, "user": used.user,
+                "secret": used.secret.as_str(), "page": address,
+            });
+            let (title, text) = if old.is_object() {
+                for part in ["id", "name", "user"] {
+                    save[part] = old[part].clone();
+                }
+                let name = old["name"].as_str().unwrap_or_default();
+                ("Update the password?", name.to_owned())
+            } else {
+                ("Save this login?", host.to_owned())
+            };
+            let user = save["user"].as_str().unwrap_or_default();
+            let text = if user.is_empty() {
+                text
+            } else {
+                format!("{user} on {text}")
+            };
+            me.ui(|ui| {
+                ui.set_offer_title(title.into());
+                ui.set_offer_text(text.into());
+                ui.set_offer_yes(if old.is_object() { "Update" } else { "Save" }.into());
+                ui.set_offer_error("".into());
+                ui.set_offer_open(true);
+            });
+            *me.offered.borrow_mut() = Some((page, save));
+            let weak = Rc::downgrade(&me);
+            me.offer_left
+                .start(TimerMode::SingleShot, OFFERED, move || {
+                    if let Some(me) = weak.upgrade() {
+                        me.drop_offer();
+                    }
+                });
+        });
+    }
+
+    pub fn drop_offer(&self) {
+        self.offer_left.stop();
+        self.offered.borrow_mut().take();
+        self.ui(|ui| ui.set_offer_open(false));
+    }
+
+    fn never_offer(&self) {
+        let site = self.offered.borrow().as_ref().and_then(|(page, save)| {
+            let address = save["page"].as_str().map(str::to_owned);
+            origin(&address.or_else(|| page.address())?)
+        });
+        if let Some(site) = site {
+            let mut all = self.never_saved();
+            all.push(site);
+            let text = serde_json::Value::from(all).to_string();
+            if let Err(error) = std::fs::write(&self.never, text) {
+                eprintln!("breadweb: the list of sites was not written: {error}");
+            }
+        }
+        self.drop_offer();
+    }
+
+    fn accept_offer(self: &Rc<Self>) {
+        self.offer_left.stop();
+        let Some((page, save)) = self.offered.borrow().clone() else {
+            return;
+        };
+        let me = Rc::downgrade(self);
+        vault::ask(save.clone(), move |reply| {
+            let Some(me) = me.upgrade() else {
+                return;
+            };
+            match reply {
+                Ok(_) => me.drop_offer(),
+                // The panel asks for the master password, and goes on.
+                Err(error) if error == "guarded" => {
+                    me.drop_offer();
+                    me.close();
+                    *me.page.borrow_mut() = Some(page);
+                    *me.saving.borrow_mut() = Some(save);
+                    me.made.set(false);
+                    me.ui(|ui| {
+                        ui.set_error("".into());
+                        ui.set_open(true);
+                    });
+                    me.state("guarded");
+                }
+                Err(error) => {
+                    me.ui(|ui| ui.set_offer_error(error.into()));
+                }
+            }
+        });
+    }
+
+    /// True if the key answers the offer.
+    pub fn offer_key(self: &Rc<Self>, text: &str, shift: bool, control: bool) -> bool {
+        let answers = control && shift && text.eq_ignore_ascii_case("s");
+        if answers && self.offered.borrow().is_some() {
+            self.accept_offer();
+            return true;
+        }
+        false
     }
 
     /// Copy, so that clipboard histories leave it out. It goes when the program

@@ -2,8 +2,109 @@
 //! page's process, and gives the page nothing that it could call or read.
 
 use cef::{rc::Rc, *};
+use zeroize::Zeroizing;
 
 pub const MESSAGE: &str = "breadweb.field";
+const USED: &str = "breadweb.used";
+const CLIP: &str = "breadweb.clip";
+const LONGEST: usize = 1024;
+
+/// What a login form was sent with.
+pub struct Used {
+    pub user: String,
+    pub secret: Zeroizing<String>,
+}
+
+/// A selection that the page copied or cut.
+pub struct Clip {
+    pub text: String,
+}
+
+pub fn clip(message: &ProcessMessage) -> Option<Clip> {
+    if CefString::from(&message.name()).to_string() != CLIP {
+        return None;
+    }
+    let list = message.argument_list()?;
+    let text = list.string(1);
+    Some(Clip {
+        text: CefString::from(&text).to_string(),
+    })
+}
+
+pub fn used(message: &ProcessMessage) -> Option<Used> {
+    if CefString::from(&message.name()).to_string() != USED {
+        return None;
+    }
+    let list = message.argument_list()?;
+    let text = |i| CefString::from(&list.string(i)).to_string();
+    let (user, secret) = (text(0), Zeroizing::new(text(1)));
+    let fits = user.len() <= LONGEST && !secret.is_empty() && secret.len() <= LONGEST;
+    fits.then_some(Used { user, secret })
+}
+
+wrap_v8_handler! {
+    struct Send;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> i32 {
+            let frame = v8_context_get_current_context().and_then(|c| c.frame());
+            let message = process_message_create(Some(&CLIP.into()));
+            let (Some(frame), Some(mut message), Some(arguments)) = (frame, message, arguments)
+            else {
+                return 1;
+            };
+            let Some(list) = message.argument_list() else {
+                return 1;
+            };
+            for (i, value) in arguments.iter().take(2).enumerate() {
+                if let Some(value) = value {
+                    list.set_string(i, Some(&CefString::from(&value.string_value())));
+                }
+            }
+            frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct Report;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> i32 {
+            let frame = v8_context_get_current_context().and_then(|c| c.frame());
+            let message = process_message_create(Some(&USED.into()));
+            let (Some(frame), Some(mut message), Some(arguments)) = (frame, message, arguments)
+            else {
+                return 1;
+            };
+            let Some(list) = message.argument_list() else {
+                return 1;
+            };
+            for (i, value) in arguments.iter().take(2).enumerate() {
+                if let Some(value) = value {
+                    list.set_string(i, Some(&CefString::from(&value.string_value())));
+                }
+            }
+            frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            1
+        }
+    }
+}
 
 /// Where a login field is, in the page.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +167,43 @@ wrap_render_process_handler! {
     pub struct Fields;
 
     impl RenderProcessHandler {
+        fn on_context_created(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            context: Option<&mut V8Context>,
+        ) {
+            // Before any script of the page has run.
+            let (Some(frame), Some(context)) = (frame, context) else {
+                return;
+            };
+            if let (Some(global), Some(mut send)) =
+                (context.global(), v8_value_create_function(Some(&"send".into()), Some(&mut Send::new())))
+            {
+                global.set_value_bykey(
+                    Some(&"breadwebClip".into()),
+                    Some(&mut send),
+                    V8Propertyattribute::default(),
+                );
+                // Every frame, as the keyboard may be in one from another site.
+                frame.execute_java_script(Some(&include_str!("clip.js").into()), None, 0);
+            }
+            if frame.is_main() == 0 {
+                return;
+            }
+            let report = v8_value_create_function(Some(&"report".into()), Some(&mut Report::new()));
+            if let (Some(global), Some(mut report)) = (context.global(), report) {
+                global.set_value_bykey(
+                    Some(&"breadwebReport".into()),
+                    Some(&mut report),
+                    V8Propertyattribute::default(),
+                );
+                // `eval` here runs nothing, while this does. The script takes
+                // the function off the window again.
+                frame.execute_java_script(Some(&include_str!("used.js").into()), None, 0);
+            }
+        }
+
         fn on_focused_node_changed(
             &self,
             _browser: Option<&mut Browser>,

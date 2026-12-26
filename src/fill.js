@@ -20,8 +20,10 @@
     // A new password goes where one is chosen, and is often asked for twice.
     const all = fields.filter((e) => e.type === "password");
     const chosen = all.filter((e) => e.autocomplete === "new-password");
-    const empty = all.filter((e) => !e.value);
-    for (const e of chosen.length ? chosen : empty) put(e, password);
+    let targets = chosen.length ? chosen : all.filter((e) => !e.value);
+    // Or over one that was typed before, as the page is still the same.
+    if (!targets.length) targets = all.slice(-1);
+    for (const e of targets) put(e, password);
     password = "";
   }
   const secrets = fields.filter((e) => e.type === "password" && (fresh || e.autocomplete !== "new-password"));

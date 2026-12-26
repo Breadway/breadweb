@@ -98,6 +98,7 @@ impl Shell {
                 State::default()
             }
         };
+        let passwords = Passwords::new(window, &profile);
         let shell = Rc::new(Self {
             window: window.as_weak(),
             gpu: OnceCell::new(),
@@ -123,7 +124,7 @@ impl Shell {
             page_fullscreen: Cell::default(),
             menu: RefCell::default(),
             menu_rows: Rc::default(),
-            passwords: Passwords::new(window),
+            passwords,
             saves: RefCell::default(),
             save_rows: Rc::default(),
             find_first: Cell::default(),
@@ -333,6 +334,18 @@ impl Shell {
                 return;
             }
             Event::Saving(save) => return self.saving(save),
+            Event::Copied(text) => {
+                let window = self.window.upgrade();
+                crate::clipboard::write(&text, window.as_ref());
+                return;
+            }
+            Event::Used(used) => {
+                let page = self.pages.borrow().get(&id).cloned();
+                if let Some(page) = page {
+                    self.passwords.offer(&page, used);
+                }
+                return;
+            }
             Event::Field(field) => {
                 let page = self.pages.borrow().get(&id).cloned();
                 if self.shown.get() == Some(id)
@@ -450,9 +463,8 @@ impl Shell {
             }
             Some(web::Choice::Passwords) => self.act(Action::Passwords),
             Some(web::Choice::CopyText(text)) => {
-                if let Some(window) = self.window.upgrade() {
-                    window.invoke_copy_text(text.into());
-                }
+                let window = self.window.upgrade();
+                crate::clipboard::write(&text, window.as_ref());
             }
             Some(choice) => {
                 let page = self.pages.borrow().get(&tab).cloned();
@@ -644,8 +656,33 @@ impl Shell {
         if self.passwords.is_open() && self.passwords.key(text, shift, control) {
             return true;
         }
+        if self.passwords.offer_key(text, shift, control) {
+            return true;
+        }
         if self.passwords.hint_key(text) {
             return true;
+        }
+        if window.get_page_has_keys()
+            && control
+            && !alt
+            && let Some(page) = self.page()
+        {
+            let key = text.to_ascii_lowercase();
+            match key.as_str() {
+                "v" => {
+                    page.paste();
+                    return true;
+                }
+                "c" if !shift => {
+                    page.copy_selection(false);
+                    return true;
+                }
+                "x" if !shift => {
+                    page.copy_selection(true);
+                    return true;
+                }
+                _ => {}
+            }
         }
         let asking = window.get_ask_open();
         if window.get_question_open() && !asking && !window.get_editor_open() && is(Key::Escape) {
@@ -756,6 +793,10 @@ impl Shell {
                     }
                 }
                 self.refresh();
+                let file = self.profile.join("spaces.json");
+                if let Err(error) = self.state.borrow().save(&file) {
+                    eprintln!("breadweb: could not save the spaces: {error}");
+                }
             }
             Action::Reload => {
                 if let Some(page) = page {
@@ -863,7 +904,7 @@ impl Shell {
                     words::short(&url)
                 }
                 .into(),
-                note: if search { "DuckDuckGo" } else { "" }.into(),
+                note: if search { "Google" } else { "" }.into(),
             });
             choices.push(Choice::Go(url));
             let wanted = text.trim().to_lowercase();

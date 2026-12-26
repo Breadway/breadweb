@@ -1,5 +1,5 @@
 import { Icons, Theme } from "theme.slint";
-import { LoginItem, Vault, VaultHints, VaultPanel } from "vault.slint";
+import { LoginItem, Vault, VaultHints, VaultOffer, VaultPanel } from "vault.slint";
 import { Button, Corner, Field, Glyph, IconButton, Switch, Words } from "parts.slint";
 
 export { Icons, LoginItem, Theme, Vault }
@@ -177,6 +177,7 @@ export component MainWindow inherits Window {
     default-font-family: Theme.font;
 
     // The page
+    out property <bool> page-has-keys: keys.has-focus;
     in property <string> page-title;
     in property <string> page-address;
     in property <image> page;
@@ -698,6 +699,10 @@ export component MainWindow inherits Window {
                 }
 
                 if Vault.hint-open: VaultHints { }
+                if Vault.offer-open: VaultOffer {
+                    x: parent.width - self.width - Theme.space-wider;
+                    y: Theme.space-wider;
+                }
 
                 if root.menu-open: TouchArea {
                     pointer-event(event) => {

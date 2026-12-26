@@ -4,8 +4,10 @@
 Run it with: VAULTWARDEN=/path/to/vaultwarden scripts/hidden.sh scripts/panel.py [SCREENSHOT_DIR]
 """
 
+import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -227,6 +229,43 @@ def main():
     expect("typing goes to the page", "[] [x]")
     smoke["visit_url"](f"{here}/join")
     expect("and once more", "form [] []")
+    def sign_in(user, secret):
+        smoke["visit_url"](f"{here}/join")
+        expect("a form to sign in", "form [] []")
+        keys.click(*at(50, 30))
+        keys.tap("esc")
+        write(keys, user)
+        keys.click(*at(50, 100))
+        keys.tap("esc")
+        keys.type(secret)
+        keys.tap("enter")
+        time.sleep(1.5)
+
+    def saved():
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(os.environ["XDG_RUNTIME_DIR"] + "/breadweb/vault.sock")
+            lines = s.makefile()
+            s.sendall(json.dumps({"do": "list", "page": here}).encode() + b"\n")
+            return {l["user"]: l for l in json.loads(lines.readline())["logins"][:5]}
+
+    sign_in("newuser@mill.com", "firstpass")
+    shot("vault-offer")
+    check("nothing is saved without asking", "newuser@mill.com" not in saved(), list(saved()))
+    keys.tap("s", CTRL, SHIFT)
+    time.sleep(2)
+    check("a login that was used can be saved", "newuser@mill.com" in saved(), list(saved()))
+    sign_in("newuser@mill.com", "otherpass")
+    shot("vault-update")
+    keys.tap("s", CTRL, SHIFT)
+    time.sleep(2)
+    new = saved()["newuser@mill.com"]
+    keys.tap("l", CTRL, SHIFT)
+    time.sleep(0.7)
+    keys.type("newuser")
+    time.sleep(0.3)
+    keys.tap("p", CTRL)
+    time.sleep(1)
+    check("and its password updated", pasted()[0] == "otherpass", pasted()[0])
     keys.tap("l", CTRL, SHIFT)
     time.sleep(0.7)
     keys.tap("n", CTRL)
@@ -261,7 +300,7 @@ def main():
         "nothing secret is in the log",
         not any(
             s in open(home + "/breadweb.log").read()
-            for s in ("s3cret", vault["MASTER"], "gold", "pw77")
+            for s in ("s3cret", vault["MASTER"], "gold", "pw77", "firstpass", "otherpass")
         ),
     )
     smoke["stop"](app)

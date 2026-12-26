@@ -228,6 +228,13 @@ class Site(http.server.BaseHTTPRequestHandler):
             "/upload": """<title>upload</title><body style="margin:0">
                 <input type=file id=f style="position:absolute;left:0;top:0;width:300px;height:100px">
                 <script>f.onchange = async () => document.title = `sent ${f.files[0].name} ${await f.files[0].text()}`</script>""",
+            "/field": """<title>field</title><body style="margin:0">
+                <input id=f style="position:absolute;left:0;top:0;width:400px;height:80px">
+                <script>f.focus(); f.oninput = () => document.title = 'field ' + f.value</script>""",
+            "/copy": """<title>copy</title><body style="margin:0">
+                <input id=i value="page words" style="width:400px;height:60px">
+                <script>i.focus(); i.select();
+                setTimeout(() => { document.title = 'asked'; const a = prompt('Paste?', ''); document.title = 'got ' + a }, 1500)</script>""",
             "/menu": """<title>menu</title><body style="margin:0">
                 <a href="/linked" style="position:absolute;left:0;top:0;width:300px;height:100px;background:#eee">link</a>
                 <input id=i value="crumbs" style="position:absolute;left:0;top:200px;width:300px;height:100px">
@@ -419,6 +426,10 @@ def page_processes():
     return found
 
 
+def clipboard():
+    return subprocess.run(["wl-paste", "-n"], capture_output=True, text=True).stdout
+
+
 def questions():
     """What pages ask, and what they hear."""
     visit("confirm")
@@ -435,6 +446,31 @@ def questions():
     pointer.type("bread")
     pointer.tap("enter")
     expect("an answer can be typed", r"^prompt bread")
+    subprocess.run(["wl-copy", "from clipboard"], check=True)
+    visit("prompt")
+    time.sleep(1.5)
+    pointer.tap("v", CTRL)
+    pointer.tap("enter")
+    expect("Ctrl+V pastes into a prompt", r"^prompt from clipboard")
+    visit("copy")
+    time.sleep(0.3)
+    pointer.tap("a", CTRL)
+    pointer.tap("c", CTRL)
+    expect("a page asks after copying", r"^asked")
+    time.sleep(0.4)
+    pointer.tap("v", CTRL)
+    pointer.tap("enter")
+    expect("text copied from a page pastes into a prompt", r"^got page words")
+    subprocess.run(["wl-copy", "pasted text"], check=True)
+    visit("field")
+    expect("a page field", r"^field ")
+    pointer.click(*at(50, 30))
+    pointer.tap("v", CTRL)
+    expect("Ctrl+V pastes the desktop clipboard into a page field", r"^field pasted text")
+    pointer.tap("a", CTRL)
+    pointer.tap("x", CTRL)
+    time.sleep(0.4)
+    check("Ctrl+X cuts it and puts it on the clipboard", title().startswith("field ") and clipboard() == "pasted text", (title(), clipboard()))
     visit("secret")
     time.sleep(1.5)
     shot("login")
@@ -614,6 +650,13 @@ try:
 
     app = start()
     expect("the same tab opens after a restart", r"^login", 15)
+    pinned = next(t for t in saved()["spaces"][0]["tabs"] if t["pinned"])
+    pointer.tap("1", ALT)
+    time.sleep(0.4)
+    pointer.tap("1", CTRL)
+    time.sleep(0.8)
+    shot("pinned-restart")
+    expect("a pinned tab is still there and opens by its url", r"^(ready|known|menu|page)", 8)
     visit("get")
     expect("a space's own login is kept", r"^known /get")
     school = saved()["active"]

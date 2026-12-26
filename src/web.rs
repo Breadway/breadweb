@@ -7,7 +7,7 @@ use cef::{rc::Rc, *};
 
 use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
 
-use crate::fields::{self, Field};
+use crate::fields::{self, Field, Used};
 use crate::files::{self, Ask, Want};
 use crate::question::{self, Kind, Question, Typed};
 use crate::saves::{self, How, Save};
@@ -118,6 +118,10 @@ pub enum Event {
     Saving(Save),
     /// A login field got the keyboard, or something else did.
     Field(Option<Field>),
+    /// A login form was sent.
+    Used(Used),
+    /// The page copied or cut this text.
+    Copied(String),
     /// It has something to ask, or no longer does.
     Asks,
     /// The page closed itself.
@@ -145,6 +149,8 @@ pub struct Page {
     /// The mouse buttons that are held.
     buttons: Cell<u32>,
     clicks: Cell<Clicks>,
+    /// A page asked to copy, and is still waiting for the answer to that.
+    copying: Cell<bool>,
     shown: Cell<bool>,
     closing: Cell<bool>,
     /// Told to stop drawing, because the window cannot be seen.
@@ -185,6 +191,7 @@ impl Page {
             popup,
             number,
             questions: RefCell::default(),
+            copying: Cell::default(),
             leaving: Cell::default(),
             browser: RefCell::default(),
             size: Cell::new((1280, 800)),
@@ -437,6 +444,48 @@ impl Page {
         }
     }
 
+    /// Copy the selection of the frame with the keyboard, cutting it if asked.
+    pub fn copy_selection(&self, cut: bool) {
+        let Some(frame) = self
+            .browser()
+            .and_then(|b| b.focused_frame().or_else(|| b.main_frame()))
+        else {
+            return;
+        };
+        self.copying.set(true);
+        let cut = if cut { "true" } else { "false" };
+        let script = format!("window.__breadwebClip && window.__breadwebClip({cut})");
+        frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+    }
+
+    /// Paste what the desktop's clipboard holds into the field with the keyboard.
+    pub fn paste(&self) {
+        let number = self.number;
+        std::thread::spawn(move || {
+            let Some(text) = crate::clipboard::read() else {
+                return;
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                let page = PAGES.with_borrow(|all| all.get(&number).and_then(|w| w.upgrade()));
+                if let Some(page) = page {
+                    page.insert(&text);
+                }
+            });
+        });
+    }
+
+    fn insert(&self, text: &str) {
+        let Some(frame) = self
+            .browser()
+            .and_then(|b| b.focused_frame().or_else(|| b.main_frame()))
+        else {
+            return;
+        };
+        let text = serde_json::Value::from(text).to_string();
+        let script = format!("window.__breadwebInsert && window.__breadwebInsert({text})");
+        frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+    }
+
     /// Where the page really is, whatever it says about itself.
     pub fn address(&self) -> Option<String> {
         let frame = self.browser()?.main_frame()?;
@@ -476,10 +525,9 @@ impl Page {
             Choice::Reload => browser.reload(),
             Choice::Undo => frame.undo(),
             Choice::Redo => frame.redo(),
-            Choice::Cut => frame.cut(),
-            Choice::Copy => frame.copy(),
-            Choice::Paste => frame.paste(),
-            Choice::PastePlain => frame.paste_and_match_style(),
+            Choice::Cut => self.copy_selection(true),
+            Choice::Copy => self.copy_selection(false),
+            Choice::Paste | Choice::PastePlain => self.paste(),
             Choice::SelectAll => frame.select_all(),
             Choice::Spell(word) => host.replace_misspelling(Some(&word.as_str().into())),
             Choice::Learn(word) => host.add_word_to_dictionary(Some(&word.as_str().into())),
@@ -661,10 +709,23 @@ wrap_client! {
         fn on_process_message_received(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             _source: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> i32 {
+            if let Some(clip) = message.as_deref().and_then(fields::clip) {
+                // Only a selection that breadweb asked for goes to the clipboard.
+                if self.page.copying.replace(false) && !clip.text.is_empty() {
+                    self.page.tell(Event::Copied(clip.text));
+                }
+                return 1;
+            }
+            if let Some(used) = message.as_deref().and_then(fields::used) {
+                if frame.is_some_and(|f| f.is_main() != 0) {
+                    self.page.tell(Event::Used(used));
+                }
+                return 1;
+            }
             let field = message.and_then(|m| fields::read(m, self.page.scale.get()));
             let Some(field) = field else { return 0 };
             self.page.tell(Event::Field(field));

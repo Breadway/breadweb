@@ -13,6 +13,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+zeroize = "1"
 # The version that wgpu uses.
 ash = "0.38"
 ashpd = { version = "0.14", default-features = false, features = ["file_chooser", "tokio"] }

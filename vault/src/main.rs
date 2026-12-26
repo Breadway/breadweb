@@ -64,6 +64,11 @@ enum Request {
         password: Option<Secret>,
     },
     Generate,
+    Check {
+        page: Url,
+        user: String,
+        secret: Secret,
+    },
     /// Without an id, it is a new login.
     Save {
         id: Option<String>,
@@ -160,6 +165,11 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
         Request::List { page } => {
             let (logins, here) = vault.list(page.as_ref())?;
             json!({ "logins": logins, "here": here })
+        }
+        Request::Check { page, user, secret } => {
+            let (offer, login) =
+                tokio::task::block_in_place(|| vault.check(&page, &user, &secret))?;
+            json!({ "offer": offer, "login": login })
         }
         Request::Fill { id, page, password } => {
             let password = text(&password);

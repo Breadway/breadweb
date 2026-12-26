@@ -371,6 +371,44 @@ impl Vault {
         Ok((Zeroizing::new(known.login.user.clone()), secret))
     }
 
+    /// What could be saved after a form was sent with these: nothing, a new
+    /// login, or a new password for the one that is returned.
+    pub fn check(&self, page: &Url, user: &str, secret: &str) -> Result<(bool, Option<Login>)> {
+        let open = self.opened()?;
+        let db = self.db.as_ref().context("log in first")?;
+        let fitting: Vec<&Known> = open.known.iter().filter(|k| k.fits(page)).collect();
+        let password = |known: &Known| {
+            let entry = db.entries.iter().find(|e| e.id == known.login.id)?;
+            let EntryData::Login { password, .. } = &entry.data else {
+                return None;
+            };
+            open.read(entry, password.as_ref()?).ok()
+        };
+        let same = |k: &&&Known| k.login.user.eq_ignore_ascii_case(user.trim());
+        let found = match fitting.iter().find(same) {
+            Some(known) => Some(*known),
+            // A form without a name, such as to change the password.
+            None if user.is_empty() => {
+                if fitting
+                    .iter()
+                    .any(|k| password(k).is_some_and(|p| *p == secret))
+                {
+                    return Ok((false, None));
+                }
+                match fitting.as_slice() {
+                    [only] => Some(*only),
+                    _ => return Ok((false, None)),
+                }
+            }
+            None => None,
+        };
+        Ok(match found {
+            Some(known) if password(known).is_some_and(|p| *p == secret) => (false, None),
+            Some(known) => (true, Some(known.login.clone())),
+            None => (true, None),
+        })
+    }
+
     /// A login to save, already encrypted.
     pub fn draft(
         &self,
