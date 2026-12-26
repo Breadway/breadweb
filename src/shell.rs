@@ -18,7 +18,7 @@ use crate::{
     Hit, Icons, MainWindow, SpaceItem, TabItem, Theme,
     gpu::Gpu,
     state::{Id, State},
-    web::{Event, Page},
+    web::{Event, Listener, Page},
     words::{self, Action},
 };
 
@@ -209,25 +209,14 @@ impl Shell {
                 let ready = self.pages.borrow().get(&tab.id).cloned();
                 let page = ready.unwrap_or_else(|| {
                     let mut logins = space.1.then(|| self.logins(space.0)).flatten();
-                    let shell = Rc::downgrade(self);
-                    let id = tab.id;
-                    let tell = Rc::new(move |event| {
-                        let shell = shell.clone();
-                        // Later, when nothing is borrowed.
-                        Timer::single_shot(Duration::ZERO, move || {
-                            if let Some(shell) = shell.upgrade() {
-                                shell.heard(id, event);
-                            }
-                        });
-                    });
                     let page = Page::open(
                         self.window.clone(),
                         gpu.clone(),
                         &tab.url,
                         logins.as_mut(),
-                        tell,
+                        self.listener(tab.id),
                     );
-                    self.pages.borrow_mut().insert(id, page.clone());
+                    self.pages.borrow_mut().insert(tab.id, page.clone());
                     page
                 });
                 page.show();
@@ -237,6 +226,19 @@ impl Shell {
             }
         }
         self.refresh();
+    }
+
+    fn listener(self: &Rc<Self>, id: Id) -> Listener {
+        let shell = Rc::downgrade(self);
+        Rc::new(move |event| {
+            let shell = shell.clone();
+            // Later, when nothing is borrowed.
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.heard(id, event);
+                }
+            });
+        })
     }
 
     fn logins(&self, space: Id) -> Option<RequestContext> {
@@ -268,6 +270,15 @@ impl Shell {
             Event::Loading => {}
             Event::Open { url, show } => {
                 self.state.borrow_mut().add_tab(&url, Some(id), show);
+                return self.show();
+            }
+            Event::Popup { page, show } => {
+                let tab = self
+                    .state
+                    .borrow_mut()
+                    .add_tab("about:blank", Some(id), show);
+                self.pages.borrow_mut().insert(tab, page.clone());
+                page.listen(self.listener(tab));
                 return self.show();
             }
             Event::Closed => return self.close_tab(id),

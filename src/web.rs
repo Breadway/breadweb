@@ -46,14 +46,25 @@ pub enum Event {
         url: String,
         show: bool,
     },
+    /// The page opened a window, which is to be a tab. They can talk to each
+    /// other, as sites that log in through a popup need.
+    Popup {
+        page: std::rc::Rc<Page>,
+        show: bool,
+    },
     /// The page closed itself.
     Closed,
 }
 
+pub type Listener = std::rc::Rc<dyn Fn(Event)>;
+
 pub struct Page {
     window: slint::Weak<MainWindow>,
     gpu: std::rc::Rc<Gpu>,
-    tell: std::rc::Rc<dyn Fn(Event)>,
+    listener: RefCell<Option<Listener>>,
+    /// What happened before anyone listened.
+    untold: RefCell<Vec<Event>>,
+    popup: bool,
     browser: RefCell<Option<Browser>>,
     size: Cell<(i32, i32)>,
     scale: Cell<f32>,
@@ -83,17 +94,17 @@ struct Clicks {
 }
 
 impl Page {
-    pub fn open(
+    fn new(
         window: slint::Weak<MainWindow>,
         gpu: std::rc::Rc<Gpu>,
-        url: &str,
-        logins: Option<&mut RequestContext>,
-        tell: std::rc::Rc<dyn Fn(Event)>,
+        popup: bool,
     ) -> std::rc::Rc<Self> {
         let page = std::rc::Rc::new(Self {
             window,
             gpu,
-            tell,
+            listener: RefCell::default(),
+            untold: RefCell::default(),
+            popup,
             browser: RefCell::default(),
             size: Cell::new((1280, 800)),
             scale: Cell::new(1.0),
@@ -111,6 +122,45 @@ impl Page {
             picture: RefCell::default(),
         });
         page.measure();
+        page
+    }
+
+    fn client(page: &std::rc::Rc<Self>) -> Client {
+        PageClient::new(
+            PageRender::new(page.clone()),
+            PageDisplay::new(page.clone()),
+            PageLife::new(page.clone()),
+            PageLoad::new(page.clone()),
+            PageRequests::new(page.clone()),
+        )
+    }
+
+    /// Hear what happens from now on, and what already has.
+    pub fn listen(&self, listener: Listener) {
+        *self.listener.borrow_mut() = Some(listener);
+        let untold = self.untold.take();
+        for event in untold {
+            self.tell(event);
+        }
+    }
+
+    fn tell(&self, event: Event) {
+        let listener = self.listener.borrow().clone();
+        match listener {
+            Some(listener) => listener(event),
+            None => self.untold.borrow_mut().push(event),
+        }
+    }
+
+    pub fn open(
+        window: slint::Weak<MainWindow>,
+        gpu: std::rc::Rc<Gpu>,
+        url: &str,
+        logins: Option<&mut RequestContext>,
+        listener: Listener,
+    ) -> std::rc::Rc<Self> {
+        let page = Self::new(window, gpu, false);
+        page.listen(listener);
         let info = WindowInfo {
             windowless_rendering_enabled: 1,
             shared_texture_enabled: 1,
@@ -121,13 +171,7 @@ impl Page {
             background_color: 0xffff_ffff,
             ..Default::default()
         };
-        let mut client = PageClient::new(
-            PageRender::new(page.clone()),
-            PageDisplay::new(page.clone()),
-            PageLife::new(page.clone()),
-            PageLoad::new(page.clone()),
-            PageRequests::new(page.clone()),
-        );
+        let mut client = Self::client(&page);
         let started = browser_host_create_browser(
             Some(&info),
             Some(&mut client),
@@ -506,7 +550,7 @@ wrap_display_handler! {
     impl DisplayHandler {
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             if let Some(title) = title {
-                (self.page.tell)(Event::Title(title.to_string()));
+                self.page.tell(Event::Title(title.to_string()));
             }
         }
 
@@ -519,13 +563,13 @@ wrap_display_handler! {
             if let (Some(frame), Some(url)) = (frame, url)
                 && frame.is_main() == 1
             {
-                (self.page.tell)(Event::Address(url.to_string()));
+                self.page.tell(Event::Address(url.to_string()));
             }
         }
 
         fn on_loading_progress_change(&self, _browser: Option<&mut Browser>, progress: f64) {
             self.page.progress.set((progress as f32).clamp(0.1, 1.0));
-            (self.page.tell)(Event::Loading);
+            self.page.tell(Event::Loading);
         }
 
         fn on_cursor_change(
@@ -577,7 +621,7 @@ wrap_load_handler! {
             }
             self.page.loading.set(loading != 0);
             self.page.ways.set((back != 0, forward != 0));
-            (self.page.tell)(Event::Loading);
+            self.page.tell(Event::Loading);
         }
     }
 }
@@ -585,7 +629,7 @@ wrap_load_handler! {
 /// Open a link in a tab of its own.
 fn in_a_tab(page: &Page, url: Option<&CefString>, how: WindowOpenDisposition) {
     if let Some(url) = url.map(|u| u.to_string()).filter(|u| !u.is_empty()) {
-        (page.tell)(Event::Open {
+        page.tell(Event::Open {
             url,
             show: how != WindowOpenDisposition::NEW_BACKGROUND_TAB,
         });
@@ -621,33 +665,45 @@ wrap_life_span_handler! {
     }
 
     impl LifeSpanHandler {
-        // The new tab is not tied to this page, so sites that log in through a
-        // popup window cannot answer it yet.
         fn on_before_popup(
             &self,
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _popup_id: i32,
-            url: Option<&CefString>,
+            _url: Option<&CefString>,
             _name: Option<&CefString>,
             how: WindowOpenDisposition,
             user: i32,
             _features: Option<&PopupFeatures>,
-            _info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
+            info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
             _settings: Option<&mut BrowserSettings>,
             _extra: Option<&mut Option<DictionaryValue>>,
             _no_javascript: Option<&mut i32>,
         ) -> i32 {
             // Windows that nobody asked for are not opened.
-            if user != 0 {
-                in_a_tab(&self.page, url, how);
+            let (Some(info), Some(client)) = (info, client) else {
+                return 1;
+            };
+            if user == 0 {
+                return 1;
             }
-            1
+            let popup = Page::new(self.page.window.clone(), self.page.gpu.clone(), true);
+            info.windowless_rendering_enabled = 1;
+            info.shared_texture_enabled = 1;
+            *client = Some(Page::client(&popup));
+            self.page.tell(Event::Popup {
+                page: popup,
+                show: how != WindowOpenDisposition::NEW_BACKGROUND_TAB,
+            });
+            0
         }
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             *self.page.browser.borrow_mut() = browser.cloned();
+            if self.page.popup {
+                OPEN.set(OPEN.get() + 1);
+            }
             if self.page.closing.get() {
                 self.page.close();
             } else if self.page.shown.get() {
@@ -662,7 +718,7 @@ wrap_life_span_handler! {
             drop(gone);
             OPEN.set(OPEN.get().saturating_sub(1));
             if !self.page.closing.get() {
-                (self.page.tell)(Event::Closed);
+                self.page.tell(Event::Closed);
             }
         }
     }

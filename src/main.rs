@@ -71,11 +71,13 @@ wrap_app! {
                         Some(&"wayland".into()),
                     );
                 }
-                // Until logins are kept for real, do not touch the keyring.
-                line.append_switch_with_value(
-                    Some(&"password-store".into()),
-                    Some(&"basic".into()),
-                );
+                // Chromium only looks for a keyring in desktops that it knows.
+                if line.has_switch(Some(&"password-store".into())) == 0 {
+                    line.append_switch_with_value(
+                        Some(&"password-store".into()),
+                        Some(&"gnome-libsecret".into()),
+                    );
+                }
             }
         }
 

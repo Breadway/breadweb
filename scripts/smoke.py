@@ -191,6 +191,16 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", "bread=1; Max-Age=9999")
         self.send_header("Content-Type", "text/html")
         self.end_headers()
+        pages = {
+            "/opener": """<title>opener</title><body style="margin:0">
+                <button style="width:300px;height:200px" onclick="window.open('/popup')">log in</button>
+                <script>onmessage = e => document.title = 'opener heard ' + e.data</script>""",
+            "/popup": """<title>popup</title><script>
+                setTimeout(() => { opener.postMessage('hello', '*'); close(); }, 1500)</script>""",
+        }
+        if self.path in pages:
+            self.wfile.write(pages[self.path].encode())
+            return
         what = "login" if self.path == "/set" else "known" if known else "stranger"
         self.wfile.write(f"<title>{what} {self.path}</title><a href=/linked target=_blank>link</a>".encode())
 
@@ -199,7 +209,7 @@ class Site(http.server.BaseHTTPRequestHandler):
 
 
 def start(*args):
-    return subprocess.Popen([f"{ROOT}/target/release/breadweb", *args], stderr=LOG)
+    return subprocess.Popen([f"{ROOT}/target/release/breadweb", "--password-store=basic", *args], stderr=LOG)
 
 
 def stop(app):
@@ -288,6 +298,12 @@ try:
     expect("Ctrl+Shift+T brings it back", r"^known /linked")
     pointer.tap("tab", CTRL, SHIFT)
     expect("Ctrl+Shift+Tab steps back", r"^known /get")
+    visit("opener")
+    expect("a page that logs in through a popup", r"^opener")
+    pointer.click(*at(150, 100))
+    expect("its popup opens as a tab", r"^popup")
+    expect("answers it, and closes", r"^opener heard hello")
+    pointer.tap("w", CTRL)
     pointer.tap("t", CTRL)
     time.sleep(0.2)
     pointer.type("abab")
