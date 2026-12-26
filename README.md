@@ -56,15 +56,29 @@ workspaces, and the two are not connected.
 - breadpad keeps a page or a selection as a note
 - breadd can open spaces and hear about pages, if this is switched on
 
+### Add-ons
+
+breadweb has no ad blocker and stores no passwords. Add-ons do that, and each
+can be left out. CEF cannot run Chrome extensions in pages drawn inside Slint,
+so these are our own, and extensions from the Chrome store do not work.
+
+- **Ad blocker**: uses Brave's `adblock` library, with the filter lists that
+  uBlock Origin uses
+- **Bitwarden**: a panel in Slint that opens at once and searches as you type,
+  all from the keyboard. A small background program keeps the vault ready, so
+  nothing waits for the network. It works with Bitwarden and Vaultwarden
+
 ### Memory
 
-Tabs that are not in use are suspended, and ads and trackers are blocked. The
-aim is to use no more than Zen with the same tabs open, and much less when they
-are idle.
+Tabs that are not in use are suspended. The aim is to use no more than Zen with
+the same tabs open, and much less when they are idle.
 
 ### Safety
 
 - Chromium's sandbox and site isolation stay on, even where they cost memory
+- Passwords are filled only when asked for, only on the site they belong to, and
+  never into a frame from another site
+- The vault is encrypted on disk, and locks when the screen locks
 - Private windows are never shared with breadd or any other app
 - Engine security updates must reach users quickly and automatically before
   breadweb becomes the default browser
