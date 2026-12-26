@@ -35,6 +35,7 @@ slint = { version = "~1.19", default-features = false, features = [
     "unstable-wgpu-30",
     "unstable-winit-030",
 ] }
+adblock = { version = "0.14.0", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 
 [build-dependencies]
 slint-build = "~1.19"

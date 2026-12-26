@@ -1,0 +1,366 @@
+//! The ad blocker add-on. Uses Brave's adblock engine with uBlock Origin's
+//! standard filter lists, cached in the profile so blocking works offline.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
+
+use adblock::{
+    Engine,
+    lists::{FilterSet, ParseOptions},
+    request::Request,
+};
+use cef::ResourceType;
+
+/// Lists that uBlock Origin uses by default, plus the uBO cookie list.
+const LISTS: &[(&str, &str)] = &[
+    (
+        "ublock-filters.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+    ),
+    (
+        "ublock-privacy.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
+    ),
+    (
+        "ublock-badware.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt",
+    ),
+    (
+        "ublock-annoyances.txt",
+        "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances.txt",
+    ),
+    ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
+    (
+        "easyprivacy.txt",
+        "https://easylist.to/easylist/easyprivacy.txt",
+    ),
+    (
+        "easycookie.txt",
+        "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
+    ),
+    (
+        "peter-lowe.txt",
+        "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
+    ),
+    ("urlhaus.txt", "https://urlhaus.abuse.ch/downloads/adblock/"),
+];
+
+/// Starter rules so the add-on protects from the first frame, before the full
+/// lists have been fetched, and in offline installs.
+const BUNDLED: &str = r#"[Adblock Plus 2.0]
+! Title: Breadweb starter filters
+||doubleclick.net^
+||googlesyndication.com^
+||googleadservices.com^
+||google-analytics.com^
+||googletagmanager.com^
+||googletagservices.com^
+||adservice.google.com^
+||pagead2.googlesyndication.com^
+||ads.yahoo.com^
+||amazon-adsystem.com^
+||taboola.com^
+||outbrain.com^
+||criteo.com^
+||scorecardresearch.com^
+||quantserve.com^
+||hotjar.com^
+||mixpanel.com^
+||segment.io^
+||facebook.com/tr^
+||connect.facebook.net/en_US/fbevents.js
+||analytics.twitter.com^
+||ads-twitter.com^
+||bat.bing.com^
+||clarity.ms^
+||adsrvr.org^
+||adnxs.com^
+||rubiconproject.com^
+||pubmatic.com^
+||openx.net^
+||casalemedia.com^
+||3lift.com^
+||sharethrough.com^
+||teads.tv^
+||yieldmo.com^
+||adroll.com^
+||bidswitch.net^
+||smartadserver.com^
+||flashtalking.com^
+||moatads.com^
+||omtrdc.net^
+||demdex.net^
+||everesttech.net^
+||advertising.com^
+||atwola.com^
+||yieldmanager.com^
+||googleads.g.doubleclick.net^
+||static.doubleclick.net^
+||ad.doubleclick.net^
+||youtube.com/pagead/
+||www.youtube.com/pagead/
+||youtube-nocookie.com/pagead/
+||youtube.com/api/stats/ads
+||youtube.com/get_midroll_info
+||youtube.com/ptracking
+||youtubei/v1/player/ad_break
+||youtube.com/youtubei/v1/log_event
+"#;
+
+struct Slot {
+    engine: Engine,
+}
+
+static ENGINE: OnceLock<Mutex<Slot>> = OnceLock::new();
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static DNT: AtomicBool = AtomicBool::new(true);
+
+fn cache_dir(profile: &Path) -> PathBuf {
+    profile.join("adblock")
+}
+
+fn make_engine(profile: &Path) -> Slot {
+    let mut set = FilterSet::new(false);
+    set.add_filter_list(BUNDLED.to_owned(), ParseOptions::default());
+    let dir = cache_dir(profile);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "txt"))
+            .collect();
+        files.sort();
+        for file in files {
+            if let Ok(text) = fs::read_to_string(&file)
+                && text.len() > 16
+            {
+                set.add_filter_list(text, ParseOptions::default());
+            }
+        }
+    }
+    Slot {
+        engine: Engine::new_with_filter_set(set),
+    }
+}
+
+fn store(slot: Slot) {
+    if let Some(existing) = ENGINE.get() {
+        match existing.lock() {
+            Ok(mut guard) => *guard = slot,
+            Err(poisoned) => *poisoned.into_inner() = slot,
+        }
+    } else {
+        let _ = ENGINE.set(Mutex::new(slot));
+    }
+}
+
+/// Load the cached lists and start fetching any that are missing or old.
+pub fn init(profile: &Path) {
+    let dir = cache_dir(profile);
+    let _ = fs::create_dir_all(&dir);
+    store(make_engine(profile));
+    if std::env::var_os("BREADWEB_ADBLOCK_OFFLINE").is_some() {
+        return;
+    }
+    let missing: Vec<(String, String)> = LISTS
+        .iter()
+        .filter(|(name, _)| {
+            let path = dir.join(name);
+            let ok = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .is_some_and(|age| age < Duration::from_secs(24 * 3600));
+            !ok
+        })
+        .map(|(name, url)| (name.to_string(), url.to_string()))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let profile = profile.to_path_buf();
+    std::thread::spawn(move || {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(25))
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) Breadweb/0.1")
+            .build();
+        let Ok(client) = client else { return };
+        let mut changed = false;
+        for (name, url) in missing {
+            let Ok(response) = client.get(&url).send() else {
+                continue;
+            };
+            if !response.status().is_success() {
+                continue;
+            }
+            let Ok(text) = response.text() else {
+                continue;
+            };
+            if text.len() < 64 {
+                continue;
+            }
+            let path = cache_dir(&profile).join(&name);
+            let new = path.with_extension("new");
+            if fs::write(&new, text).is_ok() && fs::rename(&new, &path).is_ok() {
+                changed = true;
+            }
+        }
+        if changed {
+            store(make_engine(&profile));
+        }
+    });
+}
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_dnt(on: bool) {
+    DNT.store(on, Ordering::Relaxed);
+}
+
+pub fn dnt() -> bool {
+    DNT.load(Ordering::Relaxed)
+}
+
+/// The filter type name that the adblock engine expects for a CEF resource.
+pub fn kind(resource: ResourceType) -> &'static str {
+    if resource == ResourceType::MAIN_FRAME {
+        "document"
+    } else if resource == ResourceType::SUB_FRAME {
+        "subdocument"
+    } else if resource == ResourceType::STYLESHEET {
+        "stylesheet"
+    } else if resource == ResourceType::SCRIPT {
+        "script"
+    } else if resource == ResourceType::IMAGE {
+        "image"
+    } else if resource == ResourceType::FONT_RESOURCE {
+        "font"
+    } else if resource == ResourceType::MEDIA {
+        "media"
+    } else if resource == ResourceType::XHR {
+        "xmlhttprequest"
+    } else if resource == ResourceType::PING {
+        "ping"
+    } else if resource == ResourceType::OBJECT {
+        "object"
+    } else {
+        "other"
+    }
+}
+
+pub fn should_block(url: &str, source: &str, method: &str, resource: &str) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some(slot) = ENGINE.get() else {
+        return false;
+    };
+    let Ok(request) = Request::new(url, source, resource, method) else {
+        return false;
+    };
+    let blocked = match slot.lock() {
+        Ok(guard) => guard.engine.check_network_request(&request).should_block(),
+        Err(poisoned) => poisoned
+            .into_inner()
+            .engine
+            .check_network_request(&request)
+            .should_block(),
+    };
+    if blocked {
+        if std::env::var_os("BREADWEB_ADBLOCK_LOG").is_some() {
+            eprintln!("breadweb: adblock [{resource}] {url}");
+        }
+    }
+    blocked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("breadweb-adblock-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("adblock")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bundled_rules_block_ads_and_allow_content() {
+        let dir = temp("rules");
+        init(&dir);
+        set_enabled(true);
+        assert!(should_block(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com/",
+            "GET",
+            "script"
+        ));
+        assert!(should_block(
+            "https://www.google-analytics.com/analytics.js",
+            "https://example.com/",
+            "GET",
+            "script"
+        ));
+        assert!(!should_block(
+            "https://example.com/main.js",
+            "https://example.com/",
+            "GET",
+            "script"
+        ));
+        set_enabled(false);
+        assert!(!should_block(
+            "https://www.google-analytics.com/analytics.js",
+            "https://example.com/",
+            "GET",
+            "script"
+        ));
+        set_enabled(true);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cached_lists_are_loaded() {
+        let dir = temp("cache");
+        fs::write(
+            dir.join("adblock/test.txt"),
+            "! Title: test\n||example.com/blocked.js$script\n",
+        )
+        .unwrap();
+        init(&dir);
+        set_enabled(true);
+        assert!(should_block(
+            "https://example.com/blocked.js",
+            "https://news.test/",
+            "GET",
+            "script"
+        ));
+        assert!(!should_block(
+            "https://example.com/blocked.js",
+            "https://news.test/",
+            "GET",
+            "image"
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resources_have_the_names_that_lists_use() {
+        assert_eq!(kind(ResourceType::MAIN_FRAME), "document");
+        assert_eq!(kind(ResourceType::SCRIPT), "script");
+        assert_eq!(kind(ResourceType::XHR), "xmlhttprequest");
+    }
+}

@@ -28,6 +28,16 @@ pub enum Action {
     Zoom(i32),
     Fullscreen,
     Passwords,
+    History,
+    Bookmarks,
+    BookmarkPage,
+    PrivateSpace,
+    Downloads,
+    Settings,
+    Print,
+    Reader,
+    SavePage,
+    Stop,
 }
 
 pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Action> {
@@ -44,12 +54,17 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
     }
     match (control, alt, shift) {
         (true, false, _) if is(Key::Backtab) => Some(Action::Along(-1)),
+        (false, false, false) if is(Key::F9) => Some(Action::Reader),
+        (false, false, false) if is(Key::Escape) => Some(Action::Stop),
         (true, false, _) if is(Key::Tab) => Some(Action::Along(if shift { -1 } else { 1 })),
         (true, false, _) if matches!(c, '=' | '+') => Some(Action::Zoom(1)),
         (true, false, _) if matches!(c, '-' | '_') => Some(Action::Zoom(-1)),
         (true, false, _) if c == 'g' => Some(Action::FindNext(!shift)),
         (true, false, true) if c == 'l' => Some(Action::Passwords),
         (true, false, true) if c == 't' => Some(Action::ReopenTab),
+        (true, false, true) if c == 'n' => Some(Action::PrivateSpace),
+        (true, false, true) if c == 'd' => Some(Action::BookmarkPage),
+        (true, false, true) if c == 'o' => Some(Action::Bookmarks),
         (true, false, false) => match c {
             't' => Some(Action::NewTab),
             'w' => Some(Action::CloseTab),
@@ -57,6 +72,11 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
             'l' => Some(Action::Address),
             'r' => Some(Action::Reload),
             'f' => Some(Action::Find),
+            'h' => Some(Action::History),
+            'j' => Some(Action::Downloads),
+            'p' => Some(Action::Print),
+            's' => Some(Action::SavePage),
+            ',' => Some(Action::Settings),
             '0' => Some(Action::Zoom(0)),
             '1'..='8' => Some(Action::Tab(c as usize - '1' as usize)),
             '9' => Some(Action::LastTab),

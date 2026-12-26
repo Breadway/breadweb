@@ -15,13 +15,16 @@ use cef::{RequestContext, RequestContextSettings, request_context_create_context
 use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 
 use crate::{
-    Hit, Icons, MainWindow, MenuItem, SaveItem, SpaceItem, TabItem, Theme,
+    BrowserItem, Hit, Icons, Library, MainWindow, MenuItem, SaveItem, SpaceItem, TabItem, Theme,
+    browse::{Bookmarks, History},
+    downloads::Downloads,
     gpu::Gpu,
     history::Searches,
     passkey::PasskeyFlow,
     passwords::Passwords,
     question::Typed,
     saves::{self, How, Save},
+    settings::Settings,
     state::{Id, State},
     web::{self, Event, Listener, Page},
     words::{self, Action},
@@ -34,6 +37,12 @@ enum Choice {
     Show(Id),
 }
 
+#[derive(Clone)]
+enum LibraryChoice {
+    Open(String),
+    Path(PathBuf),
+}
+
 /// What a tab's right-click menu can do.
 #[derive(Clone)]
 enum TabAction {
@@ -43,6 +52,7 @@ enum TabAction {
     Copy(String),
     Unload,
     UnloadOthers,
+    MuteSite,
     Close,
     CloseOthers,
 }
@@ -89,6 +99,12 @@ pub struct Shell {
     passkeys: Rc<PasskeyFlow>,
     /// Searches the user made, newest first.
     searches: RefCell<Searches>,
+    history: RefCell<History>,
+    bookmarks: RefCell<Bookmarks>,
+    downloads: RefCell<Downloads>,
+    settings: RefCell<Settings>,
+    library_rows: Rc<VecModel<BrowserItem>>,
+    library_choices: RefCell<Vec<LibraryChoice>>,
     /// Search suggestions from Google for the text in the address field.
     suggestions: RefCell<Vec<String>>,
     suggest_text: RefCell<String>,
@@ -96,6 +112,8 @@ pub struct Shell {
     suggest_pending: Cell<u32>,
     suggest_timer: Timer,
     suggest_poll: Timer,
+    /// Tabs that are making sound.
+    playing: RefCell<HashSet<Id>>,
     /// Favicons by tab, and the ones still being looked for.
     favicons: RefCell<HashMap<Id, slint::Image>>,
     icon_candidates: RefCell<HashMap<Id, Vec<String>>>,
@@ -137,6 +155,10 @@ impl Shell {
         let passwords = Passwords::new(window, &profile);
         let passkeys = PasskeyFlow::new(window, &passwords);
         let searches = Searches::load(&profile);
+        let history = History::load(&profile);
+        let bookmarks = Bookmarks::load(&profile);
+        let downloads = Downloads::load(&profile);
+        let settings = Settings::load(&profile);
         let shell = Rc::new(Self {
             window: window.as_weak(),
             gpu: OnceCell::new(),
@@ -166,12 +188,19 @@ impl Shell {
             passwords,
             passkeys,
             searches: RefCell::new(searches),
+            history: RefCell::new(history),
+            bookmarks: RefCell::new(bookmarks),
+            downloads: RefCell::new(downloads),
+            settings: RefCell::new(settings),
+            library_rows: Rc::default(),
+            library_choices: RefCell::default(),
             suggestions: RefCell::default(),
             suggest_text: RefCell::default(),
             suggest_turn: Cell::default(),
             suggest_pending: Cell::default(),
             suggest_timer: Timer::default(),
             suggest_poll: Timer::default(),
+            playing: RefCell::default(),
             favicons: RefCell::default(),
             icon_candidates: RefCell::default(),
             icon_cache: RefCell::default(),
@@ -188,6 +217,15 @@ impl Shell {
         window.set_pinned(shell.pinned.clone().into());
         window.set_tabs(shell.tabs.clone().into());
         window.set_spaces(shell.spaces.clone().into());
+        let library = window.global::<Library>();
+        library.set_items(shell.library_rows.clone().into());
+        let settings = shell.settings.borrow();
+        library.set_https_only(settings.https_only);
+        library.set_block_ads(settings.block_ads);
+        library.set_do_not_track(settings.do_not_track);
+        library.set_sponsor_block(settings.sponsorblock);
+        drop(settings);
+        shell.apply_settings();
         shell.connect(window);
         shell.refresh();
         Ok(shell)
@@ -236,8 +274,110 @@ impl Shell {
         on!(on_save_opened, |shell, i| shell.open_save(i as usize));
         on!(on_save_folder, |shell, i| shell.show_save(i as usize));
         on!(on_save_dismissed, |shell, i| shell.dismiss_save(i as usize));
+        on!(on_save_paused, |shell, i| shell
+            .toggle_save_pause(i as usize));
         on!(on_find_closed, |shell| shell.close_find());
         on!(on_editor_closed, |shell| shell.close_panels());
+        let lib = window.global::<Library>();
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_closed(move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.close_library();
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_mode_changed(move |mode: slint::SharedString| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.library_mode(mode.as_str());
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_edited(move |_| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.refresh_library();
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_chosen(move |i| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.library_chosen(i.max(0) as usize);
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_removed(move |i| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.library_removed(i.max(0) as usize);
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_cleared(move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.library_cleared();
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_setting_toggled(move |name: slint::SharedString, on| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.library_setting(name.as_str(), on);
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_clear_data(move |what: slint::SharedString| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.clear_data(what.as_str());
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_import_bookmarks(move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.import_bookmarks();
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_set_default(move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.set_default_browser();
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_export_bookmarks(move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.export_bookmarks();
+                }
+            });
+        }
+        lib.on_open_downloads(move || {
+            crate::saves::show(&crate::saves::folder());
+        });
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_toggle_bookmark(move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.toggle_bookmark();
+                }
+            });
+        }
         let shell = Rc::downgrade(self);
         window.on_shortcut(move |text, m| {
             let shell = shell.upgrade();
@@ -262,6 +402,78 @@ impl Shell {
     pub fn open(self: &Rc<Self>, url: &str) {
         self.state.borrow_mut().add_tab(url, None, true);
         self.show();
+    }
+
+    /// Open what another app asked for, which has no business in a private space.
+    pub fn open_from_outside(self: &Rc<Self>, url: &str) {
+        self.state.borrow_mut().show_public();
+        self.close_panels();
+        self.open(url);
+    }
+
+    /// Answers the desktop's search.
+    pub fn answer_outside(self: &Rc<Self>, request: crate::serve::Request) -> serde_json::Value {
+        use crate::serve::Request;
+        use serde_json::json;
+        match request {
+            Request::Open { url } => {
+                if web::origin(&url).is_none() {
+                    return json!({ "error": "only web addresses can be opened" });
+                }
+                self.open_from_outside(&url);
+                self.raise();
+            }
+            Request::Show { tab } => {
+                let known = self.state.borrow().tab(tab).is_some();
+                if !known || self.private(tab) {
+                    return json!({ "error": "there is no such tab" });
+                }
+                self.show_tab(tab);
+                self.raise();
+            }
+            Request::Query { query, limit } => {
+                let query = query.trim().to_lowercase();
+                if query.is_empty() {
+                    return json!({ "hits": [] });
+                }
+                let limit = limit.min(20);
+                let mut hits = Vec::new();
+                let mut seen = HashSet::new();
+                let state = self.state.borrow();
+                let spaces = state.spaces.iter().filter(|s| !s.private);
+                for (space, tab) in spaces.flat_map(|s| s.tabs.iter().map(move |t| (s, t))) {
+                    let text = format!("{} {}", tab.title, tab.url).to_lowercase();
+                    if query.split_whitespace().all(|w| text.contains(w)) {
+                        seen.insert(tab.url.clone());
+                        hits.push(json!({
+                            "kind": "tab", "tab": tab.id, "url": tab.url,
+                            "title": name(&tab.title, &tab.url), "space": space.name,
+                        }));
+                    }
+                }
+                let marks = self.bookmarks.borrow().search(&query, limit);
+                let visits = self.history.borrow().search(&query, limit);
+                let marks = marks.into_iter().map(|b| ("bookmark", b.url, b.title));
+                let visits = visits.into_iter().map(|v| ("history", v.url, v.title));
+                for (kind, url, title) in marks.chain(visits) {
+                    if seen.insert(url.clone()) {
+                        hits.push(json!({
+                            "kind": kind, "url": url, "title": name(&title, &url),
+                        }));
+                    }
+                }
+                hits.truncate(limit);
+                return json!({ "hits": hits });
+            }
+        }
+        json!({ "ok": true })
+    }
+
+    pub fn raise(&self) {
+        use slint::winit_030::WinitWindowAccessor;
+        if let Some(window) = self.window.upgrade() {
+            window.window().with_winit_window(|w| w.focus_window());
+        }
     }
 
     pub fn close_all(&self) {
@@ -291,7 +503,7 @@ impl Shell {
             let state = self.state.borrow();
             let space = state.space();
             let tab = space.active.and_then(|id| state.tab(id)).cloned();
-            (tab, (space.id, space.own_logins))
+            (tab, (space.id, space.own_logins, space.private))
         };
         let id = tab.as_ref().map(|t| t.id);
         if self.shown.get() != id || self.page().is_none() {
@@ -320,6 +532,7 @@ impl Shell {
                         logins.as_mut(),
                         self.listener(tab.id),
                     );
+                    page.set_private(space.2);
                     self.pages.borrow_mut().insert(tab.id, page.clone());
                     page
                 });
@@ -350,8 +563,13 @@ impl Shell {
             return Some(logins.clone());
         }
         let folder = self.profile.join(format!("space-{space}"));
+        let private = {
+            let state = self.state.borrow();
+            state.spaces.iter().any(|s| s.id == space && s.private)
+        };
         let settings = RequestContextSettings {
-            cache_path: folder.to_str()?.into(),
+            // Without a folder, everything stays in memory.
+            cache_path: if private { "" } else { folder.to_str()? }.into(),
             ..Default::default()
         };
         let logins = request_context_create_context(Some(&settings), None)?;
@@ -375,19 +593,68 @@ impl Shell {
                     self.icon_candidates.borrow_mut().remove(&id);
                 }
                 if let Some(tab) = self.state.borrow_mut().tab_mut(id) {
-                    tab.url = url;
+                    tab.url = url.clone();
+                }
+                if let Some(origin) = web::origin(&url)
+                    && let Some(page) = self.pages.borrow().get(&id).cloned()
+                {
+                    let zoom = self.settings.borrow().zoom(&origin);
+                    page.set_zoom(zoom);
+                }
+                if self.shown.get() == Some(id) {
+                    self.update_bookmarked();
                 }
             }
             Event::Icons(urls) => {
                 self.icon_candidates.borrow_mut().insert(id, urls);
                 self.advance_icons(id);
             }
+            Event::Audio(on) => {
+                let mut playing = self.playing.borrow_mut();
+                if on {
+                    playing.insert(id);
+                } else {
+                    playing.remove(&id);
+                }
+                drop(playing);
+            }
             Event::Title(title) => {
-                if let Some(tab) = self.state.borrow_mut().tab_mut(id) {
+                let private = self.private(id);
+                let mut state = self.state.borrow_mut();
+                if let Some(tab) = state.tab_mut(id) {
+                    if !private {
+                        self.history.borrow_mut().retitle(&tab.url, &title);
+                    }
                     tab.title = title;
                 }
             }
-            Event::Loading => {}
+            Event::Loading => {
+                let muted = self.state.borrow().tab(id).is_some_and(|t| t.muted);
+                if muted && let Some(page) = self.pages.borrow().get(&id).cloned() {
+                    page.set_muted(true);
+                }
+                let finished = self
+                    .pages
+                    .borrow()
+                    .get(&id)
+                    .is_some_and(|page| !page.loading());
+                if finished && !self.private(id) {
+                    let tab = self
+                        .state
+                        .borrow()
+                        .tab(id)
+                        .map(|t| (t.url.clone(), t.title.clone()));
+                    if let Some((url, title)) = tab {
+                        self.history.borrow_mut().remember(&url, &title);
+                    }
+                    if let Some(window) = self.window.upgrade()
+                        && window.global::<Library>().get_open()
+                        && window.global::<Library>().get_mode() == "history"
+                    {
+                        self.refresh_library();
+                    }
+                }
+            }
             Event::Open { url, show } => {
                 self.state.borrow_mut().add_tab(&url, Some(id), show);
                 return self.show();
@@ -407,7 +674,7 @@ impl Shell {
                 }
                 return;
             }
-            Event::Saving(save) => return self.saving(save),
+            Event::Saving(save) => return self.saving(save, self.private(id)),
             Event::Passkey(message) => {
                 let page = self.pages.borrow().get(&id).cloned();
                 if let Some(page) = page {
@@ -489,9 +756,21 @@ impl Shell {
     }
 
     fn close_tab(self: &Rc<Self>, id: Id) {
+        let private = self.private(id);
         let home = self.state.borrow().home_of(id).map(|s| s.id);
         let gone = self.state.borrow_mut().remove_tab(id);
-        if let (Some(home), Some(tab)) = (home, gone) {
+        if private && let Some(home) = home {
+            let empty = {
+                let state = self.state.borrow();
+                let mut all = state.spaces.iter();
+                all.any(|s| s.id == home && s.tabs.is_empty())
+            };
+            // Its last tab takes its cookies and logins along.
+            if empty {
+                self.state.borrow_mut().remove_space(home);
+                self.logins.borrow_mut().remove(&home);
+            }
+        } else if let (Some(home), Some(tab)) = (home, gone) {
             let mut closed = self.closed.borrow_mut();
             closed.push((home, tab.url));
             if closed.len() > 50 {
@@ -535,6 +814,7 @@ impl Shell {
         let state = self.state.borrow();
         let Some(tab) = state.tab(id) else { return };
         let pinned = tab.pinned;
+        let muted = tab.muted;
         let url = tab.url.clone();
         let space = state.space();
         let active = space.active == Some(id);
@@ -568,7 +848,7 @@ impl Shell {
             .tabs
             .iter()
             .any(|t| t.id != id && self.pages.borrow().contains_key(&t.id));
-        let many_tabs = state.space().tabs.len() > 1;
+        let many_tabs = state.space().tabs.iter().any(|t| t.id != id && !t.pinned);
         drop(state);
         let has_url = !url.is_empty();
         let actions = vec![
@@ -576,6 +856,7 @@ impl Shell {
             TabAction::Reload,
             TabAction::Duplicate,
             TabAction::Copy(url.clone()),
+            TabAction::MuteSite,
             TabAction::Unload,
             TabAction::UnloadOthers,
             TabAction::Close,
@@ -608,9 +889,14 @@ impl Shell {
                 apart: false,
             },
             MenuItem {
+                label: if muted { "Unmute tab" } else { "Mute tab" }.into(),
+                enabled: has_url,
+                apart: true,
+            },
+            MenuItem {
                 label: "Unload tab".into(),
                 enabled: loaded && !active,
-                apart: true,
+                apart: false,
             },
             MenuItem {
                 label: "Unload other tabs".into(),
@@ -637,11 +923,16 @@ impl Shell {
         window.set_menu_open(true);
     }
 
+    /// Lets go of the page, and keeps its tab and icon.
     fn unload_page(&self, id: Id) {
+        self.playing.borrow_mut().remove(&id);
         let page = self.pages.borrow_mut().remove(&id);
         if let Some(page) = page {
             page.hide();
             page.close();
+        }
+        if self.shown.get() == Some(id) {
+            self.shown.set(None);
         }
     }
 
@@ -719,7 +1010,27 @@ impl Shell {
                 for other in others {
                     self.unload_page(other);
                 }
+                self.show_tab(id);
+            }
+            TabAction::MuteSite => {
+                let muted = {
+                    let mut state = self.state.borrow_mut();
+                    if let Some(tab) = state.tab_mut(id) {
+                        tab.muted = !tab.muted;
+                        tab.muted
+                    } else {
+                        false
+                    }
+                };
+                let page = self.pages.borrow().get(&id).cloned();
+                if let Some(page) = page {
+                    page.set_muted(muted);
+                }
                 self.refresh();
+                let file = self.profile.join("spaces.json");
+                if let Err(error) = self.state.borrow().save(&file) {
+                    eprintln!("breadweb: could not save the spaces: {error}");
+                }
             }
             TabAction::Close => self.leave_tab(id),
             TabAction::CloseOthers => {
@@ -729,8 +1040,9 @@ impl Shell {
                         .space()
                         .tabs
                         .iter()
+                        // Essentials are there to stay.
+                        .filter(|t| t.id != id && !t.pinned)
                         .map(|t| t.id)
-                        .filter(|other| *other != id)
                         .collect()
                 };
                 for other in others {
@@ -812,7 +1124,15 @@ impl Shell {
         window.set_menu_hit(to.unwrap_or(-1));
     }
 
-    fn saving(&self, save: Save) {
+    /// Whether what this tab does must not be written down.
+    fn private(&self, tab: Id) -> bool {
+        self.state.borrow().is_private(tab)
+    }
+
+    fn saving(&self, save: Save, private: bool) {
+        if !private {
+            self.downloads.borrow_mut().update(&save);
+        }
         let mut saves = self.saves.borrow_mut();
         match saves.iter_mut().find(|s| s.path == save.path) {
             Some(old) => *old = save,
@@ -822,6 +1142,23 @@ impl Shell {
         }
         drop(saves);
         self.draw_saves();
+        if self.window.upgrade().is_some_and(|w| {
+            let ui = w.global::<Library>();
+            ui.get_open() && ui.get_mode() == "downloads"
+        }) {
+            self.refresh_library();
+        }
+    }
+
+    fn toggle_save_pause(&self, i: usize) {
+        let save = self.saves.borrow().get(i).cloned();
+        if let Some(save) = save.filter(|s| s.how == How::Running) {
+            if save.paused {
+                crate::web::resume_saving(&save.path);
+            } else {
+                crate::web::pause_saving(&save.path);
+            }
+        }
     }
 
     fn draw_saves(&self) {
@@ -832,6 +1169,7 @@ impl Shell {
             progress: s.progress(),
             running: s.how == How::Running,
             done: s.how == How::Done,
+            paused: s.paused,
         });
         let items: Vec<_> = items.collect();
         while self.save_rows.row_count() > items.len() {
@@ -959,6 +1297,7 @@ impl Shell {
     }
 
     fn close_page(&self, id: Id) {
+        self.playing.borrow_mut().remove(&id);
         self.favicons.borrow_mut().remove(&id);
         self.icon_candidates.borrow_mut().remove(&id);
         let page = self.pages.borrow_mut().remove(&id);
@@ -977,6 +1316,9 @@ impl Shell {
             return false;
         };
         let is = |key: Key| text.starts_with(char::from(key));
+        if window.global::<Library>().get_open() && self.library_key(text, shift, control) {
+            return true;
+        }
         if self.passwords.is_open() && self.passwords.key(text, shift, control) {
             return true;
         }
@@ -1174,7 +1516,23 @@ impl Shell {
             }
             Action::Zoom(by) => {
                 if let Some(page) = page {
-                    page.zoom(by);
+                    let origin = page
+                        .address()
+                        .and_then(|url| web::origin(&url))
+                        .unwrap_or_default();
+                    let current = self.settings.borrow().zoom(&origin);
+                    let next = if by == 0 {
+                        1.0
+                    } else if by > 0 {
+                        (current * 1.1).min(5.0)
+                    } else {
+                        (current / 1.1).max(0.25)
+                    };
+                    let shown = self.shown.get();
+                    if !shown.is_some_and(|id| self.private(id)) {
+                        self.settings.borrow_mut().set_zoom(&origin, next);
+                    }
+                    page.set_zoom(next);
                 }
             }
             Action::Fullscreen => {
@@ -1185,6 +1543,36 @@ impl Shell {
                 }
             }
             Action::Sidebar => self.sidebar_toggled(),
+            Action::History => self.open_library("history"),
+            Action::Bookmarks => self.open_library("bookmarks"),
+            Action::BookmarkPage => self.toggle_bookmark(),
+            Action::PrivateSpace => {
+                self.state.borrow_mut().show_private();
+                self.show();
+                self.ask(true);
+            }
+            Action::Downloads => self.open_library("downloads"),
+            Action::Settings => self.open_library("settings"),
+            Action::Print => {
+                if let Some(page) = page {
+                    page.print();
+                }
+            }
+            Action::Reader => {
+                if let Some(page) = page {
+                    page.reader();
+                }
+            }
+            Action::SavePage => {
+                if let Some(page) = page {
+                    page.save_page();
+                }
+            }
+            Action::Stop => {
+                if let Some(page) = page.filter(|p| p.loading()) {
+                    page.stop();
+                }
+            }
         }
     }
 
@@ -1310,6 +1698,7 @@ impl Shell {
         self.passkeys.cancel_active();
         if let Some(window) = self.window.upgrade() {
             self.passwords.close();
+            window.global::<Library>().set_open(false);
             window.set_ask_open(false);
             window.set_editor_open(false);
             window.invoke_focus_page();
@@ -1341,7 +1730,10 @@ impl Shell {
         self.suggestions.borrow_mut().clear();
         self.render_hits(text);
         let query = text.trim().to_owned();
-        if query.is_empty() || !words::target(text).is_some_and(|(_, search)| search) {
+        if query.is_empty()
+            || self.state.borrow().space().private
+            || !words::target(text).is_some_and(|(_, search)| search)
+        {
             self.suggest_timer.stop();
             return;
         }
@@ -1441,6 +1833,34 @@ impl Shell {
                     choices.push(Choice::Show(tab.id));
                 }
             }
+            let mut seen_urls = Vec::new();
+            for bookmark in self.bookmarks.borrow().search(trimmed, 3) {
+                if hits.len() >= MOST {
+                    break;
+                }
+                seen_urls.push(bookmark.url.clone());
+                hits.push(Hit {
+                    icon: "star".into(),
+                    title: name(&bookmark.title, &bookmark.url).into(),
+                    note: "Bookmark".into(),
+                });
+                choices.push(Choice::Go(bookmark.url));
+            }
+            for visit in self.history.borrow().search(trimmed, 4) {
+                if hits.len() >= MOST {
+                    break;
+                }
+                if seen_urls.contains(&visit.url) {
+                    continue;
+                }
+                seen_urls.push(visit.url.clone());
+                hits.push(Hit {
+                    icon: "history".into(),
+                    title: name(&visit.title, &visit.url).into(),
+                    note: "History".into(),
+                });
+                choices.push(Choice::Go(visit.url));
+            }
             for prior in self.searches.borrow().terms() {
                 if hits.len() >= MOST {
                     break;
@@ -1498,7 +1918,9 @@ impl Shell {
             None => {}
             Some(Choice::Show(id)) => self.show_tab(id),
             Some(Choice::Go(url)) => {
-                if let Some(query) = words::searched(&url) {
+                if let Some(query) = words::searched(&url)
+                    && !self.state.borrow().space().private
+                {
                     self.searches.borrow_mut().remember(&query);
                 }
                 self.close_panels();
@@ -1510,6 +1932,397 @@ impl Shell {
         }
     }
 
+    fn library_key(self: &Rc<Self>, text: &str, shift: bool, control: bool) -> bool {
+        let Some(window) = self.window.upgrade() else {
+            return false;
+        };
+        let ui = window.global::<Library>();
+        if !ui.get_open() {
+            return false;
+        }
+        let is = |key: Key| text.starts_with(char::from(key));
+        if is(Key::Escape) {
+            self.close_library();
+            return true;
+        }
+        if ui.get_mode() == "settings" {
+            return false;
+        }
+        let count = self.library_choices.borrow().len();
+        if is(Key::Return) {
+            let hit = ui.get_hit().max(0) as usize;
+            self.library_chosen(hit);
+            return true;
+        }
+        if count > 0 && (is(Key::UpArrow) || is(Key::DownArrow)) {
+            let hit = ui.get_hit().max(0) as usize;
+            let step = if is(Key::UpArrow) { count - 1 } else { 1 };
+            ui.set_hit(((hit + step) % count) as i32);
+            return true;
+        }
+        if is(Key::Delete) {
+            let hit = ui.get_hit().max(0) as usize;
+            self.library_removed(hit);
+            return true;
+        }
+        let _ = (shift, control);
+        false
+    }
+
+    fn open_library(self: &Rc<Self>, mode: &str) {
+        self.close_panels();
+        if let Some(window) = self.window.upgrade() {
+            let ui = window.global::<Library>();
+            ui.set_mode(mode.into());
+            ui.set_search("".into());
+            ui.set_status("".into());
+            ui.set_hit(0);
+            ui.set_open(true);
+        }
+        self.refresh_library();
+    }
+
+    fn close_library(&self) {
+        if let Some(window) = self.window.upgrade() {
+            window.global::<Library>().set_open(false);
+            window.invoke_focus_page();
+        }
+    }
+
+    fn library_mode(self: &Rc<Self>, mode: &str) {
+        if let Some(window) = self.window.upgrade() {
+            let ui = window.global::<Library>();
+            ui.set_mode(mode.into());
+            ui.set_search("".into());
+            ui.set_status("".into());
+            ui.set_hit(0);
+        }
+        self.refresh_library();
+    }
+
+    fn refresh_library(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let ui = window.global::<Library>();
+        let mode = ui.get_mode().to_string();
+        let search = ui.get_search().to_string();
+        let mut rows = Vec::new();
+        let mut choices = Vec::new();
+        if mode == "history" {
+            for visit in self.history.borrow().search(&search, 200) {
+                rows.push(BrowserItem {
+                    title: name(&visit.title, &visit.url).into(),
+                    url: words::short(&visit.url).into(),
+                    note: when(visit.time).into(),
+                    icon: "history".into(),
+                    marked: false,
+                });
+                choices.push(LibraryChoice::Open(visit.url));
+            }
+        } else if mode == "bookmarks" {
+            for bookmark in self.bookmarks.borrow().search(&search, 400) {
+                rows.push(BrowserItem {
+                    title: name(&bookmark.title, &bookmark.url).into(),
+                    url: words::short(&bookmark.url).into(),
+                    note: "Bookmark".into(),
+                    icon: "bookmark".into(),
+                    marked: true,
+                });
+                choices.push(LibraryChoice::Open(bookmark.url));
+            }
+        } else if mode == "downloads" {
+            let wanted = search.to_lowercase();
+            for item in self.downloads.borrow().items() {
+                if !wanted.is_empty()
+                    && !item.name.to_lowercase().contains(&wanted)
+                    && !item.url.to_lowercase().contains(&wanted)
+                {
+                    continue;
+                }
+                rows.push(BrowserItem {
+                    title: item.name.clone().into(),
+                    url: item.path.clone().into(),
+                    note: item.note().into(),
+                    icon: "download".into(),
+                    marked: item.done,
+                });
+                choices.push(LibraryChoice::Path(PathBuf::from(&item.path)));
+            }
+        }
+        let count = choices.len();
+        *self.library_choices.borrow_mut() = choices;
+        self.library_rows.set_vec(rows);
+        let hit = if count == 0 {
+            -1
+        } else {
+            ui.get_hit().clamp(0, count as i32 - 1)
+        };
+        ui.set_hit(hit);
+    }
+
+    fn library_chosen(self: &Rc<Self>, i: usize) {
+        let choice = self.library_choices.borrow().get(i).cloned();
+        match choice {
+            Some(LibraryChoice::Open(url)) => {
+                self.close_library();
+                match self.page() {
+                    Some(page) => page.go(&url),
+                    None => self.open(&url),
+                }
+            }
+            Some(LibraryChoice::Path(path)) => {
+                if path.exists() {
+                    saves::show(&path);
+                } else {
+                    saves::show(&saves::folder());
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn library_removed(self: &Rc<Self>, i: usize) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let mode = window.global::<Library>().get_mode().to_string();
+        let choice = self.library_choices.borrow().get(i).cloned();
+        match choice {
+            Some(LibraryChoice::Open(url)) => {
+                if mode == "bookmarks" {
+                    self.bookmarks.borrow_mut().remove(&url);
+                } else if mode == "history" {
+                    self.history.borrow_mut().remove(&url);
+                }
+            }
+            Some(LibraryChoice::Path(path)) => {
+                if mode == "downloads" {
+                    self.downloads.borrow_mut().remove(&path.to_string_lossy());
+                    let active = self.saves.borrow().iter().position(|s| s.path == path);
+                    if let Some(at) = active {
+                        self.dismiss_save(at);
+                    }
+                }
+            }
+            None => {}
+        }
+        self.refresh_library();
+    }
+
+    fn library_cleared(self: &Rc<Self>) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let mode = window.global::<Library>().get_mode().to_string();
+        if mode == "history" {
+            self.history.borrow_mut().clear();
+        } else if mode == "bookmarks" {
+            let mut books = self.bookmarks.borrow_mut();
+            for item in books.items().to_vec() {
+                books.remove(&item.url);
+            }
+        } else if mode == "downloads" {
+            self.downloads.borrow_mut().clear();
+            let count = self.saves.borrow().len();
+            for _ in 0..count {
+                self.dismiss_save(0);
+            }
+        }
+        self.refresh_library();
+        self.update_bookmarked();
+    }
+
+    fn library_setting(&self, name: &str, on: bool) {
+        {
+            let mut settings = self.settings.borrow_mut();
+            match name {
+                "https" => settings.https_only = on,
+                "ads" => settings.block_ads = on,
+                "dnt" => settings.do_not_track = on,
+                "sponsor" => settings.sponsorblock = on,
+                _ => return,
+            }
+            settings.save();
+        }
+        self.apply_settings();
+        if let Some(window) = self.window.upgrade() {
+            window.global::<Library>().set_status(
+                match name {
+                    "https" => {
+                        if on {
+                            "HTTPS only is on"
+                        } else {
+                            "HTTPS only is off"
+                        }
+                    }
+                    "ads" => {
+                        if on {
+                            "Ad blocking is on"
+                        } else {
+                            "Ad blocking is off"
+                        }
+                    }
+                    "dnt" => {
+                        if on {
+                            "Do Not Track is on"
+                        } else {
+                            "Do Not Track is off"
+                        }
+                    }
+                    _ => {
+                        if on {
+                            "SponsorBlock is on"
+                        } else {
+                            "SponsorBlock is off"
+                        }
+                    }
+                }
+                .into(),
+            );
+        }
+    }
+
+    fn apply_settings(&self) {
+        let settings = self.settings.borrow().clone();
+        crate::settings::set_https_only(settings.https_only);
+        crate::web::apply_settings(&settings);
+    }
+
+    fn clear_data(&self, what: &str) {
+        let mut done = Vec::new();
+        if matches!(what, "history" | "all") {
+            self.history.borrow_mut().clear();
+            done.push("history");
+        }
+        if matches!(what, "search" | "all") {
+            self.searches.borrow_mut().clear();
+            done.push("search history");
+        }
+        if matches!(what, "cookies" | "all") {
+            let own: Vec<Id> = {
+                let state = self.state.borrow();
+                let own = state.spaces.iter().filter(|s| s.own_logins);
+                own.map(|s| s.id).collect()
+            };
+            let own: Vec<_> = own.into_iter().filter_map(|id| self.logins(id)).collect();
+            crate::web::clear_browsing_data(&own);
+            done.push("cookies and cache");
+        }
+        if matches!(what, "permissions" | "all") {
+            crate::permissions::clear();
+            done.push("site permissions");
+        }
+        if what == "all" {
+            done.push("downloads");
+            self.downloads.borrow_mut().clear();
+            let count = self.saves.borrow().len();
+            for _ in 0..count {
+                self.dismiss_save(0);
+            }
+        }
+        if let Some(window) = self.window.upgrade() {
+            let message = if done.is_empty() {
+                "Nothing to clear".to_owned()
+            } else {
+                format!("Cleared {}", done.join(", "))
+            };
+            window.global::<Library>().set_status(message.into());
+        }
+        self.refresh_library();
+    }
+
+    fn export_bookmarks(&self) {
+        let path = saves::folder().join("breadweb-bookmarks.html");
+        let message = match std::fs::write(&path, self.bookmarks.borrow().export_html()) {
+            Ok(()) => format!("Saved {}", path.display()),
+            Err(error) => format!("Could not save bookmarks: {error}"),
+        };
+        if let Some(window) = self.window.upgrade() {
+            window.global::<Library>().set_status(message.into());
+        }
+    }
+
+    fn import_bookmarks(self: &Rc<Self>) {
+        // The answer comes through another thread, which cannot hold the shell.
+        thread_local! {
+            static ASKED: RefCell<std::rc::Weak<Shell>> = RefCell::default();
+        }
+        ASKED.set(Rc::downgrade(self));
+        crate::files::ask(
+            crate::files::Ask {
+                want: crate::files::Want::One,
+                title: "Import bookmarks".into(),
+                name: String::new(),
+                kinds: vec![".html".into(), ".htm".into()],
+            },
+            move |paths| {
+                let Some(shell) = ASKED.with_borrow(|s| s.upgrade()) else {
+                    return;
+                };
+                let mut message = "No bookmarks imported".to_owned();
+                if let Some(path) = paths.first()
+                    && let Ok(text) = std::fs::read_to_string(path)
+                {
+                    let count = shell.bookmarks.borrow_mut().import_html(&text);
+                    message = format!("Imported {count} bookmarks");
+                }
+                if let Some(window) = shell.window.upgrade() {
+                    window.global::<Library>().set_status(message.into());
+                }
+                shell.refresh_library();
+            },
+        );
+    }
+
+    fn set_default_browser(&self) {
+        let message = match install_desktop_entry() {
+            Ok(()) => "breadweb is now the default browser".to_owned(),
+            Err(error) => format!("Could not set the default: {error}"),
+        };
+        if let Some(window) = self.window.upgrade() {
+            window.global::<Library>().set_status(message.into());
+        }
+    }
+
+    fn toggle_bookmark(&self) {
+        let tab = {
+            let state = self.state.borrow();
+            let tab = state.space().active.and_then(|id| state.tab(id));
+            tab.map(|t| (t.url.clone(), t.title.clone()))
+        };
+        let Some((url, title)) = tab else { return };
+        let added = self.bookmarks.borrow_mut().toggle(&url, &title);
+        self.update_bookmarked();
+        if let Some(window) = self.window.upgrade() {
+            window.global::<Library>().set_status(
+                if added {
+                    "Bookmark added"
+                } else {
+                    "Bookmark removed"
+                }
+                .into(),
+            );
+        }
+        if window_open(&self.window) {
+            self.refresh_library();
+        }
+    }
+
+    fn update_bookmarked(&self) {
+        if let Some(window) = self.window.upgrade() {
+            let marked = {
+                let state = self.state.borrow();
+                state
+                    .space()
+                    .active
+                    .and_then(|id| state.tab(id))
+                    .is_some_and(|t| self.bookmarks.borrow().contains(&t.url))
+            };
+            window.global::<Library>().set_current_bookmarked(marked);
+        }
+    }
+
     fn edit(&self, id: Option<Id>) {
         let Some(window) = self.window.upgrade() else {
             return;
@@ -1517,7 +2330,7 @@ impl Shell {
         self.close_panels();
         self.editing.set(id);
         let mut state = self.state.borrow_mut();
-        window.set_editor_can_delete(id.is_some() && state.spaces.len() > 1);
+        window.set_editor_can_delete(id.is_some_and(|id| state.can_remove(id)));
         let icons = window.global::<Icons>().get_spaces();
         let unused = icons
             .iter()
@@ -1560,7 +2373,7 @@ impl Shell {
                 Some(space) => {
                     space.name = name.into();
                     space.icon = icon.into();
-                    if space.own_logins != own {
+                    if space.own_logins != own && !space.private {
                         space.own_logins = own;
                         reopen = space.tabs.iter().map(|t| t.id).collect();
                     }
@@ -1633,6 +2446,8 @@ impl Shell {
                 asleep: !pages.contains_key(&t.id),
                 fresh: false,
                 leaving: false,
+                playing: self.playing.borrow().contains(&t.id),
+                muted: t.muted,
             });
             if same {
                 leaving |= update_rows(rows, items.collect());
@@ -1690,6 +2505,12 @@ impl Shell {
         }
         window.set_space_name(space.name.as_str().into());
         window.set_space_own_logins(space.own_logins);
+        window.set_space_private(space.private);
+        let marked = space
+            .active
+            .and_then(|id| state.tab(id))
+            .is_some_and(|t| self.bookmarks.borrow().contains(&t.url));
+        window.global::<Library>().set_current_bookmarked(marked);
         let tab = space.active.and_then(|id| state.tab(id));
         window.set_page_title(tab.map_or("", |t| name(&t.title, &t.url)).into());
         window.set_page_address(tab.map_or("", |t| words::short(&t.url)).into());
@@ -1725,6 +2546,60 @@ fn page_origin(window: &MainWindow) -> (f32, f32) {
     } else {
         (0.0, 0.0)
     }
+}
+
+fn window_open(window: &slint::Weak<MainWindow>) -> bool {
+    window
+        .upgrade()
+        .is_some_and(|w| w.global::<Library>().get_open())
+}
+
+fn when(time: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let age = now.saturating_sub(time);
+    if age < 60 {
+        "Just now".into()
+    } else if age < 3600 {
+        format!("{}m ago", age / 60)
+    } else if age < 86_400 {
+        format!("{}h ago", age / 3600)
+    } else {
+        format!("{}d ago", age / 86_400)
+    }
+}
+
+fn install_desktop_entry() -> std::io::Result<()> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"));
+    let apps = data.join("applications");
+    std::fs::create_dir_all(&apps)?;
+    let exe = std::env::current_exe()?;
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Breadweb\nComment=The web browser for Bread OS\nExec=\"{}\" %U\nTerminal=false\nCategories=Network;WebBrowser;\nMimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;\n",
+        exe.display()
+    );
+    let file = apps.join("breadweb.desktop");
+    std::fs::write(&file, entry)?;
+    let _ = std::process::Command::new("xdg-settings")
+        .args(["set", "default-web-browser", "breadweb.desktop"])
+        .status();
+    for scheme in ["http", "https"] {
+        let _ = std::process::Command::new("xdg-mime")
+            .args([
+                "default",
+                "breadweb.desktop",
+                &format!("x-scheme-handler/{scheme}"),
+            ])
+            .status();
+    }
+    Ok(())
 }
 
 fn essential_columns(width: f32) -> i32 {

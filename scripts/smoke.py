@@ -25,7 +25,7 @@ SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
 LEFT_EDGE, TOP_EDGE = 248, 8
 CTRL, SHIFT, ALT = 29, 42, 56
 MASKS = {CTRL: 4, SHIFT: 1, ALT: 8}
-KEYS = {"down": 108, "enter": 28, "backspace": 14, "end": 107, "tab": 15, "esc": 1, " ": 57, "/": 53, "=": 13, "f11": 87, ".": 52}
+KEYS = {"down": 108, "enter": 28, "backspace": 14, "end": 107, "tab": 15, "esc": 1, " ": 57, "/": 53, "=": 13, "f11": 87, ",": 51, ".": 52}
 for row, first in (("1234567890", 2), ("qwertyuiop", 16), ("asdfghjkl;", 30), ("zxcvbnm", 44)):
     KEYS.update({c: first + i for i, c in enumerate(row)})
 LEFT, RIGHT = 272, 273

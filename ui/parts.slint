@@ -126,6 +126,7 @@ export component Button inherits Rectangle {
 export component Switch inherits Rectangle {
     in-out property <bool> on;
     in property <string> label;
+    callback toggled(on: bool);
     width: 42px;
     height: 24px;
     border-radius: Theme.radius-row;
@@ -134,7 +135,7 @@ export component Switch inherits Rectangle {
     accessible-role: switch;
     accessible-label: label;
     accessible-checked: on;
-    accessible-action-default => { root.on = !root.on; }
+    accessible-action-default => { root.on = !root.on; root.toggled(root.on); }
     Rectangle {
         x: root.on ? 21px : 3px;
         width: 18px;
@@ -150,6 +151,7 @@ export component Switch inherits Rectangle {
         key-pressed(event) => {
             if (event.text == " ") {
                 root.on = !root.on;
+                root.toggled(root.on);
                 return accept;
             }
             reject
@@ -157,7 +159,7 @@ export component Switch inherits Rectangle {
     }
     TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.on = !root.on; }
+        clicked => { root.on = !root.on; root.toggled(root.on); }
     }
 }
 

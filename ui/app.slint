@@ -1,9 +1,10 @@
 import { Icons, Theme } from "theme.slint";
 import { LoginItem, Vault, VaultHints, VaultOffer, VaultPanel } from "vault.slint";
 import { Passkey, PasskeyPanel } from "passkey.slint";
+import { BrowserItem, Library, LibraryPanel } from "library.slint";
 import { Button, Corner, Field, Glyph, IconButton, Switch, Words } from "parts.slint";
 
-export { Icons, LoginItem, Passkey, Theme, Vault }
+export { BrowserItem, Icons, Library, LoginItem, Passkey, Theme, Vault }
 
 export struct TabItem {
     id: int,
@@ -20,6 +21,9 @@ export struct TabItem {
     // Just added, or on its way out.
     fresh: bool,
     leaving: bool,
+    // Sound is coming from it, or it is muted.
+    playing: bool,
+    muted: bool,
 }
 
 export struct SpaceItem {
@@ -43,6 +47,7 @@ export struct SaveItem {
     progress: float,
     running: bool,
     done: bool,
+    paused: bool,
 }
 
 export struct Hit {
@@ -130,9 +135,16 @@ component TabRow inherits Rectangle {
                 transform-rotation: Theme.motion == 0ms ? 0deg : 360deg * mod(animation-tick(), 900ms) / 900ms;
             }
         }
+        if root.tab.playing || root.tab.muted: Glyph {
+            x: parent.width - 48px;
+            y: 11px;
+            name: root.tab.muted ? "mute" : "volume";
+            size: 14px;
+            tint: root.tab.muted ? Theme.mute : Theme.accent;
+        }
         Words {
             x: 36px;
-            width: parent.width - 36px - (cross.visible ? 32px : Theme.space-base);
+            width: parent.width - 36px - (cross.visible ? 32px : Theme.space-base) - (root.tab.playing || root.tab.muted ? 18px : 0px);
             text: root.tab.title;
             overflow: elide;
             color: root.tab.asleep ? Theme.mute : Theme.fg;
@@ -331,6 +343,7 @@ export component MainWindow inherits Window {
     in property <[SpaceItem]> spaces;
     in property <string> space-name;
     in property <bool> space-own-logins;
+    in property <bool> space-private;
     in property <bool> sidebar: true;
     in-out property <length> sidebar-width: 240px;
     // How many Essentials fit across the sidebar.
@@ -399,6 +412,7 @@ export component MainWindow inherits Window {
     callback save-opened(index: int);
     callback save-folder(index: int);
     callback save-dismissed(index: int);
+    callback save-paused(index: int);
 
     public function copy-text(text: string) {
         copier.text = text;
@@ -529,6 +543,8 @@ export component MainWindow inherits Window {
     property <float> ask-amount: ask-open ? 1 : 0;
     animate ask-amount { duration: Theme.fade; easing: ease-out; }
     property <float> vault-amount: Vault.open ? 1 : 0;
+    property <float> library-amount: Library.open ? 1 : 0;
+    animate library-amount { duration: Theme.fade; easing: ease-out; }
     animate vault-amount { duration: Theme.fade; easing: ease-out; }
     property <float> find-amount: find-open ? 1 : 0;
     animate find-amount { duration: Theme.fade; easing: ease-out; }
@@ -854,24 +870,35 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Rectangle {
-                        height: Theme.size-button;
-                        border-radius: Theme.radius-control;
-                        background: address.has-hover ? Theme.raise2 : Theme.raise;
-                        animate background { duration: Theme.fade; }
-                        accessible-role: button;
-                        accessible-label: "Address: " + root.page-address;
-                        accessible-action-default => { root.edit-address(); }
-                        Words {
-                            x: Theme.space-wider;
-                            width: parent.width - 2 * Theme.space-wider;
-                            text: root.page-address == "" ? "Search or go to" : root.page-address;
-                            color: Theme.mute;
-                            overflow: elide;
+                    HorizontalLayout {
+                        spacing: Theme.space-tight;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: Theme.size-button;
+                            border-radius: Theme.radius-control;
+                            background: address.has-hover ? Theme.raise2 : Theme.raise;
+                            animate background { duration: Theme.fade; }
+                            accessible-role: button;
+                            accessible-label: "Address: " + root.page-address;
+                            accessible-action-default => { root.edit-address(); }
+                            Words {
+                                x: Theme.space-wider;
+                                width: parent.width - 2 * Theme.space-wider;
+                                text: root.page-address == "" ? "Search or go to" : root.page-address;
+                                color: Theme.mute;
+                                overflow: elide;
+                            }
+                            address := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.edit-address(); }
+                            }
                         }
-                        address := TouchArea {
-                            mouse-cursor: MouseCursor.pointer;
-                            clicked => { root.edit-address(); }
+                        IconButton {
+                            icon: Library.current-bookmarked ? "star" : "bookmark";
+                            label: Library.current-bookmarked ? "Remove bookmark" : "Bookmark this page";
+                            on: Library.current-bookmarked;
+                            enabled: root.page-address != "";
+                            clicked => { Library.toggle-bookmark(); }
                         }
                     }
 
@@ -909,7 +936,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                         }
                         if root.space-own-logins: Words {
-                            text: "Own logins";
+                            text: root.space-private ? "Nothing is kept" : "Own logins";
                             color: Theme.accent;
                             font-size: Theme.text-note;
                         }
@@ -983,16 +1010,17 @@ export component MainWindow inherits Window {
                             mouse-cursor: save.done ? MouseCursor.pointer : MouseCursor.default;
                             clicked => { root.save-opened(i); }
                         }
-                        Words { x: 10px; y: 7px; width: parent.width - 82px; text: save.name; overflow: elide; }
+                        Words { x: 10px; y: 7px; width: parent.width - (save.running ? 118px : 82px); text: save.name; overflow: elide; }
                         Words {
                             x: 10px;
                             y: 27px;
-                            width: parent.width - 82px;
+                            width: parent.width - (save.running ? 118px : 82px);
                             text: save.note;
                             overflow: elide;
                             color: save.running || save.done ? Theme.mute : Theme.red;
                             font-size: Theme.text-note;
                         }
+                        if save.running: IconButton { x: parent.width - 104px; icon: save.paused ? "play" : "pause"; label: save.paused ? "Resume" : "Pause"; clicked => { root.save-paused(i); } }
                         IconButton { x: parent.width - 70px; icon: "folder"; label: "Show in folder"; clicked => { root.save-folder(i); } }
                         IconButton { x: parent.width - 36px; icon: "x"; label: save.running ? "Stop" : "Dismiss"; clicked => { root.save-dismissed(i); } }
                         if save.running: Rectangle {
@@ -1146,6 +1174,7 @@ export component MainWindow inherits Window {
         }
 
         if Vault.open || root.vault-amount > 0: VaultPanel { amount: root.vault-amount; }
+        if Library.open || root.library-amount > 0: LibraryPanel { amount: root.library-amount; }
         if Passkey.open: PasskeyPanel { }
 
         if root.editor-open || root.editor-amount > 0: Rectangle {

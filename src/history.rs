@@ -28,6 +28,13 @@ impl Searches {
         &self.terms
     }
 
+    pub fn clear(&mut self) {
+        self.terms.clear();
+        if let Err(error) = self.save() {
+            eprintln!("breadweb: could not save search history: {error}");
+        }
+    }
+
     pub fn remember(&mut self, term: &str) {
         let term = term.trim();
         if term.is_empty() {

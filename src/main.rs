@@ -1,4 +1,7 @@
+mod adblock;
+mod browse;
 mod clipboard;
+mod downloads;
 mod fields;
 mod files;
 mod gpu;
@@ -8,9 +11,13 @@ mod keys;
 mod passkey;
 mod passkeys;
 mod passwords;
+mod permissions;
 mod question;
 mod saves;
+mod serve;
+mod settings;
 mod shell;
+mod sponsor;
 mod state;
 mod suggest;
 mod theme;
@@ -19,7 +26,7 @@ mod web;
 mod words;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
     time::{Duration, Instant},
@@ -39,8 +46,8 @@ mod ui {
     slint::include_modules!();
 }
 pub use ui::{
-    Hit, Icons, LoginItem, MainWindow, MenuItem, Passkey, SaveItem, SpaceItem, TabItem, Theme,
-    Vault,
+    BrowserItem, Hit, Icons, Library, LoginItem, MainWindow, MenuItem, Passkey, SaveItem,
+    SpaceItem, TabItem, Theme, Vault,
 };
 
 /// CEF may have work that it does not ask for, so it is never left for longer.
@@ -50,6 +57,7 @@ thread_local! {
     static PUMP: Timer = Timer::default();
     /// How often the window was drawn.
     static DRAWN: Cell<u64> = const { Cell::new(0) };
+    static SHELL: RefCell<std::rc::Weak<Shell>> = RefCell::default();
     static PUMPING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -142,12 +150,45 @@ wrap_browser_process_handler! {
     struct EngineProcess;
 
     impl BrowserProcessHandler {
+        // breadweb was started again, such as for a link in another app.
+        fn on_already_running_app_relaunch(
+            &self,
+            command_line: Option<&mut CommandLine>,
+            folder: Option<&CefString>,
+        ) -> i32 {
+            let mut given = CefStringList::new();
+            if let Some(line) = command_line {
+                line.arguments(Some(&mut given));
+            }
+            let folder = PathBuf::from(folder.map(|f| f.to_string()).unwrap_or_default());
+            let given: Vec<String> = given.into_iter().map(|a| given_address(&a, &folder)).collect();
+            Timer::single_shot(Duration::ZERO, move || {
+                let Some(shell) = SHELL.with_borrow(|s| s.upgrade()) else {
+                    return;
+                };
+                for address in &given {
+                    shell.open_from_outside(address);
+                }
+                shell.raise();
+            });
+            1
+        }
+
         // Called from any thread.
         fn on_schedule_message_pump_work(&self, delay_ms: i64) {
             let delay = Duration::from_millis(delay_ms.max(0) as u64);
             let _ = slint::invoke_from_event_loop(move || pump_in(delay));
         }
     }
+}
+
+/// What to open for an argument, which may be a file.
+fn given_address(given: &str, folder: &std::path::Path) -> String {
+    let file = folder.join(given);
+    if !given.contains("://") && file.exists() {
+        return format!("file://{}", file.display());
+    }
+    words::target(given).map_or_else(|| given.into(), |(address, _)| address)
 }
 
 fn profile() -> anyhow::Result<PathBuf> {
@@ -268,15 +309,20 @@ fn main() -> anyhow::Result<()> {
         .select()?;
     let window = MainWindow::new()?;
 
-    ensure!(
-        initialize(
-            Some(args.as_main_args()),
-            Some(&settings),
-            Some(&mut engine),
-            std::ptr::null_mut(),
-        ) == 1,
-        "CEF did not start"
-    );
+    let running = initialize(
+        Some(args.as_main_args()),
+        Some(&settings),
+        Some(&mut engine),
+        std::ptr::null_mut(),
+    ) == 1;
+    // The breadweb that has this profile open was told what to open.
+    let notified = sys::cef_resultcode_t::CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED;
+    if !running && get_exit_code() == notified as i32 {
+        return Ok(());
+    }
+    ensure!(running, "CEF did not start");
+    adblock::init(&profile);
+    permissions::init(&profile);
 
     let look = theme::Watch::new();
     look.apply(&window);
@@ -292,8 +338,16 @@ fn main() -> anyhow::Result<()> {
 
     let shell = Shell::new(&window, profile)?;
     connect(&window, &shell);
-    if let Some(url) = std::env::args().skip(1).find(|a| !a.starts_with('-')) {
-        shell.open(&url);
+    SHELL.set(std::rc::Rc::downgrade(&shell));
+    let _serving = serve::start(|request| {
+        let shell = SHELL.with_borrow(|s| s.upgrade());
+        shell.map_or_else(|| serde_json::json!({}), |s| s.answer_outside(request))
+    });
+    if let Some(given) = std::env::args().skip(1).find(|a| !a.starts_with('-')) {
+        shell.open(&given_address(
+            &given,
+            &std::env::current_dir().unwrap_or_default(),
+        ));
     }
     let weak = std::rc::Rc::downgrade(&shell);
     window

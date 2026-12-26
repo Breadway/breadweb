@@ -9,7 +9,20 @@ const USED: &str = "breadweb.used";
 const CLIP: &str = "breadweb.clip";
 const PASSKEY: &str = "breadweb.passkey";
 const ICONS: &str = "breadweb.icons";
+const SPONSOR: &str = "breadweb.sponsor";
+const AUDIO: &str = "breadweb.audio";
 const LONGEST: usize = 1024;
+const ADS: &str = "breadweb.ads";
+
+/// Whether ads are blocked, as this page's process was told.
+static BLOCK_ADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// What a new page's process has to know.
+pub fn told() -> Option<DictionaryValue> {
+    let told = dictionary_value_create()?;
+    told.set_bool(Some(&ADS.into()), crate::adblock::enabled().into());
+    Some(told)
+}
 
 /// What a login form was sent with.
 pub struct Used {
@@ -36,6 +49,25 @@ pub fn icons(message: &ProcessMessage) -> Option<IconMsg> {
             .filter_map(|u| u.as_str().map(str::to_owned))
             .collect(),
     })
+}
+
+/// A YouTube video id for SponsorBlock.
+pub fn sponsor(message: &ProcessMessage) -> Option<String> {
+    if CefString::from(&message.name()).to_string() != SPONSOR {
+        return None;
+    }
+    let list = message.argument_list()?;
+    let id = CefString::from(&list.string(0)).to_string();
+    (!id.is_empty()).then_some(id)
+}
+
+/// Whether a page started or stopped making sound.
+pub fn audio(message: &ProcessMessage) -> Option<bool> {
+    if CefString::from(&message.name()).to_string() != AUDIO {
+        return None;
+    }
+    let list = message.argument_list()?;
+    Some(CefString::from(&list.string(0)).to_string() == "1")
 }
 
 /// One message from the passkey helper in a page.
@@ -153,6 +185,66 @@ wrap_v8_handler! {
                 if let Some(value) = value {
                     list.set_string(i, Some(&CefString::from(&value.string_value())));
                 }
+            }
+            frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct AudioSend;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> i32 {
+            let frame = v8_context_get_current_context().and_then(|c| c.frame());
+            let message = process_message_create(Some(&AUDIO.into()));
+            let (Some(frame), Some(mut message), Some(arguments)) = (frame, message, arguments)
+            else {
+                return 1;
+            };
+            let Some(list) = message.argument_list() else {
+                return 1;
+            };
+            if let Some(Some(value)) = arguments.first() {
+                list.set_string(0, Some(&CefString::from(&value.string_value())));
+            }
+            frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct SponsorSend;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> i32 {
+            let frame = v8_context_get_current_context().and_then(|c| c.frame());
+            let message = process_message_create(Some(&SPONSOR.into()));
+            let (Some(frame), Some(mut message), Some(arguments)) = (frame, message, arguments)
+            else {
+                return 1;
+            };
+            let Some(list) = message.argument_list() else {
+                return 1;
+            };
+            if let Some(Some(value)) = arguments.first() {
+                list.set_string(0, Some(&CefString::from(&value.string_value())));
             }
             frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
             1
@@ -285,6 +377,19 @@ wrap_render_process_handler! {
     pub struct Fields;
 
     impl RenderProcessHandler {
+        fn on_browser_created(
+            &self,
+            _browser: Option<&mut Browser>,
+            extra: Option<&mut DictionaryValue>,
+        ) {
+            if let Some(extra) = extra
+                && extra.has_key(Some(&ADS.into())) != 0
+            {
+                let on = extra.bool(Some(&ADS.into())) != 0;
+                BLOCK_ADS.store(on, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
         fn on_context_created(
             &self,
             _browser: Option<&mut Browser>,
@@ -342,6 +447,30 @@ wrap_render_process_handler! {
                     V8Propertyattribute::default(),
                 );
                 frame.execute_java_script(Some(&include_str!("icons.js").into()), None, 0);
+            }
+            if let (Some(global), Some(mut send)) = (
+                context.global(),
+                v8_value_create_function(Some(&"send".into()), Some(&mut SponsorSend::new())),
+            ) {
+                global.set_value_bykey(
+                    Some(&"breadwebSponsorRequest".into()),
+                    Some(&mut send),
+                    V8Propertyattribute::default(),
+                );
+                let ads = BLOCK_ADS.load(std::sync::atomic::Ordering::Relaxed);
+                let script = include_str!("youtube.js").replace("__BREADWEB_ADS__", &ads.to_string());
+                frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+            }
+            if let (Some(global), Some(mut send)) = (
+                context.global(),
+                v8_value_create_function(Some(&"send".into()), Some(&mut AudioSend::new())),
+            ) {
+                global.set_value_bykey(
+                    Some(&"breadwebAudio".into()),
+                    Some(&mut send),
+                    V8Propertyattribute::default(),
+                );
+                frame.execute_java_script(Some(&include_str!("audio.js").into()), None, 0);
             }
         }
 

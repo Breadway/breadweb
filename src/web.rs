@@ -7,10 +7,12 @@ use cef::{rc::Rc, *};
 
 use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
 
+use crate::adblock;
 use crate::fields::{self, Field, PasskeyMsg, Used};
 use crate::files::{self, Ask, Want};
 use crate::question::{self, Kind, Question, Typed};
 use crate::saves::{self, How, Save};
+use crate::sponsor;
 use crate::{
     MainWindow,
     gpu::{Frames, Gpu},
@@ -45,6 +47,46 @@ pub fn stop_saving(path: &std::path::Path) {
     let stop = SAVING.with_borrow_mut(|all| all.remove(path));
     if let Some(stop) = stop {
         stop.cancel();
+    }
+}
+
+pub fn pause_saving(path: &std::path::Path) {
+    let stop = SAVING.with_borrow(|all| all.get(path).cloned());
+    if let Some(stop) = stop {
+        stop.pause();
+    }
+}
+
+pub fn resume_saving(path: &std::path::Path) {
+    let stop = SAVING.with_borrow(|all| all.get(path).cloned());
+    if let Some(stop) = stop {
+        stop.resume();
+    }
+}
+
+/// Apply browser settings that affect pages.
+pub fn apply_settings(settings: &crate::settings::Settings) {
+    adblock::set_enabled(settings.block_ads);
+    adblock::set_dnt(settings.do_not_track);
+    sponsor::set_enabled(settings.sponsorblock);
+}
+
+/// Hand fetched SponsorBlock segments to the page that asked for them.
+pub fn deliver_sponsor(number: u64, video: &str, segments: &serde_json::Value) {
+    let page = PAGES.with_borrow(|all| all.get(&number)?.upgrade());
+    if let Some(page) = page {
+        page.sponsor_segments(video, segments);
+    }
+}
+
+/// Delete the cookies and the cache of the shared logins, and of these.
+pub fn clear_browsing_data(others: &[RequestContext]) {
+    let shared = request_context_get_global_context();
+    for context in shared.iter().chain(others) {
+        if let Some(cookies) = context.cookie_manager(None) {
+            cookies.delete_cookies(None, None, None);
+        }
+        context.clear_http_cache(None);
     }
 }
 
@@ -126,6 +168,8 @@ pub enum Event {
     Passkey(PasskeyMsg),
     /// Where the page's favicon is.
     Icons(Vec<String>),
+    /// The page started or stopped making sound.
+    Audio(bool),
     /// Something happened in the browser's debugging protocol.
     DevtoolsEvent {
         method: String,
@@ -170,6 +214,9 @@ pub struct Page {
     closing: Cell<bool>,
     /// Told to stop drawing, because the window cannot be seen.
     paused: Cell<bool>,
+    muted: Cell<bool>,
+    /// Nothing it is allowed is remembered.
+    private: Cell<bool>,
     loading: Cell<bool>,
     progress: Cell<f32>,
     ways: Cell<(bool, bool)>,
@@ -221,6 +268,8 @@ impl Page {
             shown: Cell::default(),
             closing: Cell::default(),
             paused: Cell::default(),
+            muted: Cell::default(),
+            private: Cell::default(),
             loading: Cell::new(true),
             progress: Cell::new(0.1),
             ways: Cell::default(),
@@ -340,7 +389,7 @@ impl Page {
             Some(&mut client),
             Some(&url.into()),
             Some(&settings),
-            None,
+            fields::told().as_mut(),
             logins,
         );
         if started == 1 {
@@ -461,6 +510,102 @@ impl Page {
                 _ => ZoomCommand::OUT,
             });
         }
+    }
+
+    /// Takes a factor, where 1 is normal. Chromium counts in steps of 1.2 times.
+    pub fn set_zoom(&self, factor: f64) {
+        if let Some(host) = self.host() {
+            host.set_zoom_level(factor.clamp(0.25, 5.0).ln() / 1.2_f64.ln());
+        }
+    }
+
+    pub fn stop(&self) {
+        if let Some(browser) = self.browser() {
+            browser.stop_load();
+        }
+    }
+
+    pub fn set_private(&self, private: bool) {
+        self.private.set(private);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.set(muted);
+        if let Some(host) = self.host() {
+            host.set_audio_muted(muted.into());
+        }
+    }
+
+    pub fn print(&self) {
+        if let Some(host) = self.host() {
+            host.print();
+        }
+    }
+
+    /// A clean reading view, toggled by a second call.
+    pub fn reader(&self) {
+        const SCRIPT: &str = r#"(function () {
+            var old = document.getElementById('breadweb-reader');
+            if (old) { old.remove(); return; }
+            var source = document.querySelector('article') || document.querySelector('main') || document.body;
+            var holder = document.createElement('div');
+            holder.id = 'breadweb-reader';
+            holder.style.cssText = 'position:fixed;inset:0;z-index:2147483647;overflow:auto;background:#f7f4ee;color:#1f1d1a;font:20px/1.65 Georgia,serif;padding:48px 16px;box-sizing:border-box';
+            var col = document.createElement('div');
+            col.style.cssText = 'max-width:720px;margin:0 auto';
+            var close = document.createElement('button');
+            close.textContent = 'Close reader';
+            close.style.cssText = 'float:right;font:13px sans-serif;padding:6px 10px;border-radius:8px;border:1px solid #c9c0b2;background:#fff;cursor:pointer';
+            close.onclick = function () { holder.remove(); };
+            col.appendChild(close);
+            var title = document.createElement('h1');
+            title.textContent = document.title;
+            title.style.cssText = 'font-size:30px;line-height:1.25;margin:0 0 20px';
+            col.appendChild(title);
+            var copy = source.cloneNode(true);
+            copy.querySelectorAll('script,style,nav,header,footer,aside,form,iframe,button').forEach(function (n) { n.remove(); });
+            copy.querySelectorAll('*').forEach(function (n) { n.removeAttribute('style'); n.removeAttribute('class'); n.removeAttribute('id'); });
+            var body = document.createElement('div');
+            body.style.cssText = 'font-size:20px;line-height:1.65';
+            body.innerHTML = copy.innerHTML;
+            col.appendChild(body);
+            holder.appendChild(col);
+            document.documentElement.appendChild(holder);
+        })();"#;
+        if let Some(frame) = self.browser().and_then(|b| b.main_frame()) {
+            frame.execute_java_script(Some(&SCRIPT.into()), None, 0);
+        }
+    }
+
+    pub fn sponsor_segments(&self, video: &str, segments: &serde_json::Value) {
+        let video = serde_json::to_string(video).unwrap_or_else(|_| "\"\"".into());
+        let script = format!(
+            "window.__breadwebSponsor && window.__breadwebSponsor({video}, {});",
+            segments
+        );
+        if let Some(frame) = self.browser().and_then(|b| b.main_frame()) {
+            frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+        }
+    }
+
+    /// Save the page as an MHTML archive into Downloads.
+    pub fn save_page(&self) {
+        self.devtools_call(
+            "Page.captureSnapshot",
+            serde_json::json!({"format": "mhtml"}),
+            |result| {
+                let Ok(result) = result else { return };
+                let Some(data) = result.get("data").and_then(|d| d.as_str()) else {
+                    return;
+                };
+                let folder = saves::folder();
+                let _ = std::fs::create_dir_all(&folder);
+                let path = saves::place(&folder, "page.mhtml", |p| p.exists());
+                if let Err(error) = std::fs::write(&path, data) {
+                    eprintln!("breadweb: could not save page: {error}");
+                }
+            },
+        );
     }
 
     /// Copy the selection of the frame with the keyboard, cutting it if asked.
@@ -902,6 +1047,16 @@ wrap_client! {
             _source: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> i32 {
+            if let Some(video) = message.as_deref().and_then(fields::sponsor) {
+                if frame.is_some_and(|f| f.is_main() != 0) {
+                    sponsor::start(self.page.number, video);
+                }
+                return 1;
+            }
+            if let Some(on) = message.as_deref().and_then(fields::audio) {
+                self.page.tell(Event::Audio(on));
+                return 1;
+            }
             if let Some(icons) = message.as_deref().and_then(fields::icons) {
                 if frame.is_some_and(|f| f.is_main() != 0) {
                     self.page.tell(Event::Icons(icons.urls));
@@ -1196,6 +1351,58 @@ fn in_a_tab(page: &Page, url: Option<&CefString>, how: WindowOpenDisposition) {
     }
 }
 
+wrap_resource_request_handler! {
+    struct PageResource {
+        source: String,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            let Some(request) = request else {
+                return ReturnValue::CONTINUE;
+            };
+            let mut url = CefString::from(&request.url()).to_string();
+            let main = _frame.as_ref().is_some_and(|f| f.is_main() != 0);
+            if main
+                && crate::settings::https_only()
+                && url.starts_with("http://")
+                && !url.starts_with("http://localhost")
+                && !url.starts_with("http://127.0.0.1")
+            {
+                let upgraded = format!("https://{}", &url["http://".len()..]);
+                let cef_url = CefString::from(upgraded.as_str());
+                request.set_url(Some(&cef_url));
+                url = upgraded;
+            }
+            let method = CefString::from(&request.method()).to_string();
+            if adblock::dnt() {
+                let name = CefString::from("DNT");
+                let value = CefString::from("1");
+                request.set_header_by_name(Some(&name), Some(&value), 1);
+            }
+            let kind = adblock::kind(request.resource_type());
+            let source = if self.source.is_empty() {
+                CefString::from(&request.first_party_for_cookies()).to_string()
+            } else {
+                self.source.clone()
+            };
+            if adblock::should_block(&url, &source, &method, kind) {
+                if let Some(callback) = callback {
+                    callback.cancel();
+                }
+                return ReturnValue::CANCEL;
+            }
+            ReturnValue::CONTINUE
+        }
+    }
+}
+
 wrap_request_handler! {
     struct PageRequests {
         page: std::rc::Rc<Page>,
@@ -1203,6 +1410,27 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _is_navigation: i32,
+            _is_download: i32,
+            request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut i32>,
+        ) -> Option<ResourceRequestHandler> {
+            let source = request_initiator
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    request
+                        .as_ref()
+                        .map(|r| CefString::from(&r.first_party_for_cookies()).to_string())
+                })
+                .unwrap_or_default();
+            Some(PageResource::new(source))
+        }
+
         // Called on another thread, where the page must not be touched.
         fn auth_credentials(
             &self,
@@ -1662,11 +1890,14 @@ wrap_download_handler! {
                 How::Running => all.insert(path.clone(), callback.clone()),
                 _ => all.remove(&path),
             });
+            let url = CefString::from(&item.url()).to_string();
             self.page.tell(Event::Saving(Save {
                 path,
+                url,
                 received: item.received_bytes(),
                 total: item.total_bytes(),
                 how,
+                paused: item.is_paused() != 0,
             }));
         }
     }
@@ -1715,15 +1946,35 @@ wrap_permission_handler! {
             if wanted == 0 {
                 return 0;
             }
+            let origin = origin.to_string();
+            let kind = format!("media:{wanted}");
+            let private = self.page.private.get();
+            if !private && let Some(allow) = crate::permissions::decision(&origin, &kind) {
+                if allow {
+                    callback.cont(wanted);
+                } else {
+                    callback.cancel();
+                }
+                return 1;
+            }
+            let saved_origin = origin.clone();
             self.page.ask(Question::new(
                 Kind::Media,
-                format!("{} wants to", site(&origin.to_string())),
+                format!("{} wants to", site(&origin)),
                 &question::media(wanted),
                 "Allow",
                 "Block",
-                move |typed| match typed {
-                    Some(_) => callback.cont(wanted),
-                    None => callback.cancel(),
+                move |typed| {
+                    let allow = typed.is_some();
+                    // Escape also says no, so only a yes is kept.
+                    if allow {
+                        if !private {
+                            crate::permissions::remember(&saved_origin, &kind, true);
+                        }
+                        callback.cont(wanted);
+                    } else {
+                        callback.cancel();
+                    }
                 },
             ));
             1
@@ -1740,16 +1991,33 @@ wrap_permission_handler! {
             let (Some(callback), Some(origin)) = (callback.cloned(), origin) else {
                 return 0;
             };
+            let origin = origin.to_string();
+            let kind = format!("prompt:{wanted}");
+            let private = self.page.private.get();
+            if !private && let Some(allow) = crate::permissions::decision(&origin, &kind) {
+                callback.cont(if allow {
+                    PermissionRequestResult::ACCEPT
+                } else {
+                    PermissionRequestResult::DENY
+                });
+                return 1;
+            }
+            let saved_origin = origin.clone();
             self.page.ask(Question::new(
                 Kind::Permission(id),
-                format!("{} wants to", site(&origin.to_string())),
+                format!("{} wants to", site(&origin)),
                 &question::permission(wanted),
                 "Allow",
                 "Block",
                 move |typed| {
-                    callback.cont(match typed {
-                        Some(_) => PermissionRequestResult::ACCEPT,
-                        None => PermissionRequestResult::DENY,
+                    let allow = typed.is_some();
+                    if allow && !private {
+                        crate::permissions::remember(&saved_origin, &kind, true);
+                    }
+                    callback.cont(if allow {
+                        PermissionRequestResult::ACCEPT
+                    } else {
+                        PermissionRequestResult::DENY
                     });
                 },
             ));
@@ -1786,7 +2054,7 @@ wrap_life_span_handler! {
             info: Option<&mut WindowInfo>,
             client: Option<&mut Option<Client>>,
             _settings: Option<&mut BrowserSettings>,
-            _extra: Option<&mut Option<DictionaryValue>>,
+            extra: Option<&mut Option<DictionaryValue>>,
             _no_javascript: Option<&mut i32>,
         ) -> i32 {
             // Windows that nobody asked for are not opened.
@@ -1797,9 +2065,13 @@ wrap_life_span_handler! {
                 return 1;
             }
             let popup = Page::new(self.page.window.clone(), self.page.gpu.clone(), true);
+            popup.set_private(self.page.private.get());
             info.windowless_rendering_enabled = 1;
             info.shared_texture_enabled = 1;
             *client = Some(Page::client(&popup));
+            if let Some(extra) = extra {
+                *extra = fields::told();
+            }
             self.page.tell(Event::Popup {
                 page: popup,
                 show: how != WindowOpenDisposition::NEW_BACKGROUND_TAB,

@@ -1,0 +1,124 @@
+//! Browser-wide preferences and per-site zoom levels.
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+static HTTPS_ONLY: AtomicBool = AtomicBool::new(false);
+
+pub fn https_only() -> bool {
+    HTTPS_ONLY.load(Ordering::Relaxed)
+}
+
+pub fn set_https_only(on: bool) {
+    HTTPS_ONLY.store(on, Ordering::Relaxed);
+}
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub https_only: bool,
+    #[serde(default = "on")]
+    pub block_ads: bool,
+    #[serde(default)]
+    pub do_not_track: bool,
+    #[serde(default = "on")]
+    pub sponsorblock: bool,
+    #[serde(default)]
+    pub zooms: HashMap<String, f64>,
+    #[serde(skip)]
+    file: PathBuf,
+}
+
+fn on() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            https_only: false,
+            block_ads: true,
+            do_not_track: true,
+            sponsorblock: true,
+            zooms: HashMap::new(),
+            file: PathBuf::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(profile: &Path) -> Self {
+        let file = profile.join("settings.json");
+        let mut value: Self = fs::read_to_string(&file)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        value.file = file;
+        value
+    }
+
+    pub fn save(&self) {
+        if self.file.as_os_str().is_empty() {
+            return;
+        }
+        let new = self.file.with_extension("new");
+        let write = || -> std::io::Result<()> {
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&new)?;
+            out.write_all(&serde_json::to_vec_pretty(self)?)?;
+            fs::rename(new, &self.file)
+        };
+        if let Err(error) = write() {
+            eprintln!("breadweb: could not save settings: {error}");
+        }
+    }
+
+    pub fn zoom(&self, origin: &str) -> f64 {
+        self.zooms.get(origin).copied().unwrap_or(1.0)
+    }
+
+    pub fn set_zoom(&mut self, origin: &str, zoom: f64) {
+        if (zoom - 1.0).abs() < 0.001 {
+            self.zooms.remove(origin);
+        } else {
+            self.zooms
+                .insert(origin.to_owned(), (zoom * 100.0).round() / 100.0);
+        }
+        self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_is_kept_per_site() {
+        let dir = std::env::temp_dir().join(format!("breadweb-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = Settings::load(&dir);
+        assert_eq!(s.zoom("https://a.test"), 1.0);
+        assert!(s.block_ads);
+        s.set_zoom("https://a.test", 1.25);
+        s.https_only = true;
+        s.save();
+        let back = Settings::load(&dir);
+        assert_eq!(back.zoom("https://a.test"), 1.25);
+        assert_eq!(back.zoom("https://b.test"), 1.0);
+        assert!(back.https_only);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

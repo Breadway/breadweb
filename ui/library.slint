@@ -1,0 +1,248 @@
+import { Theme } from "theme.slint";
+import { Button, Field, Glyph, Switch, Words } from "parts.slint";
+
+export struct BrowserItem {
+    title: string,
+    url: string,
+    note: string,
+    icon: string,
+    marked: bool,
+}
+
+export global Library {
+    in-out property <bool> open;
+    // history, bookmarks, downloads or settings.
+    in-out property <string> mode: "history";
+    in-out property <string> search;
+    in-out property <int> hit;
+    in property <[BrowserItem]> items;
+    in-out property <bool> https-only;
+    in-out property <bool> block-ads;
+    in-out property <bool> do-not-track;
+    in-out property <bool> sponsor-block;
+    in-out property <string> status;
+    in-out property <bool> current-bookmarked;
+
+    callback closed();
+    callback mode-changed(mode: string);
+    callback edited(text: string);
+    callback chosen(index: int);
+    callback removed(index: int);
+    callback cleared();
+    callback setting-toggled(name: string, on: bool);
+    callback clear-data(what: string);
+    callback set-default();
+    callback export-bookmarks();
+    callback import-bookmarks();
+    callback open-downloads();
+    callback toggle-bookmark();
+}
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    callback clicked();
+    width: 84px;
+    height: 30px;
+    border-radius: Theme.radius-chip;
+    background: root.on ? Theme.raise2 : over.has-hover ? Theme.raise : transparent;
+    animate background { duration: Theme.fade; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    Words {
+        text: root.text;
+        font-size: Theme.text-note;
+        color: root.on ? Theme.accent : Theme.mute;
+        horizontal-alignment: center;
+    }
+    over := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component LibraryPanel inherits Rectangle {
+    in property <float> amount;
+    background: Theme.shade;
+    opacity: amount;
+    TouchArea { enabled: Library.open; clicked => { Library.closed(); } }
+    Rectangle {
+        y: parent.height * 12% - (1 - root.amount) * 16px;
+        transform-scale: 0.96 + root.amount * 0.04;
+        width: min(680px, parent.width - 48px);
+        height: min(680px, parent.height - 80px);
+        border-radius: Theme.radius-panel;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.line-rest;
+        TouchArea { }
+
+        VerticalLayout {
+            padding: Theme.space-section;
+            spacing: Theme.space-base;
+
+            HorizontalLayout {
+                spacing: Theme.space-base;
+                Glyph {
+                    name: Library.mode == "history" ? "history"
+                        : Library.mode == "bookmarks" ? "bookmark"
+                        : Library.mode == "downloads" ? "download" : "settings";
+                    tint: Theme.accent;
+                    size: 18px;
+                }
+                Words {
+                    horizontal-stretch: 1;
+                    font-size: Theme.text-heading;
+                    text: Library.mode == "history" ? "History"
+                        : Library.mode == "bookmarks" ? "Bookmarks"
+                        : Library.mode == "downloads" ? "Downloads" : "Settings";
+                }
+                Chip { text: "History"; on: Library.mode == "history"; clicked => { Library.mode-changed("history"); } }
+                Chip { text: "Bookmarks"; on: Library.mode == "bookmarks"; clicked => { Library.mode-changed("bookmarks"); } }
+                Chip { text: "Downloads"; on: Library.mode == "downloads"; clicked => { Library.mode-changed("downloads"); } }
+                Chip { text: "Settings"; on: Library.mode == "settings"; clicked => { Library.mode-changed("settings"); } }
+            }
+
+            if Library.mode == "settings": VerticalLayout {
+                alignment: start;
+                spacing: Theme.space-base;
+                Rectangle {
+                    height: 46px;
+                    border-radius: Theme.radius-row;
+                    background: Theme.raise;
+                    Words { x: 12px; y: 5px; text: "HTTPS only"; }
+                    Words { x: 12px; y: 24px; text: "Upgrade page addresses to HTTPS"; color: Theme.mute; font-size: Theme.text-note; }
+                    Switch { x: parent.width - 54px; y: 11px; label: "HTTPS only"; on: Library.https-only; toggled(on) => { Library.setting-toggled("https", on); } }
+                }
+                Rectangle {
+                    height: 46px;
+                    border-radius: Theme.radius-row;
+                    background: Theme.raise;
+                    Words { x: 12px; y: 5px; text: "Block ads and trackers"; }
+                    Words { x: 12px; y: 24px; text: "Filter requests with the ad blocker add-on"; color: Theme.mute; font-size: Theme.text-note; }
+                    Switch { x: parent.width - 54px; y: 11px; label: "Block ads"; on: Library.block-ads; toggled(on) => { Library.setting-toggled("ads", on); } }
+                }
+                Rectangle {
+                    height: 46px;
+                    border-radius: Theme.radius-row;
+                    background: Theme.raise;
+                    Words { x: 12px; y: 5px; text: "Send Do Not Track"; }
+                    Words { x: 12px; y: 24px; text: "Ask sites not to follow you across pages"; color: Theme.mute; font-size: Theme.text-note; }
+                    Switch { x: parent.width - 54px; y: 11px; label: "Do Not Track"; on: Library.do-not-track; toggled(on) => { Library.setting-toggled("dnt", on); } }
+                }
+                Rectangle {
+                    height: 46px;
+                    border-radius: Theme.radius-row;
+                    background: Theme.raise;
+                    Words { x: 12px; y: 5px; text: "SponsorBlock"; }
+                    Words { x: 12px; y: 24px; text: "Skip sponsor, intro, outro and self-promo segments on YouTube"; color: Theme.mute; font-size: Theme.text-note; }
+                    Switch { x: parent.width - 54px; y: 11px; label: "SponsorBlock"; on: Library.sponsor-block; toggled(on) => { Library.setting-toggled("sponsor", on); } }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-base;
+                    Button { text: "Set as default browser"; clicked => { Library.set-default(); } }
+                    Button { text: "Import bookmarks"; clicked => { Library.import-bookmarks(); } }
+                    Button { text: "Export bookmarks"; clicked => { Library.export-bookmarks(); } }
+                    Button { text: "Open downloads folder"; clicked => { Library.open-downloads(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Words { text: "Clear browsing data"; color: Theme.mute; font-size: Theme.text-note; }
+                HorizontalLayout {
+                    spacing: Theme.space-base;
+                    Button { text: "History"; clicked => { Library.clear-data("history"); } }
+                    Button { text: "Search history"; clicked => { Library.clear-data("search"); } }
+                    Button { text: "Cookies and cache"; clicked => { Library.clear-data("cookies"); } }
+                    Button { text: "Site permissions"; clicked => { Library.clear-data("permissions"); } }
+                    Button { text: "Everything"; alarm: true; clicked => { Library.clear-data("all"); } }
+                }
+                if Library.status != "": Words { text: Library.status; color: Theme.accent; wrap: word-wrap; }
+            }
+
+            if Library.mode != "settings": VerticalLayout {
+                spacing: Theme.space-base;
+                property <bool> active: Library.open;
+                changed active => { if (Library.open) { search.take-focus(); } }
+                search := Field {
+                    height: Theme.size-field;
+                    font-size: Theme.text-input;
+                    hint: Library.mode == "history" ? "Search history"
+                        : Library.mode == "bookmarks" ? "Search bookmarks" : "Search downloads";
+                    text <=> Library.search;
+                    edited(text) => { Library.edited(text); }
+                }
+                if Library.items.length == 0: Rectangle {
+                    vertical-stretch: 1;
+                    Words {
+                        text: Library.search == "" ? "Nothing here yet"
+                            : Library.mode == "history" ? "No matching pages"
+                            : Library.mode == "bookmarks" ? "No matching bookmarks" : "No matching downloads";
+                        color: Theme.mute;
+                        horizontal-alignment: center;
+                    }
+                }
+                list := Flickable {
+                    vertical-stretch: 1;
+                    content-height: rows.preferred-height;
+                    rows := VerticalLayout {
+                        alignment: start;
+                        for item[i] in Library.items: Rectangle {
+                            height: 52px;
+                            border-radius: Theme.radius-row;
+                            background: i == Library.hit ? Theme.raise2 : over.has-hover ? Theme.raise : transparent;
+                            accessible-role: button;
+                            accessible-label: item.title + ", " + item.url;
+                            accessible-action-default => { Library.chosen(i); }
+                            over := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { Library.chosen(i); }
+                                pointer-event(event) => {
+                                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                                        Library.removed(i);
+                                    }
+                                }
+                            }
+                            Glyph { x: 12px; name: item.marked ? "star" : item.icon; tint: item.marked ? Theme.accent : Theme.mute; }
+                            Words { x: 42px; y: 7px; width: parent.width - 96px; text: item.title; overflow: elide; }
+                            Words { x: 42px; y: 27px; width: parent.width - 96px; text: item.url; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
+                            if item.note != "": Words {
+                                x: parent.width - 180px;
+                                y: 7px;
+                                width: 130px;
+                                horizontal-alignment: right;
+                                text: item.note;
+                                overflow: elide;
+                                color: Theme.mute;
+                                font-size: Theme.text-note;
+                            }
+                            if true: TouchArea {
+                                x: parent.width - 40px;
+                                y: 10px;
+                                width: 32px;
+                                height: 32px;
+                                mouse-cursor: pointer;
+                                clicked => { Library.removed(i); }
+                                Rectangle {
+                                    width: 30px;
+                                    height: 30px;
+                                    border-radius: Theme.radius-chip;
+                                    background: remove.has-hover ? Theme.raise2 : transparent;
+                                    Glyph { name: "x"; tint: Theme.mute; x: 7px; y: 7px; }
+                                    remove := TouchArea { mouse-cursor: pointer; clicked => { Library.removed(i); } }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-wider;
+                    Words { text: "Enter opens"; color: Theme.mute; font-size: Theme.text-note; }
+                    Words { text: "Delete removes"; color: Theme.mute; font-size: Theme.text-note; }
+                    Words { text: "Esc closes"; color: Theme.mute; font-size: Theme.text-note; }
+                    Rectangle { horizontal-stretch: 1; }
+                    if Library.mode == "history": Button { text: "Clear history"; clicked => { Library.cleared(); } }
+                    if Library.mode == "bookmarks": Button { text: "Clear bookmarks"; clicked => { Library.cleared(); } }
+                    if Library.mode == "downloads": Button { text: "Clear downloads"; clicked => { Library.cleared(); } }
+                    Button { text: "Close"; clicked => { Library.closed(); } }
+                }
+            }
+        }
+    }
+}

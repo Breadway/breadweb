@@ -12,10 +12,12 @@ pub enum How {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Save {
     pub path: PathBuf,
+    pub url: String,
     pub received: i64,
     /// 0 if the server did not say.
     pub total: i64,
     pub how: How,
+    pub paused: bool,
 }
 
 impl Save {
@@ -36,6 +38,9 @@ impl Save {
         match self.how {
             How::Done => format!("{} saved", size(self.received)),
             How::Failed => "Not saved".into(),
+            How::Running if self.paused => {
+                format!("Paused at {}", size(self.received))
+            }
             How::Running if self.total > 0 => {
                 format!("{} of {}", size(self.received), size(self.total))
             }
@@ -44,7 +49,7 @@ impl Save {
     }
 }
 
-fn size(bytes: i64) -> String {
+pub fn size(bytes: i64) -> String {
     let mut size = bytes.max(0) as f64;
     for unit in ["B", "kB", "MB"] {
         if size < 1000.0 {
