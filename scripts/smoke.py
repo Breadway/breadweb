@@ -222,7 +222,22 @@ def visit(path):
     pointer.tap("enter")
 
 
-LOG = open(os.environ.get("BREADWEB_LOG", "/dev/null"), "w")
+def drawing(seconds=3):
+    """Frames from the page, and drawings of the window, in each second."""
+    before = os.path.getsize(LOG.name)
+    time.sleep(seconds + 0.3)
+    with open(LOG.name) as log:
+        log.seek(before)
+        found = re.findall(r"(\d+) frames, window drawn (\d+) times", log.read())
+    return [(int(page), int(window)) for page, window in found]
+
+
+def sway(command):
+    subprocess.run(["swaymsg", command], stdout=subprocess.DEVNULL)
+
+
+os.environ["BREADWEB_STATS"] = "1"
+LOG = open(os.environ.get("BREADWEB_LOG", os.environ["HOME"] + "/breadweb.log"), "w")
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
 port = server.server_port
 threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -334,6 +349,36 @@ try:
     app = start()
     time.sleep(3)
     check("its logins go at the next start", not os.path.exists(folder))
+    stop(app)
+
+    app = start(f"file://{ROOT}/scripts/page.html")
+    expect("the still page opens", r"^ready", 15)
+    pointer.move(*at(1000, 700))
+    time.sleep(3)
+    rates = drawing()
+    check("nothing is drawn while nothing changes", rates and not any(map(any, rates)), rates)
+    pointer.tap("tab", CTRL)
+    pointer.tap("tab", CTRL)
+    pointer.tap("t", CTRL)
+    pointer.tap("esc")
+    time.sleep(3)
+    rates = drawing()
+    check("nor after things have moved", rates and not any(map(any, rates)), rates)
+    stop(app)
+
+    app = start(f"file://{ROOT}/scripts/page.html#spin")
+    expect("the moving page opens", r"^ready", 15)
+    time.sleep(3)
+    rates = drawing()
+    check("a moving page is drawn", rates and all(map(all, rates)), rates)
+    sway("workspace 2")
+    time.sleep(2.5)
+    rates = drawing()
+    check("but not while it cannot be seen", rates and not any(map(any, rates)), rates)
+    sway("workspace 1")
+    time.sleep(1.5)
+    rates = drawing()
+    check("and it goes on when it is seen again", rates and all(map(all, rates)), rates)
     stop(app)
 finally:
     if app.poll() is None:

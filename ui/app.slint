@@ -1,5 +1,5 @@
 import { Icons, Theme } from "theme.slint";
-import { Button, Field, Glyph, IconButton, Switch, Words } from "parts.slint";
+import { Button, Corner, Field, Glyph, IconButton, Switch, Words } from "parts.slint";
 
 export { Icons, Theme }
 
@@ -301,6 +301,8 @@ export component MainWindow inherits Window {
                 x: (root.side - 1) * 240px;
                 width: 240px;
                 opacity: root.side;
+                // Most of the time only the page changes.
+                cache-rendering-hint: true;
                 VerticalLayout {
                     padding: Theme.space-base;
                     padding-right: 0px;
@@ -471,7 +473,6 @@ export component MainWindow inherits Window {
 
                     area := Rectangle {
                         clip: true;
-                        border-radius: Theme.radius-control * root.side;
                         background: Theme.raise;
                         changed width => { root.page-resized(); }
                         changed height => { root.page-resized(); }
@@ -517,6 +518,12 @@ export component MainWindow inherits Window {
                             background: Theme.accent;
                             opacity: root.load-amount;
                             animate width { duration: Theme.motion; easing: ease-out; }
+                        }
+                        for corner in 4: Corner {
+                            side: corner;
+                            x: corner == 1 || corner == 2 ? parent.width - self.width : 0px;
+                            y: corner >= 2 ? parent.height - self.height : 0px;
+                            radius: Theme.radius-control * root.side;
                         }
                         touch := TouchArea {
                             mouse-cursor: root.page-cursor == 1 ? MouseCursor.pointer

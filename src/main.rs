@@ -244,6 +244,20 @@ fn main() -> anyhow::Result<()> {
         .set_rendering_notifier(move |state, api| {
             if matches!(state, slint::RenderingState::AfterRendering) {
                 DRAWN.set(DRAWN.get() + 1);
+                web::drawn();
+                let shell = weak.clone();
+                if shell
+                    .upgrade()
+                    .and_then(|s| s.page())
+                    .is_some_and(|p| p.paused())
+                {
+                    // Not while drawing.
+                    Timer::single_shot(Duration::ZERO, move || {
+                        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
+                            page.resume();
+                        }
+                    });
+                }
             }
             if let (
                 slint::RenderingState::RenderingSetup,
@@ -271,10 +285,13 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("stats: first frame within {:?}", started.elapsed());
             }
             let draws = DRAWN.get();
+            let spent = gpu::spent();
             eprintln!(
-                "stats: {} frames, window drawn {} times",
+                "stats: {} frames, window drawn {} times, frames took {:?} of which waiting {:?}",
                 frames - last.replace(frames),
-                draws - drawn.replace(draws)
+                draws - drawn.replace(draws),
+                spent.0,
+                spent.1,
             );
         });
     }

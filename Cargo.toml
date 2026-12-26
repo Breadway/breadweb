@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+# The version that wgpu uses.
+ash = "0.38"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The CEF build must match this version exactly.

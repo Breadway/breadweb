@@ -6,12 +6,18 @@ use cef::{rc::Rc, *};
 
 use slint::ComponentHandle;
 
-use crate::{MainWindow, gpu::Gpu, keys};
+use crate::{
+    MainWindow,
+    gpu::{Frames, Gpu},
+    keys,
+};
 
 thread_local! {
     /// Pages that CEF has not let go of.
     static OPEN: Cell<usize> = const { Cell::new(0) };
     static FRAMES: Cell<u64> = const { Cell::new(0) };
+    /// Since when a frame has been waiting for the window to be drawn.
+    static WAITING: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 /// CEF must not be stopped before this is 0.
@@ -22,6 +28,14 @@ pub fn open_pages() -> usize {
 pub fn frames() -> u64 {
     FRAMES.get()
 }
+
+/// The window was drawn, so it can be seen.
+pub fn drawn() {
+    WAITING.set(None);
+}
+
+/// A window that is not drawn for this long is on another workspace or covered.
+const UNSEEN: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What a page tells the window around it.
 pub enum Event {
@@ -48,10 +62,14 @@ pub struct Page {
     clicks: Cell<Clicks>,
     shown: Cell<bool>,
     closing: Cell<bool>,
+    /// Told to stop drawing, because the window cannot be seen.
+    paused: Cell<bool>,
     loading: Cell<bool>,
     progress: Cell<f32>,
     ways: Cell<(bool, bool)>,
     cursor: Cell<i32>,
+    frames: Frames,
+    popup_frames: Frames,
     /// The last frame, to show at once when the tab is chosen again.
     picture: RefCell<slint::Image>,
 }
@@ -83,10 +101,13 @@ impl Page {
             clicks: Cell::default(),
             shown: Cell::default(),
             closing: Cell::default(),
+            paused: Cell::default(),
             loading: Cell::new(true),
             progress: Cell::new(0.1),
             ways: Cell::default(),
             cursor: Cell::default(),
+            frames: Frames::default(),
+            popup_frames: Frames::default(),
             picture: RefCell::default(),
         });
         page.measure();
@@ -123,8 +144,33 @@ impl Page {
         page
     }
 
+    fn pause(&self) {
+        if self.shown.get()
+            && !self.paused.replace(true)
+            && let Some(host) = self.host()
+        {
+            host.was_hidden(1);
+        }
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.get()
+    }
+
+    /// Draw again, if it was paused.
+    pub fn resume(&self) {
+        if self.paused.replace(false)
+            && self.shown.get()
+            && let Some(host) = self.host()
+        {
+            host.was_hidden(0);
+        }
+    }
+
     pub fn show(&self) {
         self.shown.set(true);
+        self.paused.set(false);
+        WAITING.set(None);
         if let Some(window) = self.window.upgrade() {
             window.set_page(self.picture.borrow().clone());
             window.set_page_cursor(self.cursor.get());
@@ -138,6 +184,7 @@ impl Page {
 
     pub fn hide(&self) {
         self.shown.set(false);
+        self.paused.set(false);
         self.buttons.set(0);
         if let Some(window) = self.window.upgrade() {
             window.set_popup_open(false);
@@ -147,6 +194,9 @@ impl Page {
             host.set_focus(0);
             host.was_hidden(1);
         }
+        // Only the picture is needed until it is shown again.
+        self.frames.clear();
+        self.popup_frames.clear();
     }
 
     pub fn go(&self, url: &str) {
@@ -368,6 +418,7 @@ wrap_render_handler! {
             if let Some(window) = self.page.window.upgrade() {
                 window.set_popup_open(show != 0);
                 if show == 0 {
+                    self.page.popup_frames.clear();
                     window.set_popup(Default::default());
                 }
             }
@@ -404,8 +455,13 @@ wrap_render_handler! {
             let (Some(window), Some(info)) = (self.page.window.upgrade(), info) else {
                 return;
             };
+            let frames = if kind == PaintElementType::POPUP {
+                &self.page.popup_frames
+            } else {
+                &self.page.frames
+            };
             // SAFETY: this is the callback that the frame belongs to.
-            match unsafe { self.page.gpu.picture(info) } {
+            match unsafe { self.page.gpu.picture(frames, info) } {
                 Ok(picture) if kind == PaintElementType::POPUP => {
                     if self.page.shown.get() {
                         window.set_popup(picture);
@@ -421,6 +477,19 @@ wrap_render_handler! {
                             window.invoke_turn_page(0.0, 0.0);
                         }
                         FRAMES.set(FRAMES.get() + 1);
+                        // The compositor asks for no drawing while the window
+                        // is out of sight. This frame is still to be drawn, so
+                        // the window will be as soon as it is seen again.
+                        let since = WAITING.get().unwrap_or_else(std::time::Instant::now);
+                        WAITING.set(Some(since));
+                        if since.elapsed() > UNSEEN {
+                            let page = self.page.clone();
+                            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                                if WAITING.get().is_some() {
+                                    page.pause();
+                                }
+                            });
+                        }
                     }
                 }
                 Err(error) => eprintln!("breadweb: could not show a frame: {error}"),

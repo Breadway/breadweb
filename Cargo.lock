@@ -613,6 +613,7 @@ name = "breadweb"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "cef",
  "serde",
  "serde_json",
