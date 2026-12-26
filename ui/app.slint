@@ -1,0 +1,75 @@
+export component MainWindow inherits Window {
+    title: page-title == "" ? "Breadweb" : page-title + " - Breadweb";
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    background: #0c0c0c;
+
+    in property <string> page-title;
+    in property <image> page;
+    in property <image> popup;
+    in property <bool> popup-open;
+    in property <length> popup-x;
+    in property <length> popup-y;
+    in property <length> popup-width;
+    in property <length> popup-height;
+
+    out property <length> page-width: area.width;
+    out property <length> page-height: area.height;
+
+    callback page-resized();
+    callback pointer(kind: PointerEventKind, button: PointerEventButton, x: length, y: length, modifiers: KeyboardModifiers);
+    callback scrolled(x: length, y: length, dx: length, dy: length, modifiers: KeyboardModifiers);
+    callback key(text: string, modifiers: KeyboardModifiers, pressed: bool);
+    callback page-focused(focused: bool);
+
+    forward-focus: keys;
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            root.key(event.text, event.modifiers, true);
+            accept
+        }
+        key-released(event) => {
+            root.key(event.text, event.modifiers, false);
+            accept
+        }
+        focus-gained => { root.page-focused(true); }
+        focus-lost => { root.page-focused(false); }
+
+        area := Rectangle {
+            clip: true;
+            changed width => { root.page-resized(); }
+            changed height => { root.page-resized(); }
+
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.page;
+                image-fit: fill;
+            }
+
+            // Dropdowns are drawn by CEF as a second picture.
+            if root.popup-open: Image {
+                x: root.popup-x;
+                y: root.popup-y;
+                width: root.popup-width;
+                height: root.popup-height;
+                source: root.popup;
+                image-fit: fill;
+            }
+
+            touch := TouchArea {
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        keys.focus();
+                    }
+                    root.pointer(event.kind, event.button, self.mouse-x, self.mouse-y, event.modifiers);
+                }
+                scroll-event(event) => {
+                    root.scrolled(self.mouse-x, self.mouse-y, event.delta-x, event.delta-y, event.modifiers);
+                    accept
+                }
+            }
+        }
+    }
+}

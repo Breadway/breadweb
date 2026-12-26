@@ -1,0 +1,32 @@
+[package]
+name = "breadweb"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Breadway/breadweb"
+publish = false
+
+[dependencies]
+anyhow = "1"
+# The CEF build must match this version exactly.
+cef = { version = "=158.1.1", default-features = false, features = ["sandbox", "accelerated_osr"] }
+# Slint's wgpu version must be the one that cef uses.
+slint = { version = "~1.19", default-features = false, features = [
+    "accessibility",
+    "backend-winit-wayland",
+    "compat-1-2",
+    "renderer-femtovg-wgpu",
+    "std",
+    "unstable-wgpu-30",
+] }
+
+[build-dependencies]
+slint-build = "~1.19"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
