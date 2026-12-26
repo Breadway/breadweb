@@ -15,7 +15,7 @@ use serde::Serialize;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::site;
+use crate::{save::Draft, site};
 
 pub type Secret = Zeroizing<String>;
 
@@ -369,6 +369,43 @@ impl Vault {
             None => Secret::default(),
         };
         Ok((Zeroizing::new(known.login.user.clone()), secret))
+    }
+
+    /// A login to save, already encrypted.
+    pub fn draft(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        user: &str,
+        secret: Option<&str>,
+        page: Option<&Url>,
+        password: Option<&str>,
+    ) -> Result<Draft> {
+        ensure!(!name.trim().is_empty(), "it needs a name");
+        let open = self.opened()?;
+        let entry = id.map(|id| self.entry(id, password)).transpose()?;
+        let entry = entry.map(|(entry, ..)| entry);
+        let (keys, own) = match entry {
+            Some(entry) => open.keys(entry)?,
+            None => (&open.own, None),
+        };
+        let keys = own.as_ref().unwrap_or(keys);
+        let seal = |text: &str| {
+            let sealed = CipherString::encrypt_symmetric(keys, text.as_bytes())?;
+            anyhow::Ok(sealed.to_string())
+        };
+        let page = page.filter(|p| matches!(p.scheme(), "http" | "https"));
+        Ok(Draft {
+            server: self.config.base_url(),
+            id: id.map(str::to_owned),
+            key: entry.and_then(|e| e.key.clone()),
+            name: seal(name.trim())?,
+            user: seal(user.trim())?,
+            secret: secret.map(seal).transpose()?,
+            site: page
+                .map(|p| seal(&p.origin().ascii_serialization()))
+                .transpose()?,
+        })
     }
 
     /// One part of a login, for the user to copy.

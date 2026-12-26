@@ -439,14 +439,14 @@ impl Page {
 
     /// Put a login into the page, if it is still on the same site. Frames from
     /// other sites are never given one.
-    pub fn fill(&self, address: &str, user: &str, password: &str) {
+    pub fn fill(&self, address: &str, user: &str, password: &str, fresh: bool) {
         let frame = self.browser().and_then(|b| b.main_frame());
         let (Some(frame), Some(origin)) = (frame, origin(address)) else {
             return;
         };
         let text = |t: &str| serde_json::Value::from(t).to_string();
         let script = format!(
-            "{}({}, {}, {})",
+            "{}({}, {}, {}, {fresh})",
             include_str!("fill.js").trim_end(),
             text(&origin),
             text(user),
@@ -1040,7 +1040,7 @@ wrap_request_handler! {
 }
 
 /// The scheme, host and port of an address, as pages see them.
-fn origin(url: &str) -> Option<String> {
+pub fn origin(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     if !matches!(scheme, "http" | "https") {
         return None;

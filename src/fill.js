@@ -1,4 +1,4 @@
-((origin, user, password) => {
+((origin, user, password, fresh) => {
   "use strict";
   // The page may have changed since the login was chosen for it.
   if (location.origin !== origin) return;
@@ -16,7 +16,15 @@
     e.dispatchEvent(new Event("change", { bubbles: true }));
   };
   const fields = [...document.querySelectorAll("input")].filter(usable);
-  const secrets = fields.filter((e) => e.type === "password" && e.autocomplete !== "new-password");
+  if (fresh) {
+    // A new password goes where one is chosen, and is often asked for twice.
+    const all = fields.filter((e) => e.type === "password");
+    const chosen = all.filter((e) => e.autocomplete === "new-password");
+    const empty = all.filter((e) => !e.value);
+    for (const e of chosen.length ? chosen : empty) put(e, password);
+    password = "";
+  }
+  const secrets = fields.filter((e) => e.type === "password" && (fresh || e.autocomplete !== "new-password"));
   const now = document.activeElement;
   const secret = secrets.find((e) => e === now) ||
     secrets.find((e) => now && e.form && e.form === now.form) || secrets[0];

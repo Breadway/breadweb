@@ -29,7 +29,7 @@ Input, title, check, shot, failures = (
 )
 CTRL, SHIFT, KEYS = smoke["CTRL"], smoke["SHIFT"], smoke["KEYS"]
 http = smoke["http"]
-KEYS.update({"p": 25, "@": 3})
+KEYS.update({"@": 3})
 
 FORM = """<!doctype html><title>form</title><body style="margin:0">
 <form><input name=email type=email style="width:300px;height:60px"><br>
@@ -208,6 +208,20 @@ def main():
     expect("but is with the master password", "[guard]", "[gold]")
 
     smoke["visit_url"].__globals__["pointer"] = keys
+    smoke["visit_url"](f"{here}/join")
+    expect("an empty form", "form [] []")
+    keys.tap("l", CTRL, SHIFT)
+    time.sleep(0.7)
+    keys.tap("n", CTRL)
+    time.sleep(0.7)
+    keys.type("miller")
+    time.sleep(0.2)
+    shot("vault-edit")
+    keys.tap("enter")
+    expect("a new login is saved and filled", "[miller]")
+    made = title().split("[miller] [")[1].split("]")[0]
+    check("with a made-up password", len(made) == 20 and "gold" not in made, made)
+
     smoke["visit_url"](f"http://127.0.0.1:{site.server_port}/")
     expect("the same page at another address", "form []")
     keys.tap("l", CTRL, SHIFT)

@@ -12,7 +12,7 @@ export struct LoginItem {
 
 export global Vault {
     in-out property <bool> open;
-    // wait, new, code, locked, guarded, open or broken.
+    // wait, new, code, locked, guarded, open, edit or broken.
     in-out property <string> state;
     in-out property <string> error;
     in-out property <bool> busy;
@@ -28,6 +28,13 @@ export global Vault {
     in property <[LoginItem]> logins;
     in-out property <int> hit;
 
+    in-out property <bool> edit-new;
+    in-out property <string> edit-name;
+    in-out property <string> edit-user;
+    in-out property <string> edit-secret;
+
+    callback compose();
+    callback generate();
     callback closed();
     callback submitted();
     callback edited(text: string);
@@ -77,6 +84,7 @@ export component VaultPanel inherits Rectangle {
                     font-size: Theme.text-heading;
                     text: Vault.state == "new" ? "Log in to Bitwarden"
                         : Vault.state == "code" ? "One more step"
+                        : Vault.state == "edit" ? (Vault.edit-new ? "New login" : "Edit login")
                         : Vault.state == "guarded" ? "This login is protected"
                         : Vault.state == "locked" ? "Unlock your passwords" : "Passwords";
                 }
@@ -98,6 +106,19 @@ export component VaultPanel inherits Rectangle {
                 changed turn => { code.take-focus(); }
                 Words { text: "Enter the code from " + Vault.code-from + "."; color: Theme.mute; wrap: word-wrap; }
                 code := Field { hint: "Code"; text <=> Vault.code; }
+            }
+            if Vault.state == "edit": VerticalLayout {
+                property <int> turn: Vault.turn;
+                spacing: Theme.space-base;
+                init => { user.take-focus(); }
+                changed turn => { user.take-focus(); }
+                Field { hint: "Name"; text <=> Vault.edit-name; }
+                user := Field { hint: "Username or email"; text <=> Vault.edit-user; }
+                HorizontalLayout {
+                    spacing: Theme.space-base;
+                    Field { horizontal-stretch: 1; hint: Vault.edit-new ? "Password" : "New password, or leave it empty"; text <=> Vault.edit-secret; }
+                    Button { text: "Generate"; clicked => { Vault.generate(); } }
+                }
             }
             if Vault.state == "locked" || Vault.state == "guarded": VerticalLayout {
                 property <int> turn: Vault.turn;
@@ -151,10 +172,12 @@ export component VaultPanel inherits Rectangle {
                 HorizontalLayout {
                     spacing: Theme.space-wider;
                     Hint { keys: "Enter"; does: "fill"; }
-                    Hint { keys: "Ctrl+P"; does: "copy password"; }
+                    Hint { keys: "Ctrl+P"; does: "password"; }
                     Hint { keys: "Ctrl+U"; does: "name"; }
                     if Vault.hit >= 0 && Vault.hit < Vault.logins.length && Vault.logins[Vault.hit].has-code: Hint { keys: "Ctrl+O"; does: "code"; }
+                    Hint { keys: "Ctrl+E"; does: "edit"; }
                     Rectangle { horizontal-stretch: 1; }
+                    Button { text: "New"; clicked => { Vault.compose(); } }
                     Button { text: "Lock"; clicked => { Vault.lock(); } }
                 }
             }
@@ -166,7 +189,7 @@ export component VaultPanel inherits Rectangle {
                 if Vault.state == "locked": Button { text: "Log out"; clicked => { Vault.logout(); } }
                 Rectangle { horizontal-stretch: 1; }
                 Button {
-                    text: Vault.busy ? "One moment" : Vault.state == "new" || Vault.state == "code" ? "Log in" : Vault.state == "guarded" ? "Continue" : "Unlock";
+                    text: Vault.busy ? "One moment" : Vault.state == "new" || Vault.state == "code" ? "Log in" : Vault.state == "edit" ? "Save" : Vault.state == "guarded" ? "Continue" : "Unlock";
                     primary: true;
                     clicked => { Vault.submitted(); }
                 }

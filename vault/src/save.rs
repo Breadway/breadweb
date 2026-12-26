@@ -1,0 +1,217 @@
+//! Saves logins on the server. rbw can do this too, but it drops what it does
+//! not know about, such as passkeys.
+
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail, ensure};
+use rbw::pwgen::{Type, pwgen};
+use reqwest::{Client, RequestBuilder, StatusCode, redirect::Policy};
+use serde_json::{Map, Value, json};
+use zeroize::Zeroizing;
+
+use crate::vault::Secret;
+
+/// What a change sends back. The rest of an answer is only for reading.
+const KEPT: [&str; 12] = [
+    "type",
+    "organizationId",
+    "folderId",
+    "favorite",
+    "reprompt",
+    "key",
+    "name",
+    "notes",
+    "fields",
+    "passwordHistory",
+    "login",
+    "archivedDate",
+];
+/// How many old passwords Bitwarden keeps.
+const HISTORY: usize = 5;
+
+/// A login on its way to the server. All of its texts are encrypted.
+pub struct Draft {
+    pub server: String,
+    pub id: Option<String>,
+    /// The login's own key, if it has one.
+    pub key: Option<String>,
+    pub name: String,
+    pub user: String,
+    pub secret: Option<String>,
+    pub site: Option<String>,
+}
+
+impl Draft {
+    pub async fn send(self, token: &str) -> Result<()> {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let all = format!("{}/ciphers", self.server);
+        let Some(id) = &self.id else {
+            ask(client.post(all).json(&self.fresh()), token).await?;
+            return Ok(());
+        };
+        let one = format!("{all}/{id}");
+        let now = ask(client.get(&one), token).await?;
+        let changed = self.change(now)?;
+        ask(client.put(one).json(&changed), token).await?;
+        Ok(())
+    }
+
+    fn fresh(&self) -> Value {
+        let sites: Vec<Value> = self
+            .site
+            .iter()
+            .map(|site| json!({ "uri": site, "match": null }))
+            .collect();
+        json!({
+            "type": 1,
+            "name": self.name,
+            "notes": null,
+            "favorite": false,
+            "reprompt": 0,
+            "login": {
+                "username": self.user,
+                "password": self.secret,
+                "totp": null,
+                "uris": sites,
+            },
+        })
+    }
+
+    fn change(&self, mut now: Value) -> Result<Value> {
+        // Otherwise nothing could read the new texts.
+        ensure!(
+            now["key"].as_str() == self.key.as_deref(),
+            "it was changed somewhere else, so try again"
+        );
+        ensure!(now["login"].is_object(), "that is not a login");
+        let mut all = Map::new();
+        for name in KEPT {
+            if let Some(value) = now.get_mut(name) {
+                all.insert(name.into(), value.take());
+            }
+        }
+        all.insert("lastKnownRevisionDate".into(), now["revisionDate"].take());
+        all.insert("name".into(), self.name.as_str().into());
+        let mut all = Value::Object(all);
+        let login = &mut all["login"];
+        if let Some(login) = login.as_object_mut() {
+            // An old copy of the first address.
+            login.remove("uri");
+        }
+        login["username"] = self.user.as_str().into();
+        if let Some(secret) = &self.secret {
+            let time = humantime::format_rfc3339_millis(SystemTime::now()).to_string();
+            let old = login["password"].take();
+            login["password"] = secret.as_str().into();
+            login["passwordRevisionDate"] = time.as_str().into();
+            if old.is_string() {
+                let mut history = vec![json!({ "password": old, "lastUsedDate": time })];
+                if let Some(older) = all["passwordHistory"].as_array_mut() {
+                    history.append(older);
+                }
+                history.truncate(HISTORY);
+                all["passwordHistory"] = history.into();
+            }
+        }
+        Ok(all)
+    }
+}
+
+async fn ask(request: RequestBuilder, token: &str) -> Result<Value> {
+    let answer = request
+        .bearer_auth(token)
+        .header("Bitwarden-Client-Name", "cli")
+        .header("Bitwarden-Client-Version", "2026.10.0")
+        .header("Device-Type", "8")
+        .send()
+        .await
+        .context("the server did not answer")?;
+    match answer.status() {
+        status if status.is_success() => Ok(answer.json().await?),
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => bail!("you may not change this login"),
+        status => bail!("the server did not save it ({status})"),
+    }
+}
+
+/// Three groups, which most sites take and which can be typed over.
+pub fn generate() -> Secret {
+    loop {
+        let letters = Zeroizing::new(pwgen(Type::NoSymbols, 18));
+        let has = |kind: fn(&char) -> bool| letters.chars().any(|c| kind(&c));
+        if has(char::is_ascii_digit)
+            && has(char::is_ascii_lowercase)
+            && has(char::is_ascii_uppercase)
+        {
+            return Zeroizing::new(format!(
+                "{}-{}-{}",
+                &letters[..6],
+                &letters[6..12],
+                &letters[12..]
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(secret: Option<&str>) -> Draft {
+        Draft {
+            server: String::new(),
+            id: Some("1".into()),
+            key: Some("k".into()),
+            name: "new name".into(),
+            user: "new user".into(),
+            secret: secret.map(str::to_owned),
+            site: None,
+        }
+    }
+
+    fn saved() -> Value {
+        json!({
+            "type": 1, "key": "k", "name": "n", "reprompt": 1, "revisionDate": "then",
+            "attachments": [], "passwordHistory": null, "fields": [{ "name": "f" }],
+            "login": {
+                "username": "u", "password": "old", "totp": "t", "uri": "a",
+                "uris": [{ "uri": "a" }], "fido2Credentials": [{ "keyValue": "pass" }],
+            },
+        })
+    }
+
+    #[test]
+    fn a_change_keeps_the_rest() {
+        let all = draft(Some("new")).change(saved()).unwrap();
+        assert_eq!(all["login"]["password"], "new");
+        assert_eq!(all["login"]["username"], "new user");
+        assert_eq!(all["login"]["totp"], "t");
+        assert_eq!(all["login"]["fido2Credentials"][0]["keyValue"], "pass");
+        assert_eq!(all["passwordHistory"][0]["password"], "old");
+        assert_eq!(all["lastKnownRevisionDate"], "then");
+        assert_eq!(
+            (&all["reprompt"], &all["fields"][0]["name"]),
+            (&json!(1), &json!("f"))
+        );
+        assert!(all.get("attachments").is_none());
+
+        let all = draft(None).change(saved()).unwrap();
+        assert_eq!(all["login"]["password"], "old");
+        assert!(all["passwordHistory"].is_null());
+
+        let mut other = saved();
+        other["key"] = "another".into();
+        assert!(draft(None).change(other).is_err());
+    }
+
+    #[test]
+    fn made_up_passwords_have_every_kind() {
+        let one = generate();
+        assert_eq!(one.len(), 20);
+        assert!(one.chars().any(|c| c.is_ascii_digit()));
+        assert!(one.chars().any(|c| c.is_ascii_uppercase()));
+        assert_ne!(*one, *generate());
+    }
+}

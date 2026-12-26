@@ -95,10 +95,15 @@ class Account:
             "/identity/connect/token", urllib.parse.urlencode(form).encode()
         )["access_token"]
 
-    def send(self, path, body):
+    def get(self, path):
+        return self.send(path, None, "GET")
+
+    def send(self, path, body, method="POST"):
         form = isinstance(body, bytes)
         request = urllib.request.Request(
-            self.url + path, body if form else json.dumps(body).encode()
+            self.url + path,
+            body if form or body is None else json.dumps(body).encode(),
+            method=method,
         )
         request.add_header("Accept", "application/json")
         request.add_header("Bitwarden-Client-Name", "cli")
@@ -360,6 +365,34 @@ def main():
     started_at = time.perf_counter()
     vault.ask("fill", id=got["logins"][0]["id"], page="https://site500.com")
     check("filling takes under 16 ms", (time.perf_counter() - started_at) * 1000 < 16)
+
+    made = vault.ask("generate")["text"]
+    check("making a password", len(made) == 20 and made != vault.ask("generate")["text"])
+    new = dict(name="Mill", user="miller", secret="s3cret-new", page="https://mill.com/join?a=b")
+    check("saving a new login", vault.ask("save", **new) == {})
+    got = vault.ask("list", page="https://mill.com")
+    mill = got["logins"][0]
+    check("it is there at once", got["here"] == 1 and mill["site"] == "https://mill.com", mill)
+    filled = vault.ask("fill", id=mill["id"], page="https://mill.com")
+    check("and can be filled", filled == {"user": "miller", "password": "s3cret-new"}, filled)
+
+    # What rbw does not know about has to stay.
+    seen = account.get(f"/api/ciphers/{ids['Guarded']}")
+    passkey = {n: seal("x", account.keys) for n in (
+        "credentialId", "keyType", "keyAlgorithm", "keyCurve", "keyValue", "rpId", "counter", "discoverable")}
+    seen["login"]["fido2Credentials"] = [{**passkey, "creationDate": "2026-01-01T00:00:00.000Z"}]
+    keep = ("type", "name", "notes", "favorite", "reprompt", "login")
+    account.send(f"/api/ciphers/{ids['Guarded']}", {n: seen[n] for n in keep}, "PUT")
+    change = dict(id=ids["Guarded"], name="Guarded", user="richer", secret="s3cret-more")
+    check("changing a guarded login needs the master password",
+          vault.ask("save", **change) == {"error": "guarded"})
+    check("and works with it", vault.ask("save", **change, password=MASTER) == {})
+    now = account.get(f"/api/ciphers/{ids['Guarded']}")
+    check("a change keeps the passkey and the guard",
+          now["login"]["fido2Credentials"][0]["keyValue"] == passkey["keyValue"] and now["reprompt"] == 1)
+    check("and the old password", len(now["passwordHistory"]) == 1)
+    filled = vault.ask("fill", **bank, password=MASTER)
+    check("the new one is filled", filled == {"user": "richer", "password": "s3cret-more"}, filled)
 
     pid = vault.process.pid
     vault.stop()

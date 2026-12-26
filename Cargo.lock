@@ -775,10 +775,12 @@ name = "breadweb-vault"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "humantime",
  "libc",
  "psl",
  "rbw",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

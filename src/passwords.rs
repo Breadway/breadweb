@@ -14,7 +14,7 @@ use slint::{ComponentHandle, Timer, TimerMode, VecModel, platform::Key};
 use crate::{
     LoginItem, MainWindow, Vault,
     vault::{self, Reply},
-    web::Page,
+    web::{Page, origin},
 };
 
 const ROWS: usize = 7;
@@ -49,6 +49,10 @@ pub struct Passwords {
     rows: Rc<VecModel<LoginItem>>,
     /// What needs the master password first.
     guarded: RefCell<Option<(String, Want)>>,
+    /// The login that is changed, or nothing for a new one.
+    changing: RefCell<Option<Login>>,
+    /// What is saved once the master password is given.
+    saving: RefCell<Option<Value>>,
     /// The kind of code that the server asked for.
     code_kind: Cell<Option<u64>>,
     /// Answers for a panel that was closed since are not used.
@@ -67,6 +71,8 @@ impl Passwords {
             found: RefCell::default(),
             rows: Rc::default(),
             guarded: RefCell::default(),
+            changing: RefCell::default(),
+            saving: RefCell::default(),
             code_kind: Cell::default(),
             turn: Cell::default(),
             clipboard: RefCell::default(),
@@ -88,6 +94,8 @@ impl Passwords {
         on!(on_submitted, |me| me.submit());
         on!(on_edited, |me, text| me.search(&text));
         on!(on_chosen, |me, i| me.want(i as usize, Want::Fill));
+        on!(on_compose, |me| me.compose(None));
+        on!(on_generate, |me| me.generate());
         on!(on_lock, |me| me.lock());
         on!(on_logout, |me| me.logout());
         all
@@ -121,6 +129,8 @@ impl Passwords {
         self.turn.set(self.turn.get() + 1);
         self.page.borrow_mut().take();
         self.guarded.borrow_mut().take();
+        self.changing.borrow_mut().take();
+        self.saving.borrow_mut().take();
         self.code_kind.set(None);
         self.logins.borrow_mut().clear();
         self.found.borrow_mut().clear();
@@ -128,6 +138,7 @@ impl Passwords {
             ui.set_open(false);
             ui.set_password("".into());
             ui.set_code("".into());
+            ui.set_edit_secret("".into());
             ui.set_busy(false);
         });
         if let Some(window) = self.window.upgrade() {
@@ -280,6 +291,10 @@ impl Passwords {
                     Ok(_) => me.opened(),
                 });
             }
+            "edit" => self.save(),
+            "guarded" if self.saving.borrow().is_some() => {
+                self.send(Some(password.to_string()));
+            }
             "guarded" => {
                 let wanted = self.guarded.borrow().clone();
                 if let Some((id, want)) = wanted {
@@ -288,6 +303,102 @@ impl Passwords {
             }
             _ => {}
         }
+    }
+
+    /// Show the form for a new login, or for one that is there.
+    fn compose(self: &Rc<Self>, row: Option<usize>) {
+        let login = row.and_then(|row| {
+            let logins = self.logins.borrow();
+            Some(logins[*self.found.borrow().get(row)?].clone())
+        });
+        if row.is_some() && login.is_none() {
+            return;
+        }
+        let fresh = login.is_none();
+        let (name, user) = match &login {
+            Some(login) => (login.name.clone(), login.user.clone()),
+            None => {
+                let site = self.address().and_then(|a| origin(&a)).unwrap_or_default();
+                let host = site.split("://").last().unwrap_or_default();
+                let host = host.strip_prefix("www.").unwrap_or(host);
+                (host.to_owned(), String::new())
+            }
+        };
+        *self.changing.borrow_mut() = login;
+        self.ui(|ui| {
+            ui.set_error("".into());
+            ui.set_edit_new(fresh);
+            ui.set_edit_name(name.into());
+            ui.set_edit_user(user.into());
+            ui.set_edit_secret("".into());
+        });
+        self.state("edit");
+        if fresh {
+            self.generate();
+        }
+    }
+
+    fn generate(self: &Rc<Self>) {
+        self.ask(json!({ "do": "generate" }), |me, reply| match reply {
+            Ok(reply) => {
+                let text = reply["text"].as_str().unwrap_or_default();
+                me.ui(|ui| ui.set_edit_secret(text.into()));
+            }
+            Err(error) => me.error(&error),
+        });
+    }
+
+    fn save(self: &Rc<Self>) {
+        let login = self.changing.borrow().clone();
+        let page = self.address().filter(|a| origin(a).is_some());
+        let request = self.ui(|ui| {
+            let secret = ui.get_edit_secret();
+            json!({
+                "do": "save",
+                "id": login.map(|l| l.id),
+                "name": ui.get_edit_name().as_str(),
+                "user": ui.get_edit_user().as_str(),
+                "secret": (!secret.is_empty()).then_some(secret.as_str()),
+                "page": page,
+            })
+        });
+        *self.saving.borrow_mut() = request;
+        self.send(None);
+    }
+
+    fn send(self: &Rc<Self>, password: Option<String>) {
+        let Some(mut request) = self.saving.borrow().clone() else {
+            return;
+        };
+        if let Some(password) = password {
+            request["password"] = password.into();
+        }
+        let here = match &*self.changing.borrow() {
+            Some(login) => {
+                let logins = self.logins.borrow();
+                logins
+                    .iter()
+                    .take(self.here.get())
+                    .any(|l| l.id == login.id)
+            }
+            None => true,
+        };
+        let saved = request.clone();
+        self.ask(request, move |me, reply| match reply {
+            Err(error) if error == "guarded" => me.state("guarded"),
+            Err(error) => {
+                me.ui(|ui| ui.set_password("".into()));
+                me.error(&error);
+            }
+            Ok(_) => {
+                let text = |name: &str| saved[name].as_str().unwrap_or_default();
+                let page = me.page.borrow().clone();
+                me.close();
+                if let Some(page) = page.filter(|_| here && !text("secret").is_empty()) {
+                    page.fill(text("page"), text("user"), text("secret"), true);
+                }
+            }
+        });
     }
 
     fn opened(self: &Rc<Self>) {
@@ -350,7 +461,7 @@ impl Passwords {
                         let page = me.page.borrow().clone();
                         me.close();
                         if let (Some(page), Some(address)) = (page, asked_on) {
-                            page.fill(&address, text("user"), text("password"));
+                            page.fill(&address, text("user"), text("password"), false);
                         }
                     }
                     Want::Copy(_) => match me.copy(text("text")) {
@@ -399,11 +510,23 @@ impl Passwords {
     /// True if the key was for the panel.
     pub fn key(self: &Rc<Self>, text: &str, shift: bool, control: bool) -> bool {
         let is = |key: Key| text.starts_with(char::from(key));
+        let state = self.ui(|ui| ui.get_state()).unwrap_or_default();
         if is(Key::Escape) {
-            self.close();
+            if state == "edit" {
+                self.ui(|ui| {
+                    ui.set_error("".into());
+                    ui.set_edit_secret("".into());
+                });
+                self.state("open");
+            } else {
+                self.close();
+            }
             return true;
         }
-        let state = self.ui(|ui| ui.get_state()).unwrap_or_default();
+        if state == "edit" && control && !shift && text.eq_ignore_ascii_case("g") {
+            self.generate();
+            return true;
+        }
         if is(Key::Return) && state != "open" {
             self.submit();
             return true;
@@ -423,6 +546,20 @@ impl Passwords {
             return true;
         }
         if control && !shift {
+            match text.to_ascii_lowercase().as_str() {
+                key @ ("n" | "e") => {
+                    // Fields that appear during a key press do not get the keyboard.
+                    let row = (key == "e").then_some(hit);
+                    let me = Rc::downgrade(self);
+                    Timer::single_shot(Duration::ZERO, move || {
+                        if let Some(me) = me.upgrade().filter(|me| me.is_open()) {
+                            me.compose(row);
+                        }
+                    });
+                    return true;
+                }
+                _ => {}
+            }
             let part = match text.to_ascii_lowercase().as_str() {
                 "u" => "user",
                 "p" => "password",

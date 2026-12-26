@@ -3,6 +3,7 @@
 //! It listens on a socket that only this user can open. Each line is a request,
 //! and is answered with one line. Passwords leave it one at a time.
 
+mod save;
 mod site;
 mod vault;
 
@@ -62,6 +63,17 @@ enum Request {
         part: String,
         password: Option<Secret>,
     },
+    Generate,
+    /// Without an id, it is a new login.
+    Save {
+        id: Option<String>,
+        name: String,
+        user: String,
+        /// What it becomes. Without one, it stays as it is.
+        secret: Option<Secret>,
+        page: Option<Url>,
+        password: Option<Secret>,
+    },
 }
 
 struct Shared {
@@ -88,6 +100,31 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
             sync(all).await?;
             return Ok(json!({}));
         }
+        Request::Save {
+            id,
+            name,
+            user,
+            secret,
+            page,
+            password,
+        } => {
+            // The newest version is the one to change.
+            sync(all).await.context("the server did not answer")?;
+            let (draft, tokens) = {
+                let vault = all.vault.lock().await;
+                let password = password.as_ref().map(|p| p.as_str());
+                let secret = secret.as_ref().map(|s| s.as_str());
+                let draft = tokio::task::block_in_place(|| {
+                    vault.draft(id.as_deref(), &name, &user, secret, page.as_ref(), password)
+                })?;
+                (draft, vault.tokens().context("log in first")?)
+            };
+            draft.send(&tokens.0).await?;
+            // It is saved by now, even if this fails.
+            let _ = sync(all).await;
+            return Ok(json!({}));
+        }
+        Request::Generate => return Ok(json!({ "text": *save::generate() })),
         _ => all.vault.lock().await,
     };
     Ok(match request {
@@ -136,7 +173,9 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
             let secret = tokio::task::block_in_place(|| vault.copy(&id, &part, password))?;
             json!({ "text": *secret })
         }
-        Request::Sync => unreachable!("answered above"),
+        Request::Sync | Request::Save { .. } | Request::Generate => {
+            unreachable!("answered above")
+        }
     })
 }
 
