@@ -27,6 +27,8 @@ use zeroize::Zeroizing;
 use vault::{LoggedIn, Secret, Vault};
 
 const LONGEST_LINE: u64 = 64 * 1024;
+/// What breadlock tells breadd once the screen is locked.
+const SCREEN_LOCKED: &str = "bread.lock.locked";
 const SYNC_EVERY: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Deserialize)]
@@ -165,6 +167,30 @@ async fn serve(all: Arc<Shared>, stream: UnixStream) -> Result<()> {
     }
 }
 
+/// Lock whenever the screen does, for as long as breadd is there to tell.
+async fn follow_screen(all: &Shared) -> Result<()> {
+    let folder = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    let path = PathBuf::from(folder).join("bread/breadd.sock");
+    let (read, mut write) = UnixStream::connect(path).await?.into_split();
+    let request = json!({
+        "id": "breadweb-vault",
+        "method": "events.subscribe",
+        "params": { "filter": SCREEN_LOCKED },
+    });
+    write.write_all(format!("{request}\n").as_bytes()).await?;
+    let mut read = BufReader::new(read);
+    loop {
+        let mut line = String::new();
+        if (&mut read).take(LONGEST_LINE).read_line(&mut line).await? == 0 {
+            return Ok(());
+        }
+        let event = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        if event["event"] == SCREEN_LOCKED {
+            all.vault.lock().await.lock();
+        }
+    }
+}
+
 fn socket() -> Result<PathBuf> {
     let folder = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
     let folder = PathBuf::from(folder).join("breadweb");
@@ -230,6 +256,14 @@ async fn run() -> Result<()> {
             if tired.used.lock().await.elapsed() > tired.patience {
                 tired.vault.lock().await.lock();
             }
+        }
+    });
+    let following = all.clone();
+    tokio::spawn(async move {
+        loop {
+            // Without breadd, it still locks when it is not used.
+            let _ = follow_screen(&following).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
     let syncing = all.clone();

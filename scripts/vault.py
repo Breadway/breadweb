@@ -13,6 +13,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -177,6 +178,17 @@ class Vault:
         self.process.wait(5)
 
 
+def stop_vault():
+    """Stops the vault of this test, and not one that the user has open."""
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(os.environ["XDG_RUNTIME_DIR"] + "/breadweb/vault.sock")
+        except OSError:
+            return
+        who = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    os.kill(struct.unpack("3i", who)[0], signal.SIGTERM)
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -228,6 +240,12 @@ def main():
             ),
         ]
     )
+
+    os.mkdir(os.environ["XDG_RUNTIME_DIR"] + "/bread")
+    breadd = socket.socket(socket.AF_UNIX)
+    breadd.bind(os.environ["XDG_RUNTIME_DIR"] + "/bread/breadd.sock")
+    breadd.listen()
+    breadd.settimeout(10)
 
     vault = Vault()
     check("it starts without an account", vault.ask("status")["state"] == "new")
@@ -305,6 +323,22 @@ def main():
         "error" in vault.ask("unlock", password="wrong"),
     )
     check("the right one does", vault.ask("unlock", password=MASTER) == {})
+
+    events = breadd.accept()[0]
+    asked = json.loads(events.makefile().readline())
+    check(
+        "it follows the screen lock",
+        asked["method"] == "events.subscribe"
+        and asked["params"] == {"filter": "bread.lock.locked"},
+        asked,
+    )
+    events.sendall(b'{"id":"breadweb-vault","result":{"subscribed":true}}\n')
+    time.sleep(0.2)
+    check("and stays open until then", vault.ask("status")["state"] == "open")
+    events.sendall(b'{"event":"bread.lock.locked","timestamp":1,"data":{}}\n')
+    time.sleep(0.2)
+    check("it locks with the screen", vault.ask("status")["state"] == "locked")
+    vault.ask("unlock", password=MASTER)
 
     account.add(
         [
@@ -395,9 +429,7 @@ os.environ.update(HOME=HOME, XDG_RUNTIME_DIR=HOME + "/run")
 try:
     main()
 finally:
-    subprocess.run(
-        ["pkill", "-f", ROOT + "/target/release/breadweb-vault"], check=False
-    )
+    stop_vault()
     for process in started:
         process.kill()
     if failures or sys.exc_info()[0]:

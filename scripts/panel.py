@@ -240,10 +240,7 @@ running = []
 try:
     main()
 finally:
-    subprocess.run(
-        ["pkill", "-f", f"{HERE.rsplit('/', 1)[0]}/target/release/breadweb-vault"],
-        check=False,
-    )
+    vault["stop_vault"]()
     for process in running:
         if process.poll() is None:
             process.kill()
