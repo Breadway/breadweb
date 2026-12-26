@@ -300,6 +300,9 @@ impl Shell {
     fn heard(self: &Rc<Self>, id: Id, event: Event) {
         match event {
             Event::Address(url) => {
+                if self.shown.get() == Some(id) {
+                    self.close_hints();
+                }
                 if let Some(tab) = self.state.borrow_mut().tab_mut(id) {
                     tab.url = url;
                 }
@@ -330,6 +333,15 @@ impl Shell {
                 return;
             }
             Event::Saving(save) => return self.saving(save),
+            Event::Field(field) => {
+                let page = self.pages.borrow().get(&id).cloned();
+                if self.shown.get() == Some(id)
+                    && let Some(page) = page
+                {
+                    self.passwords.suggest(&page, field);
+                }
+                return;
+            }
             Event::Found(which, count) => {
                 if self.shown.get() == Some(id)
                     && let Some(window) = self.window.upgrade()
@@ -413,6 +425,10 @@ impl Shell {
         window.set_menu_open(true);
     }
 
+    pub fn close_hints(&self) {
+        self.passwords.close_hints();
+    }
+
     fn close_menu(&self) {
         if let Some(window) = self.window.upgrade() {
             window.set_menu_open(false);
@@ -432,6 +448,7 @@ impl Shell {
                 self.state.borrow_mut().add_tab(&url, Some(tab), show);
                 self.show();
             }
+            Some(web::Choice::Passwords) => self.act(Action::Passwords),
             Some(web::Choice::CopyText(text)) => {
                 if let Some(window) = self.window.upgrade() {
                     window.invoke_copy_text(text.into());
@@ -625,6 +642,9 @@ impl Shell {
         };
         let is = |key: Key| text.starts_with(char::from(key));
         if self.passwords.is_open() && self.passwords.key(text, shift, control) {
+            return true;
+        }
+        if self.passwords.hint_key(text) {
             return true;
         }
         let asking = window.get_ask_open();

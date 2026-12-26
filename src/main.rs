@@ -1,3 +1,4 @@
+mod fields;
 mod files;
 mod gpu;
 mod keys;
@@ -121,6 +122,10 @@ wrap_app! {
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(EngineProcess::new())
         }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(fields::Fields::new())
+        }
     }
 }
 
@@ -192,7 +197,11 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
     });
     let shell = std::rc::Rc::downgrade(all);
     window.on_scrolled(move |x, y, dx, dy, modifiers| {
-        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
+        let shell = shell.upgrade();
+        if let Some(shell) = &shell {
+            shell.close_hints();
+        }
+        if let Some(page) = shell.and_then(|s| s.page()) {
             page.scrolled(x, y, dx, dy, flags(&modifiers));
         }
     });

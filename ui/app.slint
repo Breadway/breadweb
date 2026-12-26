@@ -1,5 +1,5 @@
 import { Icons, Theme } from "theme.slint";
-import { LoginItem, Vault, VaultPanel } from "vault.slint";
+import { LoginItem, Vault, VaultHints, VaultPanel } from "vault.slint";
 import { Button, Corner, Field, Glyph, IconButton, Switch, Words } from "parts.slint";
 
 export { Icons, LoginItem, Theme, Vault }
@@ -696,6 +696,8 @@ export component MainWindow inherits Window {
                         IconButton { icon: "x"; label: "Close"; clicked => { root.find-closed(); } }
                     }
                 }
+
+                if Vault.hint-open: VaultHints { }
 
                 if root.menu-open: TouchArea {
                     pointer-event(event) => {

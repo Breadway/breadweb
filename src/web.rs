@@ -7,6 +7,7 @@ use cef::{rc::Rc, *};
 
 use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
 
+use crate::fields::{self, Field};
 use crate::files::{self, Ask, Want};
 use crate::question::{self, Kind, Question, Typed};
 use crate::saves::{self, How, Save};
@@ -50,6 +51,8 @@ pub fn stop_saving(path: &std::path::Path) {
 /// What a line in the right-click menu does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Choice {
+    /// Open the password panel.
+    Passwords,
     Open {
         url: String,
         show: bool,
@@ -113,6 +116,8 @@ pub enum Event {
         lines: Vec<Line>,
     },
     Saving(Save),
+    /// A login field got the keyboard, or something else did.
+    Field(Option<Field>),
     /// It has something to ask, or no longer does.
     Asks,
     /// The page closed itself.
@@ -252,6 +257,7 @@ impl Page {
 
     fn client(page: &std::rc::Rc<Self>) -> Client {
         PageClient::new(
+            page.clone(),
             PageRender::new(page.clone()),
             PageDisplay::new(page.clone()),
             PageLife::new(page.clone()),
@@ -478,7 +484,7 @@ impl Page {
             Choice::Spell(word) => host.replace_misspelling(Some(&word.as_str().into())),
             Choice::Learn(word) => host.add_word_to_dictionary(Some(&word.as_str().into())),
             // The window does these.
-            Choice::Open { .. } | Choice::CopyText(_) => {}
+            Choice::Open { .. } | Choice::CopyText(_) | Choice::Passwords => {}
         }
     }
 
@@ -637,6 +643,7 @@ impl Page {
 
 wrap_client! {
     struct PageClient {
+        page: std::rc::Rc<Page>,
         render: RenderHandler,
         display: DisplayHandler,
         life: LifeSpanHandler,
@@ -651,6 +658,19 @@ wrap_client! {
     }
 
     impl Client {
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _source: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> i32 {
+            let field = message.and_then(|m| fields::read(m, self.page.scale.get()));
+            let Some(field) = field else { return 0 };
+            self.page.tell(Event::Field(field));
+            1
+        }
+
         fn render_handler(&self) -> Option<RenderHandler> {
             Some(self.render.clone())
         }
@@ -1195,6 +1215,7 @@ fn menu(page: &Page, params: &ContextMenuParams) -> Vec<Line> {
         // The bits of cef_context_menu_edit_state_flags_t.
         let can = params.edit_state_flags().as_ref().0;
         let can = |bit: u32| can & (1 << bit) != 0;
+        add("Fill a login", Choice::Passwords, true, true);
         add("Undo", Choice::Undo, can(0), true);
         add("Redo", Choice::Redo, can(1), false);
         add("Cut", Choice::Cut, can(2), true);

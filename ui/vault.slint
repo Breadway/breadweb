@@ -33,6 +33,16 @@ export global Vault {
     in-out property <string> edit-user;
     in-out property <string> edit-secret;
 
+    // Suggestions under a field of the page.
+    in-out property <bool> hint-open;
+    in property <float> hint-x;
+    in property <float> hint-y;
+    in property <float> hint-width;
+    in property <float> hint-height;
+    in-out property <int> hint-hit;
+    in property <[LoginItem]> hints;
+    callback hint-chosen(index: int);
+
     callback compose();
     callback generate();
     callback closed();
@@ -49,6 +59,48 @@ component Hint inherits HorizontalLayout {
     spacing: 5px;
     Words { text: root.keys; font-size: 11px; color: Theme.accent; }
     Words { text: root.does; font-size: 11px; color: Theme.mute; }
+}
+
+export component VaultHints inherits Rectangle {
+    property <length> below: (Vault.hint-y + Vault.hint-height) * 1px + 4px;
+    property <length> above: Vault.hint-y * 1px - card.height - 4px;
+    card := Rectangle {
+        property <bool> here;
+        init => {
+            if (self.opacity < 1) {
+                self.here = true;
+            }
+        }
+        opacity: here ? 1 : 0;
+        animate opacity { duration: Theme.fade; easing: ease-out; }
+        width: clamp(Vault.hint-width * 1px, 260px, 380px);
+        height: rows.preferred-height;
+        x: clamp(Vault.hint-x * 1px, 0px, max(0px, parent.width - self.width));
+        y: clamp(below + self.height > parent.height && above > 0px ? above : below, 0px, max(0px, parent.height - self.height));
+        border-radius: Theme.radius-card;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.line-rest;
+        TouchArea { }
+        rows := VerticalLayout {
+            padding: 6px;
+            for login[i] in Vault.hints: Rectangle {
+                height: 44px;
+                border-radius: Theme.radius-chip;
+                background: over.has-hover || Vault.hint-hit == i ? Theme.raise2 : transparent;
+                accessible-role: button;
+                accessible-label: login.name + ", " + login.user;
+                accessible-action-default => { Vault.hint-chosen(i); }
+                over := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { Vault.hint-chosen(i); }
+                }
+                Glyph { x: 10px; name: "shield"; tint: Theme.accent; }
+                Words { x: 38px; y: login.user == "" ? (parent.height - self.height) / 2 : 5px; width: parent.width - 48px; text: login.name; overflow: elide; }
+                if login.user != "": Words { x: 38px; y: 24px; width: parent.width - 48px; text: login.user; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
+            }
+        }
+    }
 }
 
 export component VaultPanel inherits Rectangle {

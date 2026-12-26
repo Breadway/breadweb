@@ -5,19 +5,26 @@ use std::{
     io::Write,
     process::{Child, Command, Stdio},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
-use slint::{ComponentHandle, Timer, TimerMode, VecModel, platform::Key};
+use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 
 use crate::{
     LoginItem, MainWindow, Vault,
+    fields::Field,
     vault::{self, Reply},
     web::{Page, origin},
 };
 
 const ROWS: usize = 7;
+const HINTS: usize = 5;
+/// Suggestions cannot be clicked at once, so that a page cannot make them appear
+/// under a click that was meant for something else.
+const SETTLE: Duration = Duration::from_millis(300);
+/// Filling moves the keyboard between fields, which is not a reason to suggest.
+const FILLED: Duration = Duration::from_millis(700);
 /// How long something copied stays on the clipboard.
 const COPIED: Duration = Duration::from_secs(30);
 
@@ -57,6 +64,13 @@ pub struct Passwords {
     code_kind: Cell<Option<u64>>,
     /// Answers for a panel that was closed since are not used.
     turn: Cell<u64>,
+    /// The page with the suggestions, and the logins in them.
+    hint_page: RefCell<Option<Rc<Page>>>,
+    hints: RefCell<Vec<Login>>,
+    hint_rows: Rc<VecModel<LoginItem>>,
+    hint_turn: Cell<u64>,
+    hinted: Cell<Option<Instant>>,
+    filled: Cell<Option<Instant>>,
     clipboard: RefCell<Option<Child>>,
     clearing: Timer,
 }
@@ -75,11 +89,18 @@ impl Passwords {
             saving: RefCell::default(),
             code_kind: Cell::default(),
             turn: Cell::default(),
+            hint_page: RefCell::default(),
+            hints: RefCell::default(),
+            hint_rows: Rc::default(),
+            hint_turn: Cell::default(),
+            hinted: Cell::default(),
+            filled: Cell::default(),
             clipboard: RefCell::default(),
             clearing: Timer::default(),
         });
         let ui = window.global::<Vault>();
         ui.set_logins(all.rows.clone().into());
+        ui.set_hints(all.hint_rows.clone().into());
         macro_rules! on {
             ($event:ident, |$me:ident $(, $arg:ident)*| $do:expr) => {{
                 let $me = Rc::downgrade(&all);
@@ -96,6 +117,7 @@ impl Passwords {
         on!(on_chosen, |me, i| me.want(i as usize, Want::Fill));
         on!(on_compose, |me| me.compose(None));
         on!(on_generate, |me| me.generate());
+        on!(on_hint_chosen, |me, i| me.take_hint(i as usize));
         on!(on_lock, |me| me.lock());
         on!(on_logout, |me| me.logout());
         all
@@ -110,6 +132,8 @@ impl Passwords {
     }
 
     pub fn open(self: &Rc<Self>, page: Option<Rc<Page>>) {
+        self.close_hints();
+        self.turn.set(self.turn.get() + 1);
         *self.page.borrow_mut() = page;
         self.ui(|ui| {
             ui.set_state("wait".into());
@@ -123,6 +147,7 @@ impl Passwords {
 
     /// Close the panel, and forget what was in it.
     pub fn close(&self) {
+        self.close_hints();
         if !self.is_open() {
             return;
         }
@@ -205,20 +230,7 @@ impl Passwords {
                 Ok(reply) => reply,
                 Err(error) => return me.error(&error),
             };
-            let text = |l: &Value, name: &str| l[name].as_str().unwrap_or_default().to_owned();
-            let logins = reply["logins"].as_array().into_iter().flatten().map(|l| {
-                let (name, user) = (text(l, "name"), text(l, "user"));
-                let site = crate::words::short(&text(l, "site")).to_owned();
-                Login {
-                    words: format!("{name} {user} {site}").to_lowercase(),
-                    id: text(l, "id"),
-                    has_code: l["has_code"] == true,
-                    name,
-                    user,
-                    site,
-                }
-            });
-            *me.logins.borrow_mut() = logins.collect();
+            *me.logins.borrow_mut() = logins(&reply, usize::MAX);
             me.here.set(reply["here"].as_u64().unwrap_or(0) as usize);
             me.state("open");
             let typed = me.ui(|ui| ui.get_search()).unwrap_or_default();
@@ -394,6 +406,7 @@ impl Passwords {
                 let text = |name: &str| saved[name].as_str().unwrap_or_default();
                 let page = me.page.borrow().clone();
                 me.close();
+                me.filled.set(Some(Instant::now()));
                 if let Some(page) = page.filter(|_| here && !text("secret").is_empty()) {
                     page.fill(text("page"), text("user"), text("secret"), true);
                 }
@@ -449,6 +462,14 @@ impl Passwords {
             Err(error) if error == "guarded" => {
                 *me.guarded.borrow_mut() = Some((id, want));
                 me.state("guarded");
+                me.ui(|ui| {
+                    ui.set_error("".into());
+                    ui.set_open(true);
+                });
+            }
+            Err(_) if !me.is_open() => {
+                let page = me.page.borrow().clone();
+                me.open(page);
             }
             Err(error) => {
                 me.ui(|ui| ui.set_password("".into()));
@@ -460,6 +481,8 @@ impl Passwords {
                     Want::Fill => {
                         let page = me.page.borrow().clone();
                         me.close();
+                        me.page.borrow_mut().take();
+                        me.filled.set(Some(Instant::now()));
                         if let (Some(page), Some(address)) = (page, asked_on) {
                             page.fill(&address, text("user"), text("password"), false);
                         }
@@ -471,6 +494,136 @@ impl Passwords {
                 }
             }
         });
+    }
+
+    /// Offer the logins of the page under one of its fields.
+    pub fn suggest(self: &Rc<Self>, page: &Rc<Page>, field: Option<Field>) {
+        self.close_hints();
+        let just_filled = self.filled.get().is_some_and(|at| at.elapsed() < FILLED);
+        let address = page.address().filter(|a| origin(a).is_some());
+        let (Some(field), Some(address)) = (field, address) else {
+            return;
+        };
+        if self.is_open() || just_filled {
+            return;
+        }
+        let turn = self.hint_turn.get();
+        *self.hint_page.borrow_mut() = Some(page.clone());
+        let me = Rc::downgrade(self);
+        vault::ask(json!({ "do": "list", "page": address }), move |reply| {
+            let Some(me) = me.upgrade().filter(|me| me.hint_turn.get() == turn) else {
+                return;
+            };
+            match reply {
+                Ok(reply) => {
+                    let here = reply["here"].as_u64().unwrap_or(0) as usize;
+                    me.show_hints(field, logins(&reply, here.min(HINTS)), false);
+                }
+                Err(error) if error == "locked" => {
+                    let weak = Rc::downgrade(&me);
+                    vault::ask(json!({ "do": "status" }), move |reply| {
+                        // Without an account there is nothing to unlock.
+                        let locked = reply.is_ok_and(|r| r["state"] == "locked");
+                        if let Some(me) = weak.upgrade()
+                            && locked
+                            && me.hint_turn.get() == turn
+                        {
+                            me.show_hints(field, Vec::new(), true);
+                        }
+                    });
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn show_hints(&self, field: Field, logins: Vec<Login>, locked: bool) {
+        if logins.is_empty() && !locked {
+            return;
+        }
+        let rows = logins.iter().map(|l| LoginItem {
+            name: l.name.as_str().into(),
+            user: l.user.as_str().into(),
+            site: l.site.as_str().into(),
+            here: true,
+            has_code: l.has_code,
+        });
+        let mut rows: Vec<_> = rows.collect();
+        if locked {
+            rows.push(LoginItem {
+                name: "Unlock Bitwarden".into(),
+                here: true,
+                ..Default::default()
+            });
+        }
+        self.hint_rows.set_vec(rows);
+        *self.hints.borrow_mut() = logins;
+        self.hinted.set(Some(Instant::now()));
+        self.ui(|ui| {
+            ui.set_hint_x(field.x);
+            ui.set_hint_y(field.y);
+            ui.set_hint_width(field.width);
+            ui.set_hint_height(field.height);
+            ui.set_hint_hit(-1);
+            ui.set_hint_open(true);
+        });
+    }
+
+    pub fn close_hints(&self) {
+        self.hint_turn.set(self.hint_turn.get() + 1);
+        self.hint_page.borrow_mut().take();
+        self.hints.borrow_mut().clear();
+        self.ui(|ui| ui.set_hint_open(false));
+    }
+
+    fn take_hint(self: &Rc<Self>, row: usize) {
+        if self.hinted.get().is_none_or(|at| at.elapsed() < SETTLE) {
+            return;
+        }
+        let id = self.hints.borrow().get(row).map(|l| l.id.clone());
+        let page = self.hint_page.borrow().clone();
+        self.close_hints();
+        match id {
+            Some(id) => {
+                *self.page.borrow_mut() = page;
+                self.get(id, Want::Fill, None);
+            }
+            None => self.open(page),
+        }
+    }
+
+    /// True if the key was for the suggestions. Typing goes on in the page.
+    pub fn hint_key(self: &Rc<Self>, text: &str) -> bool {
+        if !self.ui(|ui| ui.get_hint_open()).unwrap_or(false) {
+            return false;
+        }
+        let is = |key: Key| text.starts_with(char::from(key));
+        let hit = self.ui(|ui| ui.get_hint_hit()).unwrap_or(-1);
+        let count = self.hint_rows.row_count() as i32;
+        if is(Key::DownArrow) || is(Key::UpArrow) {
+            let to = match (is(Key::DownArrow), hit) {
+                (true, _) => (hit + 1) % count,
+                (false, ..=0) => count - 1,
+                (false, _) => hit - 1,
+            };
+            self.ui(|ui| ui.set_hint_hit(to));
+            return true;
+        }
+        if is(Key::Return) && hit >= 0 {
+            // The panel cannot take the keyboard during a key press.
+            let me = Rc::downgrade(self);
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(me) = me.upgrade() {
+                    me.take_hint(hit as usize);
+                }
+            });
+            return true;
+        }
+        let modifier = [Key::Shift, Key::Control, Key::Alt].into_iter().any(is);
+        if !modifier {
+            self.close_hints();
+        }
+        is(Key::Escape)
     }
 
     /// Copy, so that clipboard histories leave it out. It goes when the program
@@ -585,6 +738,24 @@ fn distance(name: &str, typed: &str) -> u8 {
     } else {
         3
     }
+}
+
+fn logins(reply: &Value, most: usize) -> Vec<Login> {
+    let text = |l: &Value, name: &str| l[name].as_str().unwrap_or_default().to_owned();
+    let all = reply["logins"].as_array().into_iter().flatten().take(most);
+    all.map(|l| {
+        let (name, user) = (text(l, "name"), text(l, "user"));
+        let site = crate::words::short(&text(l, "site")).to_owned();
+        Login {
+            words: format!("{name} {user} {site}").to_lowercase(),
+            id: text(l, "id"),
+            has_code: l["has_code"] == true,
+            name,
+            user,
+            site,
+        }
+    })
+    .collect()
 }
 
 impl Drop for Passwords {
