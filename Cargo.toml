@@ -1,3 +1,8 @@
+[workspace]
+members = ["vault"]
+# The vault is a separate program, and can be left out.
+default-members = ["."]
+
 [package]
 name = "breadweb"
 version = "0.1.0"

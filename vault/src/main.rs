@@ -1,0 +1,253 @@
+//! Keeps a Bitwarden vault ready for breadweb.
+//!
+//! It listens on a socket that only this user can open. Each line is a request,
+//! and is answered with one line. Passwords leave it one at a time.
+
+mod site;
+mod vault;
+
+use std::{
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::Mutex,
+};
+use url::Url;
+use zeroize::Zeroizing;
+
+use vault::{LoggedIn, Secret, Vault};
+
+const LONGEST_LINE: u64 = 64 * 1024;
+const SYNC_EVERY: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+enum Request {
+    Status,
+    Login {
+        #[serde(default)]
+        server: String,
+        email: String,
+        password: Secret,
+        code: Option<Secret>,
+        kind: Option<u32>,
+    },
+    Unlock {
+        password: Secret,
+    },
+    Lock,
+    Logout,
+    Sync,
+    List {
+        page: Option<Url>,
+    },
+    Fill {
+        id: String,
+        page: Url,
+        password: Option<Secret>,
+    },
+    Copy {
+        id: String,
+        part: String,
+        password: Option<Secret>,
+    },
+}
+
+struct Shared {
+    vault: Mutex<Vault>,
+    used: Mutex<Instant>,
+    /// How long it stays open without being used.
+    patience: Duration,
+}
+
+async fn sync(all: &Shared) -> Result<()> {
+    let tokens = all.vault.lock().await.tokens().context("log in first")?;
+    let fresh = vault::ask(&tokens.0, &tokens.1).await?;
+    all.vault.lock().await.take(&tokens, fresh)
+}
+
+async fn answer(all: &Shared, request: Request) -> Result<Value> {
+    // Being looked at is not being used.
+    if !matches!(request, Request::Status | Request::Sync) {
+        *all.used.lock().await = Instant::now();
+    }
+    let text = |s: &Option<Secret>| s.as_ref().map(|s| s.to_string()).map(Zeroizing::new);
+    let mut vault = match request {
+        Request::Sync => {
+            sync(all).await?;
+            return Ok(json!({}));
+        }
+        _ => all.vault.lock().await,
+    };
+    Ok(match request {
+        Request::Status => {
+            let (email, server) = vault.account();
+            json!({ "state": vault.state(), "email": email, "server": server })
+        }
+        Request::Login {
+            server,
+            email,
+            password,
+            code,
+            kind,
+        } => {
+            let code = code.as_ref().map(|c| (kind.unwrap_or(0), c.as_str()));
+            match vault.login(&server, &email, &password, code).await? {
+                LoggedIn::Yes => json!({}),
+                LoggedIn::Code(kind, from) => json!({ "code_from": from, "kind": kind }),
+            }
+        }
+        Request::Unlock { password } => {
+            tokio::task::block_in_place(|| vault.unlock(&password))?;
+            json!({})
+        }
+        Request::Lock => {
+            vault.lock();
+            json!({})
+        }
+        Request::Logout => {
+            vault.logout()?;
+            json!({})
+        }
+        Request::List { page } => {
+            let (logins, here) = vault.list(page.as_ref())?;
+            json!({ "logins": logins, "here": here })
+        }
+        Request::Fill { id, page, password } => {
+            let password = text(&password);
+            let password = password.as_ref().map(|p| p.as_str());
+            let (user, secret) = tokio::task::block_in_place(|| vault.fill(&id, &page, password))?;
+            json!({ "user": *user, "password": *secret })
+        }
+        Request::Copy { id, part, password } => {
+            let password = text(&password);
+            let password = password.as_ref().map(|p| p.as_str());
+            let secret = tokio::task::block_in_place(|| vault.copy(&id, &part, password))?;
+            json!({ "text": *secret })
+        }
+        Request::Sync => unreachable!("answered above"),
+    })
+}
+
+async fn serve(all: Arc<Shared>, stream: UnixStream) -> Result<()> {
+    // SAFETY: it only returns a number.
+    let me = unsafe { libc::getuid() };
+    ensure!(stream.peer_cred()?.uid() == me, "another user connected");
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    loop {
+        let mut line = Zeroizing::new(String::new());
+        let length = (&mut read).take(LONGEST_LINE).read_line(&mut line).await?;
+        if length == 0 {
+            return Ok(());
+        }
+        ensure!(line.ends_with('\n'), "a line is too long");
+        let reply = match serde_json::from_str::<Request>(&line) {
+            // What was sent may be secret, so it is not repeated.
+            Err(_) => json!({ "error": "that request is not understood" }),
+            Ok(request) => match answer(&all, request).await {
+                Ok(reply) => reply,
+                Err(error) => json!({ "error": format!("{error:#}") }),
+            },
+        };
+        let mut reply = Zeroizing::new(reply.to_string());
+        reply.push('\n');
+        write.write_all(reply.as_bytes()).await?;
+    }
+}
+
+fn socket() -> Result<PathBuf> {
+    let folder = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    let folder = PathBuf::from(folder).join("breadweb");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)?;
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
+    Ok(folder.join("vault.sock"))
+}
+
+/// Keep other programs, and crash reports, from reading the memory.
+fn harden() -> Result<()> {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: these only change how this process is treated.
+    unsafe {
+        libc::umask(0o077);
+        ensure!(
+            libc::setrlimit(libc::RLIMIT_CORE, &none) == 0
+                && libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0,
+            "could not protect the memory"
+        );
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    harden()?;
+    // Its own files, so that an rbw the user has is left alone.
+    // SAFETY: no other thread has started yet.
+    unsafe { std::env::set_var("RBW_PROFILE", "breadweb") };
+    rbw::dirs::make_all()?;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
+    let path = socket()?;
+    ensure!(
+        UnixStream::connect(&path).await.is_err(),
+        "it is already running"
+    );
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)?;
+    let minutes = std::env::var("BREADWEB_VAULT_MINUTES").ok();
+    let minutes = minutes.and_then(|m| m.parse().ok()).unwrap_or(15.0_f64);
+    let all = Arc::new(Shared {
+        vault: Mutex::new(Vault::load()),
+        used: Mutex::new(Instant::now()),
+        patience: Duration::from_secs_f64(minutes.clamp(0.01, 1440.0) * 60.0),
+    });
+
+    let tired = all.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep((tired.patience / 10).min(Duration::from_secs(10))).await;
+            if tired.used.lock().await.elapsed() > tired.patience {
+                tired.vault.lock().await.lock();
+            }
+        }
+    });
+    let syncing = all.clone();
+    tokio::spawn(async move {
+        loop {
+            // Not being online is normal, and so is having no account.
+            let _ = sync(&syncing).await;
+            tokio::time::sleep(SYNC_EVERY).await;
+        }
+    });
+
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let all = all.clone();
+        tokio::spawn(async move {
+            if let Err(error) = serve(all, stream).await {
+                eprintln!("breadweb-vault: {error:#}");
+            }
+        });
+    }
+}
