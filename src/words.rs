@@ -27,6 +27,7 @@ pub enum Action {
     /// Bigger, smaller, or back to normal at 0.
     Zoom(i32),
     Fullscreen,
+    Passwords,
 }
 
 pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Action> {
@@ -47,6 +48,7 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
         (true, false, _) if matches!(c, '=' | '+') => Some(Action::Zoom(1)),
         (true, false, _) if matches!(c, '-' | '_') => Some(Action::Zoom(-1)),
         (true, false, _) if c == 'g' => Some(Action::FindNext(!shift)),
+        (true, false, true) if c == 'l' => Some(Action::Passwords),
         (true, false, true) if c == 't' => Some(Action::ReopenTab),
         (true, false, false) => match c {
             't' => Some(Action::NewTab),

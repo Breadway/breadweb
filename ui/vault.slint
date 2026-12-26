@@ -1,0 +1,176 @@
+import { Theme } from "theme.slint";
+import { Button, Field, Glyph, Words } from "parts.slint";
+
+export struct LoginItem {
+    name: string,
+    user: string,
+    site: string,
+    // It is for the page that is shown.
+    here: bool,
+    has-code: bool,
+}
+
+export global Vault {
+    in-out property <bool> open;
+    // wait, new, code, locked, guarded, open or broken.
+    in-out property <string> state;
+    in-out property <string> error;
+    in-out property <bool> busy;
+    // Changes each time something else needs the keyboard.
+    in-out property <int> turn;
+
+    in-out property <string> server;
+    in-out property <string> email;
+    in-out property <string> password;
+    in-out property <string> code;
+    in-out property <string> code-from;
+    in-out property <string> search;
+    in property <[LoginItem]> logins;
+    in-out property <int> hit;
+
+    callback closed();
+    callback submitted();
+    callback edited(text: string);
+    callback chosen(index: int);
+    callback lock();
+    callback logout();
+}
+
+component Hint inherits HorizontalLayout {
+    in property <string> keys;
+    in property <string> does;
+    spacing: 5px;
+    Words { text: root.keys; font-size: 11px; color: Theme.accent; }
+    Words { text: root.does; font-size: 11px; color: Theme.mute; }
+}
+
+export component VaultPanel inherits Rectangle {
+    in property <float> amount;
+    background: Theme.shade;
+    opacity: amount;
+    TouchArea { enabled: Vault.open; clicked => { Vault.closed(); } }
+    Rectangle {
+        y: parent.height * 18% - (1 - root.amount) * 16px;
+        transform-scale: 0.95 + root.amount * 0.05;
+        width: min(Vault.state == "open" ? 560px : 400px, parent.width - 48px);
+        height: body.preferred-height;
+        animate width, height { duration: Theme.fade; easing: ease-out; }
+        border-radius: Theme.radius-panel;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.line-rest;
+        TouchArea { }
+
+        body := VerticalLayout {
+            y: 0;
+            height: self.preferred-height;
+            // Not a clip: fields that are cut off cannot take the keyboard.
+            opacity: clamp(parent.height / self.preferred-height * 2 - 1, 0, 1);
+            padding: Theme.space-section;
+            spacing: Theme.space-wider;
+
+            if Vault.state != "open": HorizontalLayout {
+                spacing: Theme.space-base;
+                VerticalLayout { alignment: center; Glyph { name: "shield"; tint: Theme.accent; size: 18px; } }
+                Words {
+                    horizontal-stretch: 1;
+                    font-size: Theme.text-heading;
+                    text: Vault.state == "new" ? "Log in to Bitwarden"
+                        : Vault.state == "code" ? "One more step"
+                        : Vault.state == "guarded" ? "This login is protected"
+                        : Vault.state == "locked" ? "Unlock your passwords" : "Passwords";
+                }
+            }
+
+            if Vault.state == "new": VerticalLayout {
+                property <int> turn: Vault.turn;
+                spacing: Theme.space-base;
+                init => { email.take-focus(); }
+                changed turn => { email.take-focus(); }
+                Field { hint: "Server, if it is your own"; text <=> Vault.server; }
+                email := Field { hint: "Email"; text <=> Vault.email; }
+                Field { hint: "Master password"; secret: true; text <=> Vault.password; }
+            }
+            if Vault.state == "code": VerticalLayout {
+                property <int> turn: Vault.turn;
+                spacing: Theme.space-base;
+                init => { code.take-focus(); }
+                changed turn => { code.take-focus(); }
+                Words { text: "Enter the code from " + Vault.code-from + "."; color: Theme.mute; wrap: word-wrap; }
+                code := Field { hint: "Code"; text <=> Vault.code; }
+            }
+            if Vault.state == "locked" || Vault.state == "guarded": VerticalLayout {
+                property <int> turn: Vault.turn;
+                spacing: Theme.space-base;
+                init => { master.take-focus(); }
+                changed turn => { master.take-focus(); }
+                Words { text: Vault.email; color: Theme.mute; overflow: elide; }
+                master := Field { hint: "Master password"; secret: true; text <=> Vault.password; }
+            }
+
+            if Vault.state == "open": VerticalLayout {
+                property <int> turn: Vault.turn;
+                spacing: Theme.space-base;
+                init => { search.take-focus(); }
+                changed turn => { search.take-focus(); }
+                search := Field {
+                    height: Theme.size-field;
+                    font-size: Theme.text-input;
+                    hint: "Search your logins";
+                    text <=> Vault.search;
+                    edited(text) => { Vault.edited(text); }
+                }
+                if Vault.logins.length == 0: Words { height: 40px; text: "No logins found"; color: Theme.mute; horizontal-alignment: center; }
+                VerticalLayout {
+                    spacing: 2px;
+                    for login[i] in Vault.logins: Rectangle {
+                        height: 50px;
+                        border-radius: Theme.radius-row;
+                        background: i == Vault.hit ? Theme.raise2 : over.has-hover ? Theme.raise : transparent;
+                        accessible-role: button;
+                        accessible-label: login.name + ", " + login.user;
+                        accessible-action-default => { Vault.chosen(i); }
+                        over := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { Vault.chosen(i); }
+                        }
+                        Glyph { x: 14px; name: login.here ? "shield" : "globe"; tint: login.here ? Theme.accent : Theme.mute; }
+                        Words { x: 44px; y: 7px; width: parent.width - 230px; text: login.name; overflow: elide; }
+                        Words { x: 44px; y: 27px; width: parent.width - 230px; text: login.user; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
+                        Words {
+                            x: parent.width - 180px;
+                            width: 166px;
+                            horizontal-alignment: right;
+                            text: login.here ? "This site" : login.site;
+                            overflow: elide;
+                            color: login.here ? Theme.accent : Theme.mute;
+                            font-size: Theme.text-note;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-wider;
+                    Hint { keys: "Enter"; does: "fill"; }
+                    Hint { keys: "Ctrl+P"; does: "copy password"; }
+                    Hint { keys: "Ctrl+U"; does: "name"; }
+                    if Vault.hit >= 0 && Vault.hit < Vault.logins.length && Vault.logins[Vault.hit].has-code: Hint { keys: "Ctrl+O"; does: "code"; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Lock"; clicked => { Vault.lock(); } }
+                }
+            }
+
+            if Vault.error != "": Words { text: Vault.error; color: Theme.red; wrap: word-wrap; }
+
+            if Vault.state != "open" && Vault.state != "wait" && Vault.state != "broken": HorizontalLayout {
+                spacing: Theme.space-base;
+                if Vault.state == "locked": Button { text: "Log out"; clicked => { Vault.logout(); } }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: Vault.busy ? "One moment" : Vault.state == "new" || Vault.state == "code" ? "Log in" : Vault.state == "guarded" ? "Continue" : "Unlock";
+                    primary: true;
+                    clicked => { Vault.submitted(); }
+                }
+            }
+        }
+    }
+}

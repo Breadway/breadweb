@@ -1,0 +1,470 @@
+//! The password panel: finds logins, fills them into the page, and copies them.
+
+use std::{
+    cell::{Cell, RefCell},
+    io::Write,
+    process::{Child, Command, Stdio},
+    rc::Rc,
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use slint::{ComponentHandle, Timer, TimerMode, VecModel, platform::Key};
+
+use crate::{
+    LoginItem, MainWindow, Vault,
+    vault::{self, Reply},
+    web::Page,
+};
+
+const ROWS: usize = 7;
+/// How long something copied stays on the clipboard.
+const COPIED: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+struct Login {
+    id: String,
+    name: String,
+    user: String,
+    site: String,
+    has_code: bool,
+    /// What a search looks through.
+    words: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    Fill,
+    Copy(&'static str),
+}
+
+pub struct Passwords {
+    window: slint::Weak<MainWindow>,
+    /// The page that was shown when the panel opened.
+    page: RefCell<Option<Rc<Page>>>,
+    logins: RefCell<Vec<Login>>,
+    /// How many of them are for this page. They come first.
+    here: Cell<usize>,
+    found: RefCell<Vec<usize>>,
+    rows: Rc<VecModel<LoginItem>>,
+    /// What needs the master password first.
+    guarded: RefCell<Option<(String, Want)>>,
+    /// The kind of code that the server asked for.
+    code_kind: Cell<Option<u64>>,
+    /// Answers for a panel that was closed since are not used.
+    turn: Cell<u64>,
+    clipboard: RefCell<Option<Child>>,
+    clearing: Timer,
+}
+
+impl Passwords {
+    pub fn new(window: &MainWindow) -> Rc<Self> {
+        let all = Rc::new(Self {
+            window: window.as_weak(),
+            page: RefCell::default(),
+            logins: RefCell::default(),
+            here: Cell::default(),
+            found: RefCell::default(),
+            rows: Rc::default(),
+            guarded: RefCell::default(),
+            code_kind: Cell::default(),
+            turn: Cell::default(),
+            clipboard: RefCell::default(),
+            clearing: Timer::default(),
+        });
+        let ui = window.global::<Vault>();
+        ui.set_logins(all.rows.clone().into());
+        macro_rules! on {
+            ($event:ident, |$me:ident $(, $arg:ident)*| $do:expr) => {{
+                let $me = Rc::downgrade(&all);
+                ui.$event(move |$($arg),*| {
+                    if let Some($me) = $me.upgrade() {
+                        $do;
+                    }
+                });
+            }};
+        }
+        on!(on_closed, |me| me.close());
+        on!(on_submitted, |me| me.submit());
+        on!(on_edited, |me, text| me.search(&text));
+        on!(on_chosen, |me, i| me.want(i as usize, Want::Fill));
+        on!(on_lock, |me| me.lock());
+        on!(on_logout, |me| me.logout());
+        all
+    }
+
+    fn ui<T>(&self, use_it: impl FnOnce(Vault) -> T) -> Option<T> {
+        Some(use_it(self.window.upgrade()?.global::<Vault>()))
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.ui(|ui| ui.get_open()).unwrap_or(false)
+    }
+
+    pub fn open(self: &Rc<Self>, page: Option<Rc<Page>>) {
+        *self.page.borrow_mut() = page;
+        self.ui(|ui| {
+            ui.set_state("wait".into());
+            ui.set_error("".into());
+            ui.set_search("".into());
+            ui.set_turn(ui.get_turn().wrapping_add(1));
+            ui.set_open(true);
+        });
+        self.load();
+    }
+
+    /// Close the panel, and forget what was in it.
+    pub fn close(&self) {
+        if !self.is_open() {
+            return;
+        }
+        self.turn.set(self.turn.get() + 1);
+        self.page.borrow_mut().take();
+        self.guarded.borrow_mut().take();
+        self.code_kind.set(None);
+        self.logins.borrow_mut().clear();
+        self.found.borrow_mut().clear();
+        self.ui(|ui| {
+            ui.set_open(false);
+            ui.set_password("".into());
+            ui.set_code("".into());
+            ui.set_busy(false);
+        });
+        if let Some(window) = self.window.upgrade() {
+            window.invoke_focus_page();
+        }
+    }
+
+    fn ask(self: &Rc<Self>, request: Value, done: impl FnOnce(&Rc<Self>, Reply) + 'static) {
+        let me = Rc::downgrade(self);
+        let turn = self.turn.get();
+        self.ui(|ui| ui.set_busy(true));
+        vault::ask(request, move |reply| {
+            if let Some(me) = me.upgrade().filter(|me| me.turn.get() == turn) {
+                me.ui(|ui| ui.set_busy(false));
+                done(&me, reply);
+            }
+        });
+    }
+
+    fn state(&self, state: &str) {
+        self.ui(|ui| {
+            ui.set_state(state.into());
+            ui.set_turn(ui.get_turn().wrapping_add(1));
+        });
+    }
+
+    fn error(&self, error: &str) {
+        let mut letters = error.chars();
+        let first = letters.next().map(|c| c.to_uppercase().to_string());
+        let text = first.unwrap_or_default() + letters.as_str();
+        self.ui(|ui| ui.set_error(text.into()));
+    }
+
+    fn address(&self) -> Option<String> {
+        self.page.borrow().as_ref()?.address()
+    }
+
+    /// Find out what the vault needs, and show that.
+    fn load(self: &Rc<Self>) {
+        self.ask(json!({ "do": "status" }), |me, reply| match reply {
+            Err(error) => {
+                me.state("broken");
+                me.error(&error);
+            }
+            Ok(status) => {
+                let text = |name: &str| status[name].as_str().unwrap_or_default().to_owned();
+                me.ui(|ui| {
+                    if !text("email").is_empty() {
+                        ui.set_email(text("email").into());
+                    }
+                });
+                match text("state").as_str() {
+                    "open" => me.list(),
+                    state => me.state(state),
+                }
+            }
+        });
+    }
+
+    fn list(self: &Rc<Self>) {
+        let address = self.address().filter(|a| a.starts_with("http"));
+        self.ask(json!({ "do": "list", "page": address }), |me, reply| {
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(error) => return me.error(&error),
+            };
+            let text = |l: &Value, name: &str| l[name].as_str().unwrap_or_default().to_owned();
+            let logins = reply["logins"].as_array().into_iter().flatten().map(|l| {
+                let (name, user) = (text(l, "name"), text(l, "user"));
+                let site = crate::words::short(&text(l, "site")).to_owned();
+                Login {
+                    words: format!("{name} {user} {site}").to_lowercase(),
+                    id: text(l, "id"),
+                    has_code: l["has_code"] == true,
+                    name,
+                    user,
+                    site,
+                }
+            });
+            *me.logins.borrow_mut() = logins.collect();
+            me.here.set(reply["here"].as_u64().unwrap_or(0) as usize);
+            me.state("open");
+            let typed = me.ui(|ui| ui.get_search()).unwrap_or_default();
+            me.search(&typed);
+        });
+    }
+
+    fn search(&self, text: &str) {
+        let logins = self.logins.borrow();
+        let wanted = text.to_lowercase();
+        let wanted: Vec<&str> = wanted.split_whitespace().collect();
+        let fits = |l: &Login| wanted.iter().all(|w| l.words.contains(w));
+        let mut found: Vec<usize> = (0..logins.len()).filter(|i| fits(&logins[*i])).collect();
+        let typed = wanted.join(" ");
+        found.sort_by_key(|i| (*i >= self.here.get(), distance(&logins[*i].name, &typed)));
+        found.truncate(ROWS);
+        let rows = found.iter().map(|i| LoginItem {
+            name: logins[*i].name.as_str().into(),
+            user: logins[*i].user.as_str().into(),
+            site: logins[*i].site.as_str().into(),
+            here: *i < self.here.get(),
+            has_code: logins[*i].has_code,
+        });
+        self.rows.set_vec(rows.collect::<Vec<_>>());
+        *self.found.borrow_mut() = found;
+        self.ui(|ui| ui.set_hit(0));
+    }
+
+    fn submit(self: &Rc<Self>) {
+        let Some(ui) = self.window.upgrade() else {
+            return;
+        };
+        let ui = ui.global::<Vault>();
+        if ui.get_busy() {
+            return;
+        }
+        ui.set_error("".into());
+        let password = ui.get_password();
+        match ui.get_state().as_str() {
+            "new" | "code" => {
+                let mut request = json!({
+                    "do": "login",
+                    "server": ui.get_server().as_str(),
+                    "email": ui.get_email().as_str(),
+                    "password": password.as_str(),
+                });
+                if let Some(kind) = self.code_kind.get() {
+                    request["kind"] = kind.into();
+                    request["code"] = ui.get_code().as_str().into();
+                }
+                self.ask(request, |me, reply| match reply {
+                    Err(error) => me.error(&error),
+                    Ok(reply) => match reply["code_from"].as_str() {
+                        Some(from) => {
+                            me.code_kind.set(reply["kind"].as_u64());
+                            me.ui(|ui| ui.set_code_from(from.into()));
+                            me.state("code");
+                        }
+                        None => me.opened(),
+                    },
+                });
+            }
+            "locked" => {
+                let request = json!({ "do": "unlock", "password": password.as_str() });
+                self.ask(request, |me, reply| match reply {
+                    Err(error) => {
+                        me.ui(|ui| ui.set_password("".into()));
+                        me.error(&error);
+                    }
+                    Ok(_) => me.opened(),
+                });
+            }
+            "guarded" => {
+                let wanted = self.guarded.borrow().clone();
+                if let Some((id, want)) = wanted {
+                    self.get(id, want, Some(password.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn opened(self: &Rc<Self>) {
+        self.code_kind.set(None);
+        self.ui(|ui| {
+            ui.set_password("".into());
+            ui.set_code("".into());
+        });
+        self.list();
+    }
+
+    fn lock(self: &Rc<Self>) {
+        self.logins.borrow_mut().clear();
+        self.ask(json!({ "do": "lock" }), |me, _| me.load());
+    }
+
+    fn logout(self: &Rc<Self>) {
+        self.logins.borrow_mut().clear();
+        self.ask(json!({ "do": "logout" }), |me, _| me.load());
+    }
+
+    fn want(self: &Rc<Self>, row: usize, want: Want) {
+        let id = {
+            let found = self.found.borrow();
+            let logins = self.logins.borrow();
+            found.get(row).map(|i| logins[*i].id.clone())
+        };
+        if let Some(id) = id {
+            self.get(id, want, None);
+        }
+    }
+
+    fn get(self: &Rc<Self>, id: String, want: Want, password: Option<String>) {
+        let mut request = match want {
+            Want::Fill => {
+                let Some(address) = self.address() else {
+                    return self.error("There is no page to fill");
+                };
+                json!({ "do": "fill", "id": id, "page": address })
+            }
+            Want::Copy(part) => json!({ "do": "copy", "id": id, "part": part }),
+        };
+        let asked_on = request["page"].as_str().map(str::to_owned);
+        if let Some(password) = password {
+            request["password"] = password.into();
+        }
+        self.ask(request, move |me, reply| match reply {
+            Err(error) if error == "guarded" => {
+                *me.guarded.borrow_mut() = Some((id, want));
+                me.state("guarded");
+            }
+            Err(error) => {
+                me.ui(|ui| ui.set_password("".into()));
+                me.error(&error);
+            }
+            Ok(reply) => {
+                let text = |name: &str| reply[name].as_str().unwrap_or_default();
+                match want {
+                    Want::Fill => {
+                        let page = me.page.borrow().clone();
+                        me.close();
+                        if let (Some(page), Some(address)) = (page, asked_on) {
+                            page.fill(&address, text("user"), text("password"));
+                        }
+                    }
+                    Want::Copy(_) => match me.copy(text("text")) {
+                        Ok(()) => me.close(),
+                        Err(error) => me.error(&format!("It was not copied: {error}")),
+                    },
+                }
+            }
+        });
+    }
+
+    /// Copy, so that clipboard histories leave it out. It goes when the program
+    /// that holds it does, and that ends by itself if something else is copied.
+    fn copy(self: &Rc<Self>, text: &str) -> std::io::Result<()> {
+        self.clear_clipboard();
+        let mut child = Command::new("wl-copy")
+            .args([
+                "--sensitive",
+                "--foreground",
+                "--type",
+                "text/plain;charset=utf-8",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        if let Some(mut input) = child.stdin.take() {
+            input.write_all(text.as_bytes())?;
+        }
+        *self.clipboard.borrow_mut() = Some(child);
+        let me = Rc::downgrade(self);
+        self.clearing.start(TimerMode::SingleShot, COPIED, move || {
+            if let Some(me) = me.upgrade() {
+                me.clear_clipboard();
+            }
+        });
+        Ok(())
+    }
+
+    pub fn clear_clipboard(&self) {
+        if let Some(mut child) = self.clipboard.borrow_mut().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// True if the key was for the panel.
+    pub fn key(self: &Rc<Self>, text: &str, shift: bool, control: bool) -> bool {
+        let is = |key: Key| text.starts_with(char::from(key));
+        if is(Key::Escape) {
+            self.close();
+            return true;
+        }
+        let state = self.ui(|ui| ui.get_state()).unwrap_or_default();
+        if is(Key::Return) && state != "open" {
+            self.submit();
+            return true;
+        }
+        if state != "open" {
+            return false;
+        }
+        let hit = self.ui(|ui| ui.get_hit()).unwrap_or(0).max(0) as usize;
+        let count = self.found.borrow().len();
+        if is(Key::Return) {
+            self.want(hit, Want::Fill);
+            return true;
+        }
+        if count > 0 && (is(Key::UpArrow) || is(Key::DownArrow)) {
+            let step = if is(Key::UpArrow) { count - 1 } else { 1 };
+            self.ui(|ui| ui.set_hit(((hit + step) % count) as i32));
+            return true;
+        }
+        if control && !shift {
+            let part = match text.to_ascii_lowercase().as_str() {
+                "u" => "user",
+                "p" => "password",
+                "o" => "code",
+                _ => return false,
+            };
+            self.want(hit, Want::Copy(part));
+            return true;
+        }
+        false
+    }
+}
+
+/// How far a name is from what was typed, which is in lower case.
+fn distance(name: &str, typed: &str) -> u8 {
+    let name = name.to_lowercase();
+    if typed.is_empty() || name == typed {
+        0
+    } else if name.starts_with(typed) {
+        1
+    } else if name.split_whitespace().any(|word| word.starts_with(typed)) {
+        2
+    } else {
+        3
+    }
+}
+
+impl Drop for Passwords {
+    fn drop(&mut self) {
+        self.clear_clipboard();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::distance;
+
+    #[test]
+    fn closer_names_come_first() {
+        let mut names = ["Site 177", "My site 77", "Site 770", "Site 77"];
+        names.sort_by_key(|name| distance(name, "site 77"));
+        assert_eq!(names[..2], ["Site 77", "Site 770"]);
+        assert_eq!(distance("Anything", ""), 0);
+    }
+}

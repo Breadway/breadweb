@@ -1,11 +1,13 @@
 mod files;
 mod gpu;
 mod keys;
+mod passwords;
 mod question;
 mod saves;
 mod shell;
 mod state;
 mod theme;
+mod vault;
 mod web;
 mod words;
 
@@ -29,7 +31,9 @@ use shell::Shell;
 mod ui {
     slint::include_modules!();
 }
-pub use ui::{Hit, Icons, MainWindow, MenuItem, SaveItem, SpaceItem, TabItem, Theme};
+pub use ui::{
+    Hit, Icons, LoginItem, MainWindow, MenuItem, SaveItem, SpaceItem, TabItem, Theme, Vault,
+};
 
 /// CEF may have work that it does not ask for, so it is never left for longer.
 const LONGEST_WAIT: Duration = Duration::from_millis(33);

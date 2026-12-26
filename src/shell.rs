@@ -17,6 +17,7 @@ use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 use crate::{
     Hit, Icons, MainWindow, MenuItem, SaveItem, SpaceItem, TabItem, Theme,
     gpu::Gpu,
+    passwords::Passwords,
     question::Typed,
     saves::{self, How, Save},
     state::{Id, State},
@@ -68,6 +69,7 @@ pub struct Shell {
     /// The lines of the right-click menu, and the tab it is for.
     menu: RefCell<(Id, Vec<web::Line>)>,
     menu_rows: Rc<VecModel<MenuItem>>,
+    passwords: Rc<Passwords>,
     /// The newest is first.
     saves: RefCell<Vec<Save>>,
     save_rows: Rc<VecModel<SaveItem>>,
@@ -121,6 +123,7 @@ impl Shell {
             page_fullscreen: Cell::default(),
             menu: RefCell::default(),
             menu_rows: Rc::default(),
+            passwords: Passwords::new(window),
             saves: RefCell::default(),
             save_rows: Rc::default(),
             find_first: Cell::default(),
@@ -231,6 +234,7 @@ impl Shell {
         let id = tab.as_ref().map(|t| t.id);
         if self.shown.get() != id || self.page().is_none() {
             self.close_menu();
+            self.passwords.close();
             self.close_find();
             self.end_page_fullscreen();
             let before = self.page();
@@ -598,7 +602,7 @@ impl Shell {
             });
         }
         window.set_question_open(id.is_some());
-        if !window.get_ask_open() && !window.get_editor_open() {
+        if !self.passwords.is_open() && !window.get_ask_open() && !window.get_editor_open() {
             window.invoke_focus_page();
         }
     }
@@ -620,6 +624,9 @@ impl Shell {
             return false;
         };
         let is = |key: Key| text.starts_with(char::from(key));
+        if self.passwords.is_open() && self.passwords.key(text, shift, control) {
+            return true;
+        }
         let asking = window.get_ask_open();
         if window.get_question_open() && !asking && !window.get_editor_open() && is(Key::Escape) {
             self.answer(false);
@@ -756,6 +763,10 @@ impl Shell {
                 let id = self.state.borrow().space().id;
                 self.edit(Some(id));
             }
+            Action::Passwords => {
+                self.close_panels();
+                self.passwords.open(page);
+            }
             Action::Find => {
                 if let (Some(window), Some(_)) = (self.window.upgrade(), page) {
                     self.close_panels();
@@ -795,6 +806,7 @@ impl Shell {
 
     fn close_panels(&self) {
         if let Some(window) = self.window.upgrade() {
+            self.passwords.close();
             window.set_ask_open(false);
             window.set_editor_open(false);
             window.invoke_focus_page();

@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Uses the password panel with real keys, a made-up account and Vaultwarden.
+
+Run it with: VAULTWARDEN=/path/to/vaultwarden scripts/hidden.sh scripts/panel.py [SCREENSHOT_DIR]
+"""
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+assert os.environ["HOME"].startswith("/tmp/bw."), "run it through scripts/hidden.sh"
+
+
+def borrow(name, end):
+    """The helpers of another test, without running it."""
+    source = open(f"{HERE}/{name}").read().split(end)[0]
+    scope = {"__file__": f"{HERE}/{name}", "__name__": name}
+    exec(compile(source, name, "exec"), scope)
+    return scope
+
+
+vault = borrow("vault.py", "\nstarted = []")
+smoke = borrow("smoke.py", '\nos.environ["BREADWEB_STATS"]')
+Input, title, check, shot, failures = (
+    smoke[n] for n in ("Input", "title", "check", "shot", "failures")
+)
+CTRL, SHIFT, KEYS = smoke["CTRL"], smoke["SHIFT"], smoke["KEYS"]
+http = smoke["http"]
+KEYS.update({"p": 25, "@": 3})
+
+FORM = """<!doctype html><title>form</title><body style="margin:0">
+<form><input name=email type=email style="width:300px;height:60px"><br>
+<input type=password id=p style="width:300px;height:60px"><br>
+<input type=password style="display:none" id=trap></form>
+<iframe src="http://127.0.0.1:PORT/frame" style="width:400px;height:200px"></iframe>
+<script>let inner = "";
+onmessage = e => inner = e.data;
+setInterval(() => document.title = `form [${document.forms[0].email.value}] [${p.value}] trap[${trap.value}] frame[${inner}]`, 100)</script>"""
+FRAME = """<form><input name=user><input type=password id=p></form>
+<script>setInterval(() => parent.postMessage(document.forms[0].user.value + p.value, "*"), 100)</script>"""
+
+
+class Site(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        page = FRAME if self.path == "/frame" else FORM
+        self.wfile.write(page.replace("PORT", str(self.server.server_port)).encode())
+
+    def log_message(self, *_):
+        pass
+
+
+def expect(what, *wanted, seconds=6):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and not all(w in title() for w in wanted):
+        time.sleep(0.05)
+    check(what, all(w in title() for w in wanted), title())
+
+
+def pasted():
+    got = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True, timeout=5)
+    kinds = subprocess.run(
+        ["wl-paste", "-l"], capture_output=True, text=True, timeout=5
+    )
+    return got.stdout, kinds.stdout
+
+
+def write(keys, text):
+    for c in text:
+        keys.tap("2", SHIFT) if c == "@" else keys.type(c)
+
+
+def main():
+    home = os.environ["HOME"]
+    port = vault["free_port"]()
+    server = f"http://localhost:{port}"
+    os.mkdir(home + "/server")
+    running.append(
+        subprocess.Popen(
+            [os.environ.get("VAULTWARDEN", "vaultwarden")],
+            cwd=home,
+            env={
+                **os.environ,
+                "DATA_FOLDER": home + "/server",
+                "ROCKET_ADDRESS": "127.0.0.1",
+                "ROCKET_PORT": str(port),
+                "DOMAIN": server,
+                "WEB_VAULT_ENABLED": "false",
+            },
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    )
+    for _ in range(200):
+        try:
+            vault["urllib"].request.urlopen(server + "/alive", timeout=1)
+            break
+        except OSError:
+            time.sleep(0.05)
+    site = http.server.ThreadingHTTPServer(("0.0.0.0", 0), Site)
+    smoke["threading"].Thread(target=site.serve_forever, daemon=True).start()
+    here = f"http://localhost:{site.server_port}"
+    account = vault["Account"](server)
+    account.add(
+        [
+            account.login(f"Site {i}", f"https://site{i}.com", f"user{i}", f"pw{i}")
+            for i in range(1000)
+        ]
+    )
+    account.add(
+        [
+            account.login(
+                "Bakery",
+                here,
+                "crumb@bakery.com",
+                "s3cret\"'</script>${1}",
+                "JBSWY3DPEHPK3PXP",
+            ),
+            account.login("Vault door", here, "guard", "gold", guarded=True),
+        ]
+    )
+
+    keys = Input()
+    log = open(home + "/breadweb.log", "w")
+    app = subprocess.Popen(
+        [f"{HERE}/../target/release/breadweb", "--password-store=basic", here],
+        stderr=log,
+    )
+    running.append(app)
+    expect("a page with a login form", "form []", seconds=15)
+    time.sleep(1)
+
+    keys.tap("l", CTRL, SHIFT)
+    time.sleep(1)
+    shot("vault-new")
+    keys.tap("tab", SHIFT)
+    write(keys, server)
+    keys.tap("tab")
+    write(keys, vault["EMAIL"])
+    keys.tap("tab")
+    write(keys, "wrong")
+    keys.tap("enter")
+    time.sleep(1.5)
+    shot("vault-wrong")
+    for _ in range(5):
+        keys.tap("backspace")
+    write(keys, vault["MASTER"])
+    keys.tap("enter")
+    time.sleep(3)
+    shot("vault-open")
+    keys.tap("enter")
+    expect(
+        "Enter fills this site's login",
+        "[crumb@bakery.com]",
+        "[s3cret\"'</script>${1}]",
+    )
+    time.sleep(0.5)
+    check(
+        "not into hidden fields or another site's frame",
+        "trap[] frame[]" in title(),
+        title(),
+    )
+
+    keys.tap("l", CTRL, SHIFT)
+    time.sleep(0.7)
+    keys.type("site 77")
+    time.sleep(0.4)
+    shot("vault-search")
+    keys.tap("enter")
+    time.sleep(1)
+    shot("vault-other")
+    check(
+        "a login of another site is not filled",
+        "user77" not in title() and "pw77" not in title(),
+        title(),
+    )
+    keys.tap("p", CTRL)
+    time.sleep(1)
+    text, kinds = pasted()
+    check("but it can be copied", text == "pw77", text)
+    check(
+        "and is marked as a password",
+        "x-kde-passwordManagerHint" in kinds,
+        kinds.split(),
+    )
+
+    keys.tap("l", CTRL, SHIFT)
+    time.sleep(0.7)
+    keys.tap("o", CTRL)
+    time.sleep(0.7)
+    text = pasted()[0]
+    check("a one-time code can be copied", len(text) == 6 and text.isdigit(), text)
+
+    keys.tap("l", CTRL, SHIFT)
+    time.sleep(0.7)
+    keys.tap("down")
+    keys.tap("enter")
+    time.sleep(0.8)
+    shot("vault-guarded")
+    check("a protected login is not filled at once", "gold" not in title())
+    write(keys, vault["MASTER"])
+    keys.tap("enter")
+    expect("but is with the master password", "[guard]", "[gold]")
+
+    smoke["visit_url"].__globals__["pointer"] = keys
+    smoke["visit_url"](f"http://127.0.0.1:{site.server_port}/")
+    expect("the same page at another address", "form []")
+    keys.tap("l", CTRL, SHIFT)
+    time.sleep(0.7)
+    keys.type("bakery")
+    time.sleep(0.3)
+    keys.tap("enter")
+    time.sleep(1)
+    check(
+        "does not get the login",
+        "s3cret" not in title() and "crumb" not in title(),
+        title(),
+    )
+    keys.tap("esc")
+    time.sleep(27)
+    check("what was copied goes away", pasted()[0] == "", pasted()[0])
+
+    log.flush()
+    check(
+        "nothing secret is in the log",
+        not any(
+            s in open(home + "/breadweb.log").read()
+            for s in ("s3cret", vault["MASTER"], "gold", "pw77")
+        ),
+    )
+    smoke["stop"](app)
+
+
+running = []
+try:
+    main()
+finally:
+    subprocess.run(
+        ["pkill", "-f", f"{HERE.rsplit('/', 1)[0]}/target/release/breadweb-vault"],
+        check=False,
+    )
+    for process in running:
+        if process.poll() is None:
+            process.kill()
+    if failures or sys.exc_info()[0]:
+        print(
+            open(os.environ["HOME"] + "/breadweb.log").read()[-1200:]
+            if running[1:]
+            else "breadweb did not start"
+        )
+sys.exit(bool(failures))

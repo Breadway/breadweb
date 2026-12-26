@@ -1,7 +1,8 @@
 import { Icons, Theme } from "theme.slint";
+import { LoginItem, Vault, VaultPanel } from "vault.slint";
 import { Button, Corner, Field, Glyph, IconButton, Switch, Words } from "parts.slint";
 
-export { Icons, Theme }
+export { Icons, LoginItem, Theme, Vault }
 
 export struct TabItem {
     id: int,
@@ -314,6 +315,8 @@ export component MainWindow inherits Window {
     animate popup-amount { duration: Theme.fade; easing: ease-out; }
     property <float> ask-amount: ask-open ? 1 : 0;
     animate ask-amount { duration: Theme.fade; easing: ease-out; }
+    property <float> vault-amount: Vault.open ? 1 : 0;
+    animate vault-amount { duration: Theme.fade; easing: ease-out; }
     property <float> find-amount: find-open ? 1 : 0;
     animate find-amount { duration: Theme.fade; easing: ease-out; }
     property <float> question-amount: question-open ? 1 : 0;
@@ -755,7 +758,7 @@ export component MainWindow inherits Window {
                 if root.question-open || root.question-amount > 0: Rectangle {
                     property <int> turn: root.question-turn;
                     function take-focus() {
-                        if (root.question-open && !root.ask-open && !root.editor-open) {
+                        if (root.question-open && !Vault.open && !root.ask-open && !root.editor-open) {
                             if (root.question-hint != "") {
                                 first.take-focus();
                             } else {
@@ -900,6 +903,8 @@ export component MainWindow inherits Window {
                 }
             }
         }
+
+        if Vault.open || root.vault-amount > 0: VaultPanel { amount: root.vault-amount; }
 
         if root.editor-open || root.editor-amount > 0: Rectangle {
             property <bool> sure;

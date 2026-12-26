@@ -431,6 +431,30 @@ impl Page {
         }
     }
 
+    /// Where the page really is, whatever it says about itself.
+    pub fn address(&self) -> Option<String> {
+        let frame = self.browser()?.main_frame()?;
+        Some(CefString::from(&frame.url()).to_string())
+    }
+
+    /// Put a login into the page, if it is still on the same site. Frames from
+    /// other sites are never given one.
+    pub fn fill(&self, address: &str, user: &str, password: &str) {
+        let frame = self.browser().and_then(|b| b.main_frame());
+        let (Some(frame), Some(origin)) = (frame, origin(address)) else {
+            return;
+        };
+        let text = |t: &str| serde_json::Value::from(t).to_string();
+        let script = format!(
+            "{}({}, {}, {})",
+            include_str!("fill.js").trim_end(),
+            text(&origin),
+            text(user),
+            text(password)
+        );
+        frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+    }
+
     pub fn choose(&self, choice: Choice) {
         let Some(browser) = self.browser() else {
             return;
@@ -1015,6 +1039,17 @@ wrap_request_handler! {
     }
 }
 
+/// The scheme, host and port of an address, as pages see them.
+fn origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
+}
+
 /// The part of an address that says whose page it is.
 fn site(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -1505,5 +1540,20 @@ wrap_life_span_handler! {
                 self.page.tell(Event::Closed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins_are_what_pages_see() {
+        let is = |url: &str, wanted: &str| assert_eq!(origin(url).as_deref(), Some(wanted));
+        is("https://a.com/b?c#d", "https://a.com");
+        is("http://localhost:8080/", "http://localhost:8080");
+        is("https://a.com@evil.net/", "https://evil.net");
+        assert_eq!(origin("file:///a"), None);
+        assert_eq!(origin("about:blank"), None);
     }
 }
