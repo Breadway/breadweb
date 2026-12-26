@@ -7,7 +7,9 @@ use cef::{rc::Rc, *};
 
 use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
 
+use crate::files::{self, Ask, Want};
 use crate::question::{self, Kind, Question, Typed};
+use crate::saves::{self, How, Save};
 use crate::{
     MainWindow,
     gpu::{Frames, Gpu},
@@ -33,6 +35,50 @@ pub fn frames() -> u64 {
     FRAMES.get()
 }
 
+thread_local! {
+    /// How to stop the files that are being saved.
+    static SAVING: RefCell<HashMap<std::path::PathBuf, DownloadItemCallback>> = RefCell::default();
+}
+
+pub fn stop_saving(path: &std::path::Path) {
+    let stop = SAVING.with_borrow_mut(|all| all.remove(path));
+    if let Some(stop) = stop {
+        stop.cancel();
+    }
+}
+
+/// What a line in the right-click menu does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Choice {
+    Open {
+        url: String,
+        show: bool,
+    },
+    CopyText(String),
+    Save(String),
+    Back,
+    Forward,
+    Reload,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    PastePlain,
+    SelectAll,
+    /// Put this word in place of the one that is spelled wrong.
+    Spell(String),
+    Learn(String),
+}
+
+pub struct Line {
+    pub label: String,
+    pub choice: Choice,
+    pub enabled: bool,
+    /// It starts a new group.
+    pub apart: bool,
+}
+
 /// The window was drawn, so it can be seen.
 pub fn drawn() {
     WAITING.set(None);
@@ -56,6 +102,17 @@ pub enum Event {
         page: std::rc::Rc<Page>,
         show: bool,
     },
+    /// Which match is shown, and how many there are.
+    Found(i32, i32),
+    /// A video or game wants the whole screen, or is done with it.
+    Fullscreen(bool),
+    /// The right-click menu, and where it is.
+    Menu {
+        x: i32,
+        y: i32,
+        lines: Vec<Line>,
+    },
+    Saving(Save),
     /// It has something to ask, or no longer does.
     Asks,
     /// The page closed itself.
@@ -202,6 +259,10 @@ impl Page {
             PageRequests::new(page.clone(), page.number),
             PageDialogs::new(page.clone()),
             PagePermissions::new(page.clone()),
+            PageFinds::new(page.clone()),
+            PageMenus::new(page.clone()),
+            PageFiles::new(),
+            PageSaves::new(page.clone()),
         )
     }
 
@@ -342,6 +403,67 @@ impl Page {
         }
     }
 
+    /// Look for text, or stop if there is none.
+    pub fn find(&self, text: &str, forward: bool, again: bool) {
+        let Some(host) = self.host() else { return };
+        if text.is_empty() {
+            host.stop_finding(1);
+            self.tell(Event::Found(0, 0));
+        } else {
+            host.find(Some(&text.into()), forward.into(), 0, again.into());
+        }
+    }
+
+    /// Leaves what was found selected.
+    pub fn stop_finding(&self) {
+        if let Some(host) = self.host() {
+            host.stop_finding(0);
+        }
+    }
+
+    pub fn zoom(&self, by: i32) {
+        if let Some(host) = self.host() {
+            host.zoom(match by {
+                0 => ZoomCommand::RESET,
+                1.. => ZoomCommand::IN,
+                _ => ZoomCommand::OUT,
+            });
+        }
+    }
+
+    pub fn choose(&self, choice: Choice) {
+        let Some(browser) = self.browser() else {
+            return;
+        };
+        let frame = browser.focused_frame().or_else(|| browser.main_frame());
+        let (Some(frame), Some(host)) = (frame, browser.host()) else {
+            return;
+        };
+        match choice {
+            Choice::Save(url) => host.start_download(Some(&url.as_str().into())),
+            Choice::Back => browser.go_back(),
+            Choice::Forward => browser.go_forward(),
+            Choice::Reload => browser.reload(),
+            Choice::Undo => frame.undo(),
+            Choice::Redo => frame.redo(),
+            Choice::Cut => frame.cut(),
+            Choice::Copy => frame.copy(),
+            Choice::Paste => frame.paste(),
+            Choice::PastePlain => frame.paste_and_match_style(),
+            Choice::SelectAll => frame.select_all(),
+            Choice::Spell(word) => host.replace_misspelling(Some(&word.as_str().into())),
+            Choice::Learn(word) => host.add_word_to_dictionary(Some(&word.as_str().into())),
+            // The window does these.
+            Choice::Open { .. } | Choice::CopyText(_) => {}
+        }
+    }
+
+    pub fn leave_fullscreen(&self) {
+        if let Some(host) = self.host() {
+            host.exit_fullscreen(1);
+        }
+    }
+
     pub fn loading(&self) -> bool {
         self.loading.get()
     }
@@ -441,6 +563,12 @@ impl Page {
     }
 
     pub fn scrolled(&self, x: f32, y: f32, dx: f32, dy: f32, modifiers: u32) {
+        if modifiers & keys::CONTROL != 0 {
+            if dy != 0.0 {
+                self.zoom(dy.signum() as i32);
+            }
+            return;
+        }
         if let Some(host) = self.host() {
             host.send_mouse_wheel_event(
                 Some(&self.mouse(x, y, modifiers)),
@@ -492,6 +620,10 @@ wrap_client! {
         requests: RequestHandler,
         dialogs: JsdialogHandler,
         permissions: PermissionHandler,
+        finds: FindHandler,
+        menus: ContextMenuHandler,
+        files: DialogHandler,
+        saves: DownloadHandler,
     }
 
     impl Client {
@@ -521,6 +653,22 @@ wrap_client! {
 
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(self.permissions.clone())
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(self.finds.clone())
+        }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(self.menus.clone())
+        }
+
+        fn dialog_handler(&self) -> Option<DialogHandler> {
+            Some(self.files.clone())
+        }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.saves.clone())
         }
     }
 }
@@ -661,6 +809,10 @@ wrap_display_handler! {
                 self.page.withdraw(|k| k == Kind::Media);
                 self.page.tell(Event::Address(url.to_string()));
             }
+        }
+
+        fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, on: i32) {
+            self.page.tell(Event::Fullscreen(on != 0));
         }
 
         fn on_loading_progress_change(&self, _browser: Option<&mut Browser>, progress: f64) {
@@ -937,6 +1089,281 @@ wrap_jsdialog_handler! {
 
         fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
             self.page.withdraw(|k| k == Kind::Script);
+        }
+    }
+}
+
+fn menu(page: &Page, params: &ContextMenuParams) -> Vec<Line> {
+    let text = |t: CefStringUserfree| CefString::from(&t).to_string();
+    let mut lines: Vec<Line> = Vec::new();
+    let mut apart = false;
+    let mut add = |label: &str, choice: Choice, enabled: bool, new: bool| {
+        apart |= new;
+        let first = lines.is_empty();
+        lines.push(Line {
+            label: label.into(),
+            choice,
+            enabled,
+            apart: std::mem::take(&mut apart) && !first,
+        });
+    };
+
+    let word = text(params.misspelled_word());
+    if !word.is_empty() {
+        let mut list = CefStringList::new();
+        params.dictionary_suggestions(Some(&mut list));
+        for better in list.into_iter().take(4) {
+            add(&better, Choice::Spell(better.clone()), true, false);
+        }
+        add("Add to dictionary", Choice::Learn(word), true, false);
+    }
+    let link = text(params.link_url());
+    if !link.is_empty() {
+        let open = |show| Choice::Open {
+            url: link.clone(),
+            show,
+        };
+        add("Open link in new tab", open(true), true, true);
+        add("Open link behind this tab", open(false), true, false);
+        add("Copy link", Choice::CopyText(link.clone()), true, false);
+        add("Save link", Choice::Save(link.clone()), true, false);
+    }
+    let source = text(params.source_url());
+    if !source.is_empty() {
+        let what = match params.media_type() {
+            ContextMenuMediaType::IMAGE => "picture",
+            ContextMenuMediaType::VIDEO => "video",
+            ContextMenuMediaType::AUDIO => "sound",
+            _ => "file",
+        };
+        let open = Choice::Open {
+            url: source.clone(),
+            show: true,
+        };
+        add(&format!("Open {what} in new tab"), open, true, true);
+        add(
+            &format!("Save {what}"),
+            Choice::Save(source.clone()),
+            true,
+            false,
+        );
+        add(
+            &format!("Copy {what} address"),
+            Choice::CopyText(source),
+            true,
+            false,
+        );
+    }
+    let selected = text(params.selection_text());
+    let selected = selected.trim();
+    if params.is_editable() != 0 {
+        // The bits of cef_context_menu_edit_state_flags_t.
+        let can = params.edit_state_flags().as_ref().0;
+        let can = |bit: u32| can & (1 << bit) != 0;
+        add("Undo", Choice::Undo, can(0), true);
+        add("Redo", Choice::Redo, can(1), false);
+        add("Cut", Choice::Cut, can(2), true);
+        add("Copy", Choice::Copy, can(3), false);
+        add("Paste", Choice::Paste, can(4), false);
+        add("Paste as plain text", Choice::PastePlain, can(4), false);
+        add("Select all", Choice::SelectAll, can(6), false);
+    } else if !selected.is_empty() {
+        add("Copy", Choice::Copy, true, true);
+    }
+    if !selected.is_empty() {
+        let short: String = selected.chars().take(20).collect();
+        let more = if short.len() < selected.len() {
+            "…"
+        } else {
+            ""
+        };
+        if let Some((url, _)) = crate::words::target(&selected.replace('\n', " ")) {
+            let open = Choice::Open { url, show: true };
+            add(&format!("Search for “{short}{more}”"), open, true, false);
+        }
+    }
+    if lines.is_empty() {
+        let (back, forward) = page.ways();
+        let url = text(params.page_url());
+        let mut add = |label: &str, choice, enabled, apart| {
+            lines.push(Line {
+                label: label.into(),
+                choice,
+                enabled,
+                apart,
+            });
+        };
+        add("Back", Choice::Back, back, false);
+        add("Forward", Choice::Forward, forward, false);
+        add("Reload", Choice::Reload, true, false);
+        add("Copy address", Choice::CopyText(url.clone()), true, true);
+        add("Save page", Choice::Save(url), true, false);
+        add("Select all", Choice::SelectAll, true, false);
+    }
+    lines
+}
+
+wrap_context_menu_handler! {
+    struct PageMenus {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl ContextMenuHandler {
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> i32 {
+            let (Some(params), Some(callback)) = (params, callback) else {
+                return 0;
+            };
+            self.page.tell(Event::Menu {
+                x: params.xcoord(),
+                y: params.ycoord(),
+                lines: menu(&self.page, params),
+            });
+            // The window has its own menu, and nothing for CEF to do.
+            callback.cancel();
+            1
+        }
+    }
+}
+
+wrap_dialog_handler! {
+    struct PageFiles;
+
+    impl DialogHandler {
+        fn on_file_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            mode: FileDialogMode,
+            title: Option<&CefString>,
+            default: Option<&CefString>,
+            kinds: Option<&mut CefStringList>,
+            _endings: Option<&mut CefStringList>,
+            _names: Option<&mut CefStringList>,
+            callback: Option<&mut FileDialogCallback>,
+        ) -> i32 {
+            let Some(callback) = callback.cloned() else { return 0 };
+            let default = default.map(|d| d.to_string()).unwrap_or_default();
+            let ask = Ask {
+                want: match mode {
+                    FileDialogMode::OPEN_MULTIPLE => Want::Several,
+                    FileDialogMode::OPEN_FOLDER => Want::Folder,
+                    FileDialogMode::SAVE => Want::Save,
+                    _ => Want::One,
+                },
+                title: title.map(|t| t.to_string()).unwrap_or_default(),
+                name: default.rsplit('/').next().unwrap_or_default().into(),
+                kinds: kinds.map(|k| k.clone().into_iter().collect()).unwrap_or_default(),
+            };
+            files::ask(ask, move |chosen| {
+                let mut list = CefStringList::new();
+                for path in chosen.iter().filter_map(|p| p.to_str()) {
+                    list.append(path);
+                }
+                if chosen.is_empty() {
+                    callback.cancel();
+                } else {
+                    callback.cont(Some(&mut list));
+                }
+            });
+            1
+        }
+    }
+}
+
+wrap_download_handler! {
+    struct PageSaves {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _method: Option<&CefString>,
+        ) -> i32 {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _item: Option<&mut DownloadItem>,
+            name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> i32 {
+            let Some(callback) = callback else { return 0 };
+            let folder = saves::folder();
+            if let Err(error) = std::fs::create_dir_all(&folder) {
+                eprintln!("breadweb: {}: {error}", folder.display());
+                return 0;
+            }
+            let name = name.map(|n| n.to_string()).unwrap_or_default();
+            let path = saves::place(&folder, &name, |p| {
+                p.exists() || SAVING.with_borrow(|all| all.contains_key(p))
+            });
+            callback.cont(Some(&path.to_string_lossy().as_ref().into()), 0);
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            item: Option<&mut DownloadItem>,
+            callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let (Some(item), Some(callback)) = (item, callback) else {
+                return;
+            };
+            let path = CefString::from(&item.full_path()).to_string();
+            // It has none until its place is chosen.
+            if path.is_empty() {
+                return;
+            }
+            let path = std::path::PathBuf::from(path);
+            let how = if item.is_complete() != 0 {
+                How::Done
+            } else if item.is_canceled() != 0 || item.is_interrupted() != 0 {
+                How::Failed
+            } else {
+                How::Running
+            };
+            SAVING.with_borrow_mut(|all| match how {
+                How::Running => all.insert(path.clone(), callback.clone()),
+                _ => all.remove(&path),
+            });
+            self.page.tell(Event::Saving(Save {
+                path,
+                received: item.received_bytes(),
+                total: item.total_bytes(),
+                how,
+            }));
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct PageFinds {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _id: i32,
+            count: i32,
+            _place: Option<&Rect>,
+            which: i32,
+            _last: i32,
+        ) {
+            self.page.tell(Event::Found(which, count));
         }
     }
 }
