@@ -21,6 +21,12 @@ pub enum Action {
     NewSpace,
     EditSpace,
     Sidebar,
+    Find,
+    /// The next match, or the one before.
+    FindNext(bool),
+    /// Bigger, smaller, or back to normal at 0.
+    Zoom(i32),
+    Fullscreen,
 }
 
 pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Action> {
@@ -29,9 +35,18 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
     if is(Key::F5) {
         return Some(Action::Reload);
     }
+    if is(Key::F11) {
+        return Some(Action::Fullscreen);
+    }
+    if is(Key::F3) {
+        return Some(Action::FindNext(!shift));
+    }
     match (control, alt, shift) {
         (true, false, _) if is(Key::Backtab) => Some(Action::Along(-1)),
         (true, false, _) if is(Key::Tab) => Some(Action::Along(if shift { -1 } else { 1 })),
+        (true, false, _) if matches!(c, '=' | '+') => Some(Action::Zoom(1)),
+        (true, false, _) if matches!(c, '-' | '_') => Some(Action::Zoom(-1)),
+        (true, false, _) if c == 'g' => Some(Action::FindNext(!shift)),
         (true, false, true) if c == 't' => Some(Action::ReopenTab),
         (true, false, false) => match c {
             't' => Some(Action::NewTab),
@@ -39,6 +54,8 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
             'd' => Some(Action::Pin),
             'l' => Some(Action::Address),
             'r' => Some(Action::Reload),
+            'f' => Some(Action::Find),
+            '0' => Some(Action::Zoom(0)),
             '1'..='8' => Some(Action::Tab(c as usize - '1' as usize)),
             '9' => Some(Action::LastTab),
             _ => None,
@@ -155,6 +172,12 @@ mod tests {
         assert_eq!(shortcut("t", false, true, true), None);
         assert_eq!(shortcut("2", false, false, true), Some(Action::Space(1)));
         assert_eq!(shortcut("c", false, true, false), None);
+        assert_eq!(shortcut("+", true, true, false), Some(Action::Zoom(1)));
+        assert_eq!(shortcut("0", false, true, false), Some(Action::Zoom(0)));
+        assert_eq!(
+            shortcut("G", true, true, false),
+            Some(Action::FindNext(false))
+        );
         assert_eq!(shortcut(&tab, true, true, false), Some(Action::Along(-1)));
         assert_eq!(shortcut(&tab, false, false, false), None);
     }

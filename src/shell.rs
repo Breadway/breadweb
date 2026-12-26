@@ -58,6 +58,12 @@ pub struct Shell {
     hits: Rc<VecModel<Hit>>,
     /// The question that is on screen.
     asked: Cell<Option<u64>>,
+    /// Whether the sidebar was there before fullscreen, while that lasts.
+    before_fullscreen: Cell<Option<bool>>,
+    /// A new search has not gone to its first match yet.
+    find_first: Cell<bool>,
+    /// The page asked for it, and not the user.
+    page_fullscreen: Cell<bool>,
 }
 
 impl Shell {
@@ -104,6 +110,9 @@ impl Shell {
             sweeping: Timer::default(),
             hits: Rc::default(),
             asked: Cell::default(),
+            before_fullscreen: Cell::default(),
+            page_fullscreen: Cell::default(),
+            find_first: Cell::default(),
         });
         window.set_hits(shell.hits.clone().into());
         window.set_pinned(shell.pinned.clone().into());
@@ -142,6 +151,9 @@ impl Shell {
         on!(on_editor_icon_moved, |shell, by| shell.next_icon(by));
         on!(on_editor_saved, |shell| shell.save_space());
         on!(on_editor_deleted, |shell| shell.delete_space());
+        on!(on_find_edited, |shell, text| shell.find(&text, true, false));
+        on!(on_find_next, |shell, on| shell.act(Action::FindNext(on)));
+        on!(on_find_closed, |shell| shell.close_find());
         on!(on_editor_closed, |shell| shell.close_panels());
         let shell = Rc::downgrade(self);
         window.on_shortcut(move |text, m| {
@@ -200,6 +212,8 @@ impl Shell {
         };
         let id = tab.as_ref().map(|t| t.id);
         if self.shown.get() != id || self.page().is_none() {
+            self.close_find();
+            self.end_page_fullscreen();
             let before = self.page();
             self.shown.set(id);
             let window = self.window.upgrade();
@@ -286,6 +300,26 @@ impl Shell {
                 page.listen(self.listener(tab));
                 return self.show();
             }
+            Event::Found(which, count) => {
+                if self.shown.get() == Some(id)
+                    && let Some(window) = self.window.upgrade()
+                {
+                    window.set_find_which(which);
+                    window.set_find_count(count);
+                    // Chromium only marks the matches until it is asked to go on.
+                    if count > 0 && which == 0 && self.find_first.replace(false) {
+                        self.find(&window.get_find_text(), true, true);
+                    }
+                }
+                return;
+            }
+            Event::Fullscreen(on) => {
+                if self.shown.get() == Some(id) || !on {
+                    self.page_fullscreen.set(on);
+                    self.fullscreen(on);
+                }
+                return;
+            }
             Event::Asks => {
                 // One that was closed from the sidebar has to be seen to answer.
                 let page = self.pages.borrow().get(&id).cloned();
@@ -323,6 +357,53 @@ impl Shell {
         }
         self.close_page(id);
         self.show();
+    }
+
+    fn find(&self, text: &str, forward: bool, again: bool) {
+        self.find_first.set(!again && !text.is_empty());
+        if let Some(page) = self.page() {
+            page.find(text, forward, again);
+        }
+    }
+
+    fn close_find(&self) {
+        if let Some(window) = self.window.upgrade()
+            && window.get_find_open()
+        {
+            window.set_find_open(false);
+            if let Some(page) = self.page() {
+                page.stop_finding();
+            }
+            window.invoke_focus_page();
+        }
+    }
+
+    fn fullscreen(&self, on: bool) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        match (on, self.before_fullscreen.get()) {
+            (true, None) => {
+                self.before_fullscreen.set(Some(window.get_sidebar()));
+                window.set_sidebar(false);
+            }
+            (false, Some(sidebar)) => {
+                self.before_fullscreen.set(None);
+                window.set_sidebar(sidebar);
+            }
+            _ => return,
+        }
+        window.window().set_fullscreen(on);
+    }
+
+    /// The page has to know when its fullscreen ends.
+    fn end_page_fullscreen(&self) {
+        if self.page_fullscreen.replace(false) {
+            if let Some(page) = self.page() {
+                page.leave_fullscreen();
+            }
+            self.fullscreen(false);
+        }
     }
 
     /// Close a tab, if its page lets it.
@@ -394,6 +475,16 @@ impl Shell {
         if window.get_question_open() && !asking && !window.get_editor_open() && is(Key::Escape) {
             self.answer(false);
             return true;
+        }
+        if is(Key::Escape) && !asking && !window.get_editor_open() {
+            if window.get_find_open() {
+                self.close_find();
+                return true;
+            }
+            if self.page_fullscreen.get() {
+                self.end_page_fullscreen();
+                return true;
+            }
         }
         if asking || window.get_editor_open() {
             if is(Key::Escape) {
@@ -505,6 +596,35 @@ impl Shell {
             Action::EditSpace => {
                 let id = self.state.borrow().space().id;
                 self.edit(Some(id));
+            }
+            Action::Find => {
+                if let (Some(window), Some(_)) = (self.window.upgrade(), page) {
+                    self.close_panels();
+                    window.set_find_open(true);
+                    window.set_find_turn(window.get_find_turn().wrapping_add(1));
+                    self.find(&window.get_find_text(), true, false);
+                }
+            }
+            Action::FindNext(forward) => {
+                if let Some(window) = self.window.upgrade() {
+                    if window.get_find_open() {
+                        self.find(&window.get_find_text(), forward, true);
+                    } else {
+                        self.act(Action::Find);
+                    }
+                }
+            }
+            Action::Zoom(by) => {
+                if let Some(page) = page {
+                    page.zoom(by);
+                }
+            }
+            Action::Fullscreen => {
+                if self.page_fullscreen.get() {
+                    self.end_page_fullscreen();
+                } else {
+                    self.fullscreen(self.before_fullscreen.get().is_none());
+                }
             }
             Action::Sidebar => {
                 if let Some(window) = self.window.upgrade() {

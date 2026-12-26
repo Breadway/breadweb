@@ -56,6 +56,10 @@ pub enum Event {
         page: std::rc::Rc<Page>,
         show: bool,
     },
+    /// Which match is shown, and how many there are.
+    Found(i32, i32),
+    /// A video or game wants the whole screen, or is done with it.
+    Fullscreen(bool),
     /// It has something to ask, or no longer does.
     Asks,
     /// The page closed itself.
@@ -202,6 +206,7 @@ impl Page {
             PageRequests::new(page.clone(), page.number),
             PageDialogs::new(page.clone()),
             PagePermissions::new(page.clone()),
+            PageFinds::new(page.clone()),
         )
     }
 
@@ -342,6 +347,40 @@ impl Page {
         }
     }
 
+    /// Look for text, or stop if there is none.
+    pub fn find(&self, text: &str, forward: bool, again: bool) {
+        let Some(host) = self.host() else { return };
+        if text.is_empty() {
+            host.stop_finding(1);
+            self.tell(Event::Found(0, 0));
+        } else {
+            host.find(Some(&text.into()), forward.into(), 0, again.into());
+        }
+    }
+
+    /// Leaves what was found selected.
+    pub fn stop_finding(&self) {
+        if let Some(host) = self.host() {
+            host.stop_finding(0);
+        }
+    }
+
+    pub fn zoom(&self, by: i32) {
+        if let Some(host) = self.host() {
+            host.zoom(match by {
+                0 => ZoomCommand::RESET,
+                1.. => ZoomCommand::IN,
+                _ => ZoomCommand::OUT,
+            });
+        }
+    }
+
+    pub fn leave_fullscreen(&self) {
+        if let Some(host) = self.host() {
+            host.exit_fullscreen(1);
+        }
+    }
+
     pub fn loading(&self) -> bool {
         self.loading.get()
     }
@@ -441,6 +480,12 @@ impl Page {
     }
 
     pub fn scrolled(&self, x: f32, y: f32, dx: f32, dy: f32, modifiers: u32) {
+        if modifiers & keys::CONTROL != 0 {
+            if dy != 0.0 {
+                self.zoom(dy.signum() as i32);
+            }
+            return;
+        }
         if let Some(host) = self.host() {
             host.send_mouse_wheel_event(
                 Some(&self.mouse(x, y, modifiers)),
@@ -492,6 +537,7 @@ wrap_client! {
         requests: RequestHandler,
         dialogs: JsdialogHandler,
         permissions: PermissionHandler,
+        finds: FindHandler,
     }
 
     impl Client {
@@ -521,6 +567,10 @@ wrap_client! {
 
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(self.permissions.clone())
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(self.finds.clone())
         }
     }
 }
@@ -661,6 +711,10 @@ wrap_display_handler! {
                 self.page.withdraw(|k| k == Kind::Media);
                 self.page.tell(Event::Address(url.to_string()));
             }
+        }
+
+        fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, on: i32) {
+            self.page.tell(Event::Fullscreen(on != 0));
         }
 
         fn on_loading_progress_change(&self, _browser: Option<&mut Browser>, progress: f64) {
@@ -937,6 +991,26 @@ wrap_jsdialog_handler! {
 
         fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
             self.page.withdraw(|k| k == Kind::Script);
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct PageFinds {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _id: i32,
+            count: i32,
+            _place: Option<&Rect>,
+            which: i32,
+            _last: i32,
+        ) {
+            self.page.tell(Event::Found(which, count));
         }
     }
 }

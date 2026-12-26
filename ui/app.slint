@@ -223,6 +223,16 @@ export component MainWindow inherits Window {
     callback ask-chosen(index: int);
     callback ask-closed();
 
+    // Find in page
+    in property <bool> find-open;
+    in-out property <string> find-text;
+    in property <int> find-which;
+    in property <int> find-count;
+    in property <int> find-turn;
+    callback find-edited(text: string);
+    callback find-next(forward: bool);
+    callback find-closed();
+
     // What the page asks
     in property <bool> question-open;
     in property <string> question-title;
@@ -267,6 +277,8 @@ export component MainWindow inherits Window {
     animate popup-amount { duration: Theme.fade; easing: ease-out; }
     property <float> ask-amount: ask-open ? 1 : 0;
     animate ask-amount { duration: Theme.fade; easing: ease-out; }
+    property <float> find-amount: find-open ? 1 : 0;
+    animate find-amount { duration: Theme.fade; easing: ease-out; }
     property <float> question-amount: question-open ? 1 : 0;
     animate question-amount { duration: Theme.fade; easing: ease-out; }
     property <float> editor-amount: editor-open ? 1 : 0;
@@ -570,6 +582,41 @@ export component MainWindow inherits Window {
                                 accept
                             }
                         }
+                    }
+                }
+
+                if root.find-open || root.find-amount > 0: Rectangle {
+                    property <int> turn: root.find-turn;
+                    x: parent.width - self.width - Theme.space-wider;
+                    y: Theme.space-wider - (1 - root.find-amount) * 16px;
+                    width: min(380px, parent.width - 2 * Theme.space-wider);
+                    height: 46px;
+                    opacity: root.find-amount;
+                    border-radius: Theme.radius-card;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.line-rest;
+                    init => { find.take-focus(); }
+                    changed turn => { find.take-focus(); }
+                    TouchArea { }
+                    HorizontalLayout {
+                        padding: 6px;
+                        spacing: Theme.space-tight;
+                        find := Field {
+                            horizontal-stretch: 1;
+                            hint: "Find in page";
+                            text <=> root.find-text;
+                            edited(text) => { root.find-edited(text); }
+                            accepted => { root.find-next(true); }
+                        }
+                        Words {
+                            text: root.find-text == "" ? "" : root.find-count == 0 ? "None" : root.find-which + " of " + root.find-count;
+                            color: root.find-count == 0 ? Theme.red : Theme.mute;
+                            font-size: Theme.text-note;
+                        }
+                        IconButton { icon: "up"; label: "Previous match"; clicked => { root.find-next(false); } }
+                        IconButton { icon: "down"; label: "Next match"; clicked => { root.find-next(true); } }
+                        IconButton { icon: "x"; label: "Close"; clicked => { root.find-closed(); } }
                     }
                 }
 

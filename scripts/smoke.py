@@ -24,7 +24,7 @@ SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
 LEFT_EDGE, TOP_EDGE = 248, 8
 CTRL, SHIFT, ALT = 29, 42, 56
 MASKS = {CTRL: 4, SHIFT: 1, ALT: 8}
-KEYS = {"down": 108, "enter": 28, "backspace": 14, "end": 107, "tab": 15, "esc": 1, " ": 57, "/": 53}
+KEYS = {"down": 108, "enter": 28, "backspace": 14, "end": 107, "tab": 15, "esc": 1, " ": 57, "/": 53, "=": 13, "f11": 87}
 for row, first in (("1234567890", 2), ("qwertyuiop", 16), ("asdfghjkl;", 30), ("zxcvbnm", 44)):
     KEYS.update({c: first + i for i, c in enumerate(row)})
 LEFT = 272
@@ -204,6 +204,12 @@ class Site(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html")
         self.end_headers()
         pages = {
+            "/size": """<title>s</title><body style="margin:0">loaf crumb loaf crust loaf
+                <button style="position:absolute;left:0;top:200px;width:300px;height:200px"
+                    onclick="document.documentElement.requestFullscreen()">whole</button>
+                <script>const say = () => document.title =
+                    `${document.fullscreenElement ? 'whole' : 'size'} ${document.fullscreenElement ? 'size ' : ''}${innerWidth} ratio ${devicePixelRatio}`;
+                onresize = document.onfullscreenchange = say; say()</script>""",
             "/confirm": "<title>c</title><script>setTimeout(() => document.title = 'confirm ' + confirm('Sure?'), 300)</script>",
             "/prompt": "<title>p</title><script>setTimeout(() => document.title = 'prompt ' + prompt('Name?', 'x'), 300)</script>",
             "/where": """<title>w</title><script>navigator.geolocation.getCurrentPosition(
@@ -256,6 +262,44 @@ def visit(path):
 
 def at(x, y):
     return x + LEFT_EDGE, y + TOP_EDGE
+
+
+def basics():
+    """Finding, zooming and the whole screen."""
+    visit("size")
+    expect("a page that knows its size", r"^size \d+ ratio")
+    width = lambda: int(re.search(r"size (\d+)", title())[1])
+    normal = width()
+    pointer.tap("=", CTRL)
+    time.sleep(0.7)
+    check("Ctrl and + makes it bigger", width() < normal, (normal, width()))
+    pointer.tap("0", CTRL)
+    time.sleep(0.7)
+    check("Ctrl+0 puts it back", width() == normal, width())
+    pointer.tap("f", CTRL)
+    time.sleep(0.3)
+    pointer.type("loaf")
+    time.sleep(0.8)
+    shot("find")
+    pointer.tap("enter")
+    time.sleep(0.5)
+    shot("find-next")
+    pointer.tap("esc")
+    pointer.click(*at(150, 300))
+    expect("a page can take the whole screen", r"^whole", 4)
+    time.sleep(1)
+    shot("whole")
+    check("without the sidebar", width() == 1920, width())
+    pointer.tap("esc")
+    expect("and Escape ends it", r"^size", 4)
+    time.sleep(0.7)
+    check("the sidebar comes back", width() == normal, width())
+    pointer.tap("f11")
+    time.sleep(1)
+    check("F11 does the same", width() == 1920, width())
+    pointer.tap("f11")
+    time.sleep(1)
+    check("and undoes it", width() == normal, width())
 
 
 def page_processes():
@@ -489,6 +533,7 @@ try:
 
     app = start(f"http://localhost:{port}/get")
     expect("a page opens for the questions", r"/get", 15)
+    basics()
     questions()
     stop(app)
 
