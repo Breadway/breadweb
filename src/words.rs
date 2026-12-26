@@ -1,5 +1,7 @@
 //! What the user types: shortcuts, and addresses or searches.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use slint::platform::Key;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -144,18 +146,63 @@ fn query_part(text: &str) -> String {
         .collect()
 }
 
-/// The search page for a query.
-pub fn search_url(query: &str) -> String {
-    format!("https://www.google.com/search?q={}", query_part(query))
+pub struct Engine {
+    pub name: &'static str,
+    page: &'static str,
+    /// Where suggestions come from.
+    pub suggest: &'static str,
 }
 
-/// The query searched for, if this is a Google search address.
+pub const ENGINES: [Engine; 4] = [
+    Engine {
+        name: "Google",
+        page: "https://www.google.com/search?q=",
+        suggest: "https://suggestqueries.google.com/complete/search?client=firefox&hl=en&q=",
+    },
+    Engine {
+        name: "DuckDuckGo",
+        page: "https://duckduckgo.com/?q=",
+        suggest: "https://duckduckgo.com/ac/?type=list&q=",
+    },
+    Engine {
+        name: "Brave",
+        page: "https://search.brave.com/search?q=",
+        suggest: "https://search.brave.com/api/suggest?q=",
+    },
+    Engine {
+        name: "Ecosia",
+        page: "https://www.ecosia.org/search?q=",
+        suggest: "https://ac.ecosia.org/autocomplete?type=list&q=",
+    },
+];
+
+static ENGINE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn engine() -> &'static Engine {
+    &ENGINES[ENGINE.load(Ordering::Relaxed)]
+}
+
+pub fn set_engine(name: &str) {
+    let at = ENGINES.iter().position(|e| e.name == name);
+    ENGINE.store(at.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// The search page for a query.
+pub fn search_url(query: &str) -> String {
+    format!("{}{}", engine().page, query_part(query))
+}
+
+pub fn suggest_url(query: &str) -> String {
+    format!("{}{}", engine().suggest, query_part(query))
+}
+
+/// The query searched for, if this is the address of a search.
 pub fn searched(url: &str) -> Option<String> {
-    let (host, rest) = url.split_once("://")?.1.split_once('/')?;
-    if !matches!(host, "www.google.com" | "google.com") {
+    let (page, query) = url.split_once('?')?;
+    let known = |e: &Engine| e.page.split('?').next() == Some(page);
+    if !ENGINES.iter().any(known) {
         return None;
     }
-    let (_, query) = rest.split_once('?')?;
     let raw = query.split('&').find_map(|part| part.strip_prefix("q="))?;
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -217,6 +264,8 @@ mod tests {
             "https://www.google.com/search?q=bread%20%26%20butter%201.5"
         );
         assert_eq!(searched(&url).as_deref(), Some("bread & butter 1.5"));
+        let other = searched("https://duckduckgo.com/?q=rye+loaf");
+        assert_eq!(other.as_deref(), Some("rye loaf"));
         assert_eq!(searched("https://example.com/?q=x"), None);
         assert_eq!(searched("https://example.com/"), None);
     }

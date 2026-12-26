@@ -47,7 +47,7 @@ mod ui {
 }
 pub use ui::{
     BrowserItem, Hit, Icons, Library, LoginItem, MainWindow, MenuItem, Passkey, SaveItem,
-    SpaceItem, TabItem, Theme, Vault,
+    SettingItem, SpaceItem, TabItem, Theme, Vault,
 };
 
 /// CEF may have work that it does not ask for, so it is never left for longer.

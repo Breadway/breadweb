@@ -1,4 +1,4 @@
-//! Search suggestions from Google, fetched without blocking the window.
+//! Suggestions from the search engine, fetched without blocking the window.
 
 use std::{
     collections::HashMap,
@@ -46,8 +46,7 @@ fn fetch(query: &str) -> Option<Vec<String>> {
         return Some(Vec::new());
     }
     let res = client()?
-        .get("https://suggestqueries.google.com/complete/search")
-        .query(&[("client", "firefox"), ("hl", "en"), ("q", query)])
+        .get(crate::words::suggest_url(query))
         .send()
         .ok()?;
     if !res.status().is_success() {

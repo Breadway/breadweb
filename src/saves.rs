@@ -1,6 +1,9 @@
 //! Files that pages save: where they go, and how far they are.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum How {
@@ -61,7 +64,19 @@ pub fn size(bytes: i64) -> String {
     format!("{size:.1} GB")
 }
 
+/// The folder that the user chose, if any.
+static CHOSEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn set_folder(folder: Option<PathBuf>) {
+    if let Ok(mut chosen) = CHOSEN.lock() {
+        *chosen = folder;
+    }
+}
+
 pub fn folder() -> PathBuf {
+    if let Some(folder) = CHOSEN.lock().ok().and_then(|c| c.clone()) {
+        return folder;
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();

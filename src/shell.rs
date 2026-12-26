@@ -15,7 +15,8 @@ use cef::{RequestContext, RequestContextSettings, request_context_create_context
 use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 
 use crate::{
-    BrowserItem, Hit, Icons, Library, MainWindow, MenuItem, SaveItem, SpaceItem, TabItem, Theme,
+    BrowserItem, Hit, Icons, Library, MainWindow, MenuItem, SaveItem, SettingItem, SpaceItem,
+    TabItem, Theme,
     browse::{Bookmarks, History},
     downloads::Downloads,
     gpu::Gpu,
@@ -104,6 +105,7 @@ pub struct Shell {
     downloads: RefCell<Downloads>,
     settings: RefCell<Settings>,
     library_rows: Rc<VecModel<BrowserItem>>,
+    setting_rows: Rc<VecModel<SettingItem>>,
     library_choices: RefCell<Vec<LibraryChoice>>,
     /// Search suggestions from Google for the text in the address field.
     suggestions: RefCell<Vec<String>>,
@@ -128,10 +130,14 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(window: &MainWindow, profile: PathBuf) -> anyhow::Result<Rc<Self>> {
+        let settings = Settings::load(&profile);
         let file = profile.join("spaces.json");
         let state = match State::load(&file) {
-            Ok(Some(state)) => {
+            Ok(Some(mut state)) => {
                 forget_removed_spaces(&profile, &state);
+                if !settings.reopen_tabs {
+                    state.keep_essentials();
+                }
                 state
             }
             Ok(None) => {
@@ -158,7 +164,6 @@ impl Shell {
         let history = History::load(&profile);
         let bookmarks = Bookmarks::load(&profile);
         let downloads = Downloads::load(&profile);
-        let settings = Settings::load(&profile);
         let shell = Rc::new(Self {
             window: window.as_weak(),
             gpu: OnceCell::new(),
@@ -193,6 +198,7 @@ impl Shell {
             downloads: RefCell::new(downloads),
             settings: RefCell::new(settings),
             library_rows: Rc::default(),
+            setting_rows: Rc::default(),
             library_choices: RefCell::default(),
             suggestions: RefCell::default(),
             suggest_text: RefCell::default(),
@@ -219,12 +225,7 @@ impl Shell {
         window.set_spaces(shell.spaces.clone().into());
         let library = window.global::<Library>();
         library.set_items(shell.library_rows.clone().into());
-        let settings = shell.settings.borrow();
-        library.set_https_only(settings.https_only);
-        library.set_block_ads(settings.block_ads);
-        library.set_do_not_track(settings.do_not_track);
-        library.set_sponsor_block(settings.sponsorblock);
-        drop(settings);
+        library.set_settings(shell.setting_rows.clone().into());
         shell.apply_settings();
         shell.connect(window);
         shell.refresh();
@@ -329,47 +330,21 @@ impl Shell {
         }
         {
             let shell = Rc::downgrade(self);
-            lib.on_setting_toggled(move |name: slint::SharedString, on| {
+            lib.on_setting_chosen(move |i| {
                 if let Some(shell) = shell.upgrade() {
-                    shell.library_setting(name.as_str(), on);
+                    shell.setting_chosen(i.max(0) as usize);
                 }
             });
         }
         {
             let shell = Rc::downgrade(self);
-            lib.on_clear_data(move |what: slint::SharedString| {
+            lib.on_section_changed(move |section| {
                 if let Some(shell) = shell.upgrade() {
-                    shell.clear_data(what.as_str());
+                    shell.show_section(section);
                 }
             });
         }
-        {
-            let shell = Rc::downgrade(self);
-            lib.on_import_bookmarks(move || {
-                if let Some(shell) = shell.upgrade() {
-                    shell.import_bookmarks();
-                }
-            });
-        }
-        {
-            let shell = Rc::downgrade(self);
-            lib.on_set_default(move || {
-                if let Some(shell) = shell.upgrade() {
-                    shell.set_default_browser();
-                }
-            });
-        }
-        {
-            let shell = Rc::downgrade(self);
-            lib.on_export_bookmarks(move || {
-                if let Some(shell) = shell.upgrade() {
-                    shell.export_bookmarks();
-                }
-            });
-        }
-        lib.on_open_downloads(move || {
-            crate::saves::show(&crate::saves::folder());
-        });
+        on!(on_open_settings, |shell| shell.act(Action::Settings));
         {
             let shell = Rc::downgrade(self);
             lib.on_toggle_bookmark(move || {
@@ -696,7 +671,9 @@ impl Shell {
             }
             Event::Used(used) => {
                 let page = self.pages.borrow().get(&id).cloned();
-                if let Some(page) = page {
+                if let Some(page) = page
+                    && self.settings.borrow().offer_logins
+                {
                     self.passwords.offer(&page, used);
                 }
                 return;
@@ -1732,6 +1709,7 @@ impl Shell {
         let query = text.trim().to_owned();
         if query.is_empty()
             || self.state.borrow().space().private
+            || !self.settings.borrow().suggestions
             || !words::target(text).is_some_and(|(_, search)| search)
         {
             self.suggest_timer.stop();
@@ -1791,7 +1769,7 @@ impl Shell {
             hits.push(Hit {
                 icon: if *search { "search" } else { "globe" }.into(),
                 title: if *search { trimmed } else { words::short(url) }.into(),
-                note: if *search { "Google" } else { "" }.into(),
+                note: if *search { words::engine().name } else { "" }.into(),
             });
             choices.push(Choice::Go(url.clone()));
         }
@@ -1889,7 +1867,7 @@ impl Shell {
                     hits.push(Hit {
                         icon: "search".into(),
                         title: suggestion.as_str().into(),
-                        note: "Google suggestion".into(),
+                        note: format!("{} suggestion", words::engine().name).into(),
                     });
                     choices.push(Choice::Go(words::search_url(suggestion)));
                 }
@@ -1946,7 +1924,21 @@ impl Shell {
             return true;
         }
         if ui.get_mode() == "settings" {
-            return false;
+            let count = self.setting_rows.row_count() as i32;
+            let hit = ui.get_hit();
+            if is(Key::DownArrow) || is(Key::UpArrow) {
+                let step = if is(Key::UpArrow) { -1 } else { 1 };
+                ui.set_hit((hit + step).rem_euclid(count.max(1)));
+            } else if is(Key::RightArrow) {
+                self.show_section(ui.get_section() + 1);
+            } else if is(Key::LeftArrow) {
+                self.show_section(ui.get_section() - 1);
+            } else if is(Key::Return) || text == " " {
+                self.setting_chosen(hit.max(0) as usize);
+            } else {
+                return control;
+            }
+            return true;
         }
         let count = self.library_choices.borrow().len();
         if is(Key::Return) {
@@ -2001,11 +1993,15 @@ impl Shell {
     }
 
     fn refresh_library(&self) {
+        self.draw_settings();
         let Some(window) = self.window.upgrade() else {
             return;
         };
         let ui = window.global::<Library>();
         let mode = ui.get_mode().to_string();
+        if mode == "settings" {
+            return;
+        }
         let search = ui.get_search().to_string();
         let mut rows = Vec::new();
         let mut choices = Vec::new();
@@ -2133,60 +2129,263 @@ impl Shell {
         self.update_bookmarked();
     }
 
-    fn library_setting(&self, name: &str, on: bool) {
+    fn show_section(&self, section: i32) {
+        if let Some(window) = self.window.upgrade() {
+            let ui = window.global::<Library>();
+            ui.set_section(section.rem_euclid(ui.get_sections().row_count() as i32));
+            ui.set_hit(0);
+            ui.set_status("".into());
+            ui.set_armed("".into());
+        }
+        self.draw_settings();
+    }
+
+    fn draw_settings(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let settings = self.settings.borrow();
+        let row = |id: &str, title: &str, note: &str| SettingItem {
+            id: id.into(),
+            title: title.into(),
+            note: note.into(),
+            ..Default::default()
+        };
+        let switch = |id, title, note, on| SettingItem {
+            kind: "switch".into(),
+            on,
+            ..row(id, title, note)
+        };
+        let button = |id, title, note, value: &str| SettingItem {
+            kind: "button".into(),
+            value: value.into(),
+            ..row(id, title, note)
+        };
+        let folder = saves::folder().display().to_string();
+        let rows = match window.global::<Library>().get_section() {
+            0 => vec![
+                switch(
+                    "reopen",
+                    "Reopen tabs at start",
+                    "Otherwise only Essentials come back",
+                    settings.reopen_tabs,
+                ),
+                switch(
+                    "dark",
+                    "Dark sites",
+                    "Sites that have a dark theme use it",
+                    settings.dark_sites,
+                ),
+                button("folder", "Downloads folder", &folder, "Change"),
+                button(
+                    "default",
+                    "Default browser",
+                    "Open links from other apps in breadweb",
+                    "Set",
+                ),
+            ],
+            1 => vec![
+                button(
+                    "engine",
+                    "Search engine",
+                    "Used for what you type in the address field",
+                    words::engine().name,
+                ),
+                switch(
+                    "suggestions",
+                    "Search suggestions",
+                    "Sends what you type to the search engine",
+                    settings.suggestions,
+                ),
+            ],
+            2 => vec![
+                switch(
+                    "ads",
+                    "Block ads and trackers",
+                    "Reload open pages after changing this",
+                    settings.block_ads,
+                ),
+                switch(
+                    "sponsor",
+                    "SponsorBlock",
+                    "Skip sponsors, intros and outros on YouTube",
+                    settings.sponsorblock,
+                ),
+                switch(
+                    "https",
+                    "HTTPS only",
+                    "Open every page over a secure connection",
+                    settings.https_only,
+                ),
+                switch(
+                    "dnt",
+                    "Do Not Track",
+                    "Ask sites not to follow you",
+                    settings.do_not_track,
+                ),
+                switch(
+                    "logins",
+                    "Offer to save logins",
+                    "After you log in somewhere new",
+                    settings.offer_logins,
+                ),
+            ],
+            _ => vec![
+                button(
+                    "import",
+                    "Import bookmarks",
+                    "From another browser's HTML file",
+                    "Choose",
+                ),
+                button("export", "Export bookmarks", &folder, "Export"),
+                button(
+                    "clear:history",
+                    "Browsing history",
+                    "Every page you visited",
+                    "Clear",
+                ),
+                button(
+                    "clear:search",
+                    "Search history",
+                    "What you searched for",
+                    "Clear",
+                ),
+                button(
+                    "clear:cookies",
+                    "Cookies and cache",
+                    "Logs you out of sites, in every space",
+                    "Clear",
+                ),
+                button(
+                    "clear:permissions",
+                    "Site permissions",
+                    "Sites ask again for the camera, location and so on",
+                    "Clear",
+                ),
+                button(
+                    "clear:all",
+                    "All of it",
+                    "Everything above and the list of downloads. Bookmarks stay",
+                    "Clear all",
+                ),
+            ],
+        };
+        for (i, item) in rows.iter().enumerate() {
+            match self.setting_rows.row_data(i) {
+                None => self.setting_rows.push(item.clone()),
+                Some(old) if old != *item => self.setting_rows.set_row_data(i, item.clone()),
+                Some(_) => {}
+            }
+        }
+        while self.setting_rows.row_count() > rows.len() {
+            self.setting_rows.remove(rows.len());
+        }
+    }
+
+    fn setting_chosen(self: &Rc<Self>, i: usize) {
+        let Some(item) = self.setting_rows.row_data(i) else {
+            return;
+        };
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let ui = window.global::<Library>();
+        ui.set_hit(i as i32);
+        let armed = ui.get_armed();
+        ui.set_armed("".into());
+        ui.set_status("".into());
+        match item.id.as_str() {
+            "folder" => return self.choose_downloads(),
+            "default" => return self.set_default_browser(),
+            "import" => return self.import_bookmarks(),
+            "export" => return self.export_bookmarks(),
+            // It cannot be undone, so it takes a second press.
+            id if id.starts_with("clear:") => {
+                if armed == item.id {
+                    self.clear_data(&id["clear:".len()..]);
+                } else {
+                    ui.set_armed(item.id);
+                }
+                return;
+            }
+            _ => {}
+        }
         {
             let mut settings = self.settings.borrow_mut();
-            match name {
-                "https" => settings.https_only = on,
-                "ads" => settings.block_ads = on,
-                "dnt" => settings.do_not_track = on,
-                "sponsor" => settings.sponsorblock = on,
-                _ => return,
-            }
+            let all = &mut *settings;
+            let flag = match item.id.as_str() {
+                "reopen" => &mut all.reopen_tabs,
+                "dark" => &mut all.dark_sites,
+                "suggestions" => &mut all.suggestions,
+                "ads" => &mut all.block_ads,
+                "sponsor" => &mut all.sponsorblock,
+                "https" => &mut all.https_only,
+                "dnt" => &mut all.do_not_track,
+                "logins" => &mut all.offer_logins,
+                _ => {
+                    let names: Vec<_> = words::ENGINES.iter().map(|e| e.name).collect();
+                    let now = names.iter().position(|n| *n == all.engine).unwrap_or(0);
+                    all.engine = names[(now + 1) % names.len()].into();
+                    &mut false
+                }
+            };
+            *flag = !*flag;
             settings.save();
         }
         self.apply_settings();
-        if let Some(window) = self.window.upgrade() {
-            window.global::<Library>().set_status(
-                match name {
-                    "https" => {
-                        if on {
-                            "HTTPS only is on"
-                        } else {
-                            "HTTPS only is off"
-                        }
-                    }
-                    "ads" => {
-                        if on {
-                            "Ad blocking is on"
-                        } else {
-                            "Ad blocking is off"
-                        }
-                    }
-                    "dnt" => {
-                        if on {
-                            "Do Not Track is on"
-                        } else {
-                            "Do Not Track is off"
-                        }
-                    }
-                    _ => {
-                        if on {
-                            "SponsorBlock is on"
-                        } else {
-                            "SponsorBlock is off"
-                        }
-                    }
-                }
-                .into(),
-            );
+        self.draw_settings();
+    }
+
+    fn choose_downloads(self: &Rc<Self>) {
+        self.choose_file(
+            crate::files::Want::Folder,
+            "Downloads folder",
+            &[],
+            |shell, folder| {
+                shell.settings.borrow_mut().downloads = Some(folder);
+                shell.settings.borrow().save();
+                shell.apply_settings();
+                shell.draw_settings();
+            },
+        );
+    }
+
+    /// Ask for a file or folder, and do something with it if one was chosen.
+    fn choose_file(
+        self: &Rc<Self>,
+        want: crate::files::Want,
+        title: &str,
+        kinds: &[&str],
+        done: fn(&Rc<Self>, PathBuf),
+    ) {
+        // The answer comes through another thread, which cannot hold the shell.
+        thread_local! {
+            static ASKED: RefCell<std::rc::Weak<Shell>> = RefCell::default();
         }
+        ASKED.set(Rc::downgrade(self));
+        let ask = crate::files::Ask {
+            want,
+            title: title.into(),
+            name: String::new(),
+            kinds: kinds.iter().map(|k| (*k).into()).collect(),
+        };
+        crate::files::ask(ask, move |paths| {
+            let shell = ASKED.with_borrow(|s| s.upgrade());
+            if let Some((shell, path)) = shell.zip(paths.into_iter().next()) {
+                done(&shell, path);
+            }
+        });
     }
 
     fn apply_settings(&self) {
         let settings = self.settings.borrow().clone();
         crate::settings::set_https_only(settings.https_only);
+        words::set_engine(&settings.engine);
         crate::web::apply_settings(&settings);
+        let pages: Vec<_> = self.pages.borrow().values().cloned().collect();
+        for page in pages {
+            page.follow_look();
+        }
     }
 
     fn clear_data(&self, what: &str) {
@@ -2244,33 +2443,22 @@ impl Shell {
     }
 
     fn import_bookmarks(self: &Rc<Self>) {
-        // The answer comes through another thread, which cannot hold the shell.
-        thread_local! {
-            static ASKED: RefCell<std::rc::Weak<Shell>> = RefCell::default();
-        }
-        ASKED.set(Rc::downgrade(self));
-        crate::files::ask(
-            crate::files::Ask {
-                want: crate::files::Want::One,
-                title: "Import bookmarks".into(),
-                name: String::new(),
-                kinds: vec![".html".into(), ".htm".into()],
-            },
-            move |paths| {
-                let Some(shell) = ASKED.with_borrow(|s| s.upgrade()) else {
-                    return;
+        let want = crate::files::Want::One;
+        self.choose_file(
+            want,
+            "Import bookmarks",
+            &[".html", ".htm"],
+            |shell, path| {
+                let message = match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let count = shell.bookmarks.borrow_mut().import_html(&text);
+                        format!("Imported {count} bookmarks")
+                    }
+                    Err(error) => format!("It could not be read: {error}"),
                 };
-                let mut message = "No bookmarks imported".to_owned();
-                if let Some(path) = paths.first()
-                    && let Ok(text) = std::fs::read_to_string(path)
-                {
-                    let count = shell.bookmarks.borrow_mut().import_html(&text);
-                    message = format!("Imported {count} bookmarks");
-                }
                 if let Some(window) = shell.window.upgrade() {
                     window.global::<Library>().set_status(message.into());
                 }
-                shell.refresh_library();
             },
         );
     }
@@ -2526,6 +2714,10 @@ impl Shell {
         drop(state);
         self.show_question(&window);
 
+        // Not put off again, as a busy page would do that for as long as it loads.
+        if self.saving.running() {
+            return from;
+        }
         let shell = Rc::downgrade(self);
         let soon = Duration::from_secs(1);
         self.saving.start(TimerMode::SingleShot, soon, move || {

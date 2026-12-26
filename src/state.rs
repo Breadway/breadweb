@@ -149,6 +149,15 @@ impl State {
         id
     }
 
+    /// Closes every tab that is not an Essential.
+    pub fn keep_essentials(&mut self) {
+        for space in &mut self.spaces {
+            space.tabs.retain(|t| t.pinned);
+            let here = |id: &Id| space.tabs.iter().any(|t| t.id == *id);
+            space.active = space.active.filter(here);
+        }
+    }
+
     /// Leaves the private space, for what comes from outside it.
     pub fn show_public(&mut self) {
         if self.space().private
@@ -339,6 +348,15 @@ mod tests {
         let second = state.add_space("Work", "note", false);
         assert_eq!(state.remove_space(first), ids);
         assert_eq!(state.active, second);
+    }
+
+    #[test]
+    fn only_essentials_can_be_kept() {
+        let (mut state, ids) = with_tabs(2);
+        state.tab_mut(ids[0]).unwrap().pinned = true;
+        state.keep_essentials();
+        assert_eq!(state.space().tabs.len(), 1);
+        assert_eq!(state.space().active, None);
     }
 
     #[test]

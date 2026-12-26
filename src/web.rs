@@ -24,6 +24,7 @@ thread_local! {
     static OPEN: Cell<usize> = const { Cell::new(0) };
     /// Pages by number, for calls that come from other threads.
     static PAGES: RefCell<HashMap<u64, std::rc::Weak<Page>>> = RefCell::default();
+    static DARK: Cell<bool> = const { Cell::new(true) };
     static FRAMES: Cell<u64> = const { Cell::new(0) };
     /// Since when a frame has been waiting for the window to be drawn.
     static WAITING: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
@@ -69,6 +70,8 @@ pub fn apply_settings(settings: &crate::settings::Settings) {
     adblock::set_enabled(settings.block_ads);
     adblock::set_dnt(settings.do_not_track);
     sponsor::set_enabled(settings.sponsorblock);
+    saves::set_folder(settings.downloads.clone());
+    DARK.set(settings.dark_sites);
 }
 
 /// Hand fetched SponsorBlock segments to the page that asked for them.
@@ -835,11 +838,16 @@ impl Page {
         let Some(host) = self.host() else { return };
         let mut observer = crate::passkeys::Observer::new(page);
         *self.devtools.borrow_mut() = host.add_dev_tools_message_observer(Some(&mut observer));
-        // Sites that offer a dark theme should use it.
+        self.follow_look();
+    }
+
+    /// Tell the site whether to use its dark theme, if it has one.
+    pub fn follow_look(&self) {
+        let look = if DARK.get() { "dark" } else { "light" };
         self.devtools_call(
             "Emulation.setEmulatedMedia",
             serde_json::json!({
-                "features": [{ "name": "prefers-color-scheme", "value": "dark" }]
+                "features": [{ "name": "prefers-color-scheme", "value": look }]
             }),
             |_| {},
         );

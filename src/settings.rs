@@ -22,23 +22,24 @@ pub fn set_https_only(on: bool) {
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
-    #[serde(default)]
     pub https_only: bool,
-    #[serde(default = "on")]
     pub block_ads: bool,
-    #[serde(default)]
     pub do_not_track: bool,
-    #[serde(default = "on")]
     pub sponsorblock: bool,
-    #[serde(default)]
+    /// The name of a search engine in `words`.
+    pub engine: String,
+    pub suggestions: bool,
+    /// Open the tabs of last time. Essentials always come back.
+    pub reopen_tabs: bool,
+    pub dark_sites: bool,
+    pub offer_logins: bool,
+    /// Where downloads go, if not in the desktop's own folder for them.
+    pub downloads: Option<PathBuf>,
     pub zooms: HashMap<String, f64>,
     #[serde(skip)]
     file: PathBuf,
-}
-
-fn on() -> bool {
-    true
 }
 
 impl Default for Settings {
@@ -48,6 +49,12 @@ impl Default for Settings {
             block_ads: true,
             do_not_track: true,
             sponsorblock: true,
+            engine: "Google".into(),
+            suggestions: true,
+            reopen_tabs: true,
+            dark_sites: true,
+            offer_logins: true,
+            downloads: None,
             zooms: HashMap::new(),
             file: PathBuf::new(),
         }
@@ -119,6 +126,10 @@ mod tests {
         assert_eq!(back.zoom("https://a.test"), 1.25);
         assert_eq!(back.zoom("https://b.test"), 1.0);
         assert!(back.https_only);
+        // One from before there were more settings.
+        fs::write(dir.join("settings.json"), r#"{"block_ads":false}"#).unwrap();
+        let old = Settings::load(&dir);
+        assert!(!old.block_ads && old.reopen_tabs && old.engine == "Google");
         fs::remove_dir_all(dir).unwrap();
     }
 }

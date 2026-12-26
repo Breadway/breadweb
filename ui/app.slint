@@ -1,10 +1,10 @@
 import { Icons, Theme } from "theme.slint";
 import { LoginItem, Vault, VaultHints, VaultOffer, VaultPanel } from "vault.slint";
 import { Passkey, PasskeyPanel } from "passkey.slint";
-import { BrowserItem, Library, LibraryPanel } from "library.slint";
+import { BrowserItem, Library, LibraryPanel, SettingItem } from "library.slint";
 import { Button, Corner, Field, Glyph, IconButton, Switch, Words } from "parts.slint";
 
-export { BrowserItem, Icons, Library, LoginItem, Passkey, Theme, Vault }
+export { BrowserItem, Icons, Library, LoginItem, Passkey, SettingItem, Theme, Vault }
 
 export struct TabItem {
     id: int,
@@ -383,6 +383,7 @@ export component MainWindow inherits Window {
     callback new-space();
     callback sidebar-resized(width: length);
     callback sidebar-toggled();
+    callback open-settings();
     callback space-moved(from: int, to: int);
     callback tab-menu(id: int);
     callback tab-moved(from: int, to: int);
@@ -863,10 +864,13 @@ export component MainWindow inherits Window {
                             IconButton { icon: "forward"; label: "Forward"; nudge: 5px; enabled: root.can-go-forward; clicked => { root.go-forward(); } }
                             IconButton { property <int> turns; icon: "reload"; label: "Reload"; enabled: root.has-page; turn: turns * 360deg; clicked => { self.turns += 1; root.reload(); } }
                         }
-                        IconButton {
-                            icon: "sidebar";
-                            label: root.sidebar ? "Hide sidebar" : "Keep sidebar open";
-                            clicked => { root.sidebar-toggled(); }
+                        HorizontalLayout {
+                            IconButton { icon: "settings"; label: "Settings"; clicked => { root.open-settings(); } }
+                            IconButton {
+                                icon: "sidebar";
+                                label: root.sidebar ? "Hide sidebar" : "Keep sidebar open";
+                                clicked => { root.sidebar-toggled(); }
+                            }
                         }
                     }
 
