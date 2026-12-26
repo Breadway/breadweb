@@ -1,11 +1,13 @@
 //! One page: CEF draws it, and what the user does is sent to it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 
 use cef::{rc::Rc, *};
 
 use slint::ComponentHandle;
 
+use crate::question::{self, Kind, Question, Typed};
 use crate::{
     MainWindow,
     gpu::{Frames, Gpu},
@@ -15,6 +17,8 @@ use crate::{
 thread_local! {
     /// Pages that CEF has not let go of.
     static OPEN: Cell<usize> = const { Cell::new(0) };
+    /// Pages by number, for calls that come from other threads.
+    static PAGES: RefCell<HashMap<u64, std::rc::Weak<Page>>> = RefCell::default();
     static FRAMES: Cell<u64> = const { Cell::new(0) };
     /// Since when a frame has been waiting for the window to be drawn.
     static WAITING: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
@@ -52,6 +56,8 @@ pub enum Event {
         page: std::rc::Rc<Page>,
         show: bool,
     },
+    /// It has something to ask, or no longer does.
+    Asks,
     /// The page closed itself.
     Closed,
 }
@@ -65,6 +71,10 @@ pub struct Page {
     /// What happened before anyone listened.
     untold: RefCell<Vec<Event>>,
     popup: bool,
+    number: u64,
+    questions: RefCell<VecDeque<Question>>,
+    /// Asked to close, which it may refuse.
+    leaving: Cell<bool>,
     browser: RefCell<Option<Browser>>,
     size: Cell<(i32, i32)>,
     scale: Cell<f32>,
@@ -99,12 +109,19 @@ impl Page {
         gpu: std::rc::Rc<Gpu>,
         popup: bool,
     ) -> std::rc::Rc<Self> {
+        thread_local! {
+            static NEXT: Cell<u64> = const { Cell::new(0) };
+        }
+        let number = NEXT.replace(NEXT.get() + 1);
         let page = std::rc::Rc::new(Self {
             window,
             gpu,
             listener: RefCell::default(),
             untold: RefCell::default(),
             popup,
+            number,
+            questions: RefCell::default(),
+            leaving: Cell::default(),
             browser: RefCell::default(),
             size: Cell::new((1280, 800)),
             scale: Cell::new(1.0),
@@ -121,8 +138,56 @@ impl Page {
             popup_frames: Frames::default(),
             picture: RefCell::default(),
         });
+        PAGES.with_borrow_mut(|all| all.insert(number, std::rc::Rc::downgrade(&page)));
         page.measure();
         page
+    }
+
+    fn ask(&self, question: Question) {
+        self.questions.borrow_mut().push_back(question);
+        self.tell(Event::Asks);
+    }
+
+    /// Take back the questions that these are.
+    fn withdraw(&self, which: impl Fn(Kind) -> bool) {
+        let all = self.questions.take();
+        let (gone, stay): (VecDeque<_>, _) = all.into_iter().partition(|q| which(q.kind));
+        *self.questions.borrow_mut() = stay;
+        if !gone.is_empty() {
+            drop(gone);
+            self.tell(Event::Asks);
+        }
+    }
+
+    /// Look at the question that is first in line.
+    pub fn question<T>(&self, look: impl FnOnce(&Question) -> T) -> Option<T> {
+        self.questions.borrow().front().map(look)
+    }
+
+    pub fn answer(&self, id: u64, typed: Option<Typed>) {
+        let first = self.questions.borrow().front().map(|q| q.id);
+        if first == Some(id) {
+            let question = self.questions.borrow_mut().pop_front();
+            if let Some(question) = question {
+                question.answer(typed);
+            }
+            self.tell(Event::Asks);
+        }
+    }
+
+    pub fn leaving(&self) -> bool {
+        self.leaving.get()
+    }
+
+    /// Close, unless the page has unsaved work and the user stays. A page that
+    /// does not answer closes the second time. False if there is nothing open.
+    pub fn leave(&self) -> bool {
+        let Some(host) = self.host() else {
+            return false;
+        };
+        let again = self.leaving.replace(true) && self.questions.borrow().is_empty();
+        host.close_browser(again.into());
+        true
     }
 
     fn client(page: &std::rc::Rc<Self>) -> Client {
@@ -131,7 +196,9 @@ impl Page {
             PageDisplay::new(page.clone()),
             PageLife::new(page.clone()),
             PageLoad::new(page.clone()),
-            PageRequests::new(page.clone()),
+            PageRequests::new(page.clone(), page.number),
+            PageDialogs::new(page.clone()),
+            PagePermissions::new(page.clone()),
         )
     }
 
@@ -399,6 +466,7 @@ impl Page {
 
     pub fn close(&self) {
         self.closing.set(true);
+        drop(self.questions.take());
         if let Some(host) = self.host() {
             host.close_browser(1);
         }
@@ -412,6 +480,8 @@ wrap_client! {
         life: LifeSpanHandler,
         load: LoadHandler,
         requests: RequestHandler,
+        dialogs: JsdialogHandler,
+        permissions: PermissionHandler,
     }
 
     impl Client {
@@ -433,6 +503,14 @@ wrap_client! {
 
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(self.requests.clone())
+        }
+
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(self.dialogs.clone())
+        }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(self.permissions.clone())
         }
     }
 }
@@ -563,6 +641,8 @@ wrap_display_handler! {
             if let (Some(frame), Some(url)) = (frame, url)
                 && frame.is_main() == 1
             {
+                // These were for the page before.
+                self.page.withdraw(|k| k == Kind::Media);
                 self.page.tell(Event::Address(url.to_string()));
             }
         }
@@ -639,9 +719,117 @@ fn in_a_tab(page: &Page, url: Option<&CefString>, how: WindowOpenDisposition) {
 wrap_request_handler! {
     struct PageRequests {
         page: std::rc::Rc<Page>,
+        number: u64,
     }
 
     impl RequestHandler {
+        // Called on another thread, where the page must not be touched.
+        fn auth_credentials(
+            &self,
+            _browser: Option<&mut Browser>,
+            _origin: Option<&CefString>,
+            proxy: i32,
+            host: Option<&CefString>,
+            port: i32,
+            _realm: Option<&CefString>,
+            _scheme: Option<&CefString>,
+            callback: Option<&mut AuthCallback>,
+        ) -> i32 {
+            let (Some(callback), Some(host)) = (callback.cloned(), host) else {
+                return 0;
+            };
+            let what = if proxy != 0 { "The proxy " } else { "" };
+            let host = match port {
+                80 | 443 => host.to_string(),
+                port => format!("{host}:{port}"),
+            };
+            let title = format!("{what}{host} asks you to log in");
+            let number = self.number;
+            slint::invoke_from_event_loop(move || {
+                let page = PAGES.with_borrow(|all| all.get(&number)?.upgrade());
+                let Some(page) = page else {
+                    return callback.cancel();
+                };
+                let mut question = Question::new(
+                    Kind::Login,
+                    title,
+                    "",
+                    "Log in",
+                    "Cancel",
+                    move |typed| match typed {
+                        Some(t) => callback.cont(
+                            Some(&t.first.as_str().into()),
+                            Some(&t.second.as_str().into()),
+                        ),
+                        None => callback.cancel(),
+                    },
+                );
+                question.first = Some("Name");
+                question.password = true;
+                page.ask(question);
+            })
+            .is_ok()
+            .into()
+        }
+
+        fn on_certificate_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            error: Errorcode,
+            url: Option<&CefString>,
+            _info: Option<&mut Sslinfo>,
+            callback: Option<&mut Callback>,
+        ) -> i32 {
+            let (Some(callback), Some(url)) = (callback.cloned(), url) else {
+                return 0;
+            };
+            let text = format!(
+                "Someone may be pretending to be this site, and could read what you \
+                 send, such as passwords.\n\nIts certificate is not valid ({}).",
+                format!("{:?}", error.as_ref()).trim_start_matches("ERR_")
+            );
+            self.page.ask(Question::new(
+                Kind::Certificate,
+                format!("{} is not safe", site(&url.to_string())),
+                &text,
+                "Open it anyway",
+                "Stay away",
+                move |typed| match typed {
+                    Some(_) => callback.cont(),
+                    None => callback.cancel(),
+                },
+            ));
+            1
+        }
+
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            _code: i32,
+            _text: Option<&CefString>,
+        ) {
+            let text = if status == TerminationStatus::PROCESS_OOM {
+                "It ran out of memory."
+            } else {
+                "Anything you had typed in it is lost."
+            };
+            self.page.withdraw(|_| true);
+            let page = std::rc::Rc::downgrade(&self.page);
+            self.page.ask(Question::new(
+                Kind::Crash,
+                "This page crashed".into(),
+                text,
+                "Reload",
+                "Not now",
+                move |typed| {
+                    if let (Some(_), Some(page)) = (typed, page.upgrade()) {
+                        page.reload();
+                    }
+                },
+            ));
+        }
+
         // A link that was clicked with Ctrl or the middle button.
         fn on_open_urlfrom_tab(
             &self,
@@ -655,6 +843,153 @@ wrap_request_handler! {
                 in_a_tab(&self.page, url, how);
             }
             1
+        }
+    }
+}
+
+/// The part of an address that says whose page it is.
+fn site(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    if host.is_empty() { "This page" } else { host }
+}
+
+wrap_jsdialog_handler! {
+    struct PageDialogs {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin: Option<&CefString>,
+            kind: JsdialogType,
+            text: Option<&CefString>,
+            default: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            _suppress: Option<&mut i32>,
+        ) -> i32 {
+            let Some(callback) = callback.cloned() else { return 0 };
+            let origin = origin.map(|o| o.to_string()).unwrap_or_default();
+            let text = text.map(|t| t.to_string()).unwrap_or_default();
+            let no = if kind == JsdialogType::ALERT { "" } else { "Cancel" };
+            let mut question = Question::new(
+                Kind::Script,
+                format!("{} says", site(&origin)),
+                &text,
+                "OK",
+                no,
+                move |typed| {
+                    let text = typed.as_ref().map(|t| t.first.as_str().into());
+                    callback.cont(typed.is_some().into(), text.as_ref());
+                },
+            );
+            if kind == JsdialogType::PROMPT {
+                question.first = Some("Answer");
+                question.default = default.map(|d| d.to_string()).unwrap_or_default();
+            }
+            self.page.ask(question);
+            1
+        }
+
+        fn on_before_unload_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _text: Option<&CefString>,
+            reload: i32,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> i32 {
+            let Some(callback) = callback.cloned() else { return 0 };
+            let page = std::rc::Rc::downgrade(&self.page);
+            self.page.ask(Question::new(
+                Kind::Script,
+                "Leave this page?".into(),
+                "What you changed on it may not be saved.",
+                if reload != 0 { "Reload" } else { "Leave" },
+                "Stay",
+                move |typed| {
+                    if let (None, Some(page)) = (&typed, page.upgrade()) {
+                        page.leaving.set(false);
+                    }
+                    callback.cont(typed.is_some().into(), None);
+                },
+            ));
+            1
+        }
+
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            self.page.withdraw(|k| k == Kind::Script);
+        }
+    }
+}
+
+wrap_permission_handler! {
+    struct PagePermissions {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            origin: Option<&CefString>,
+            wanted: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> i32 {
+            let (Some(callback), Some(origin)) = (callback.cloned(), origin) else {
+                return 0;
+            };
+            self.page.ask(Question::new(
+                Kind::Media,
+                format!("{} wants to", site(&origin.to_string())),
+                &question::media(wanted),
+                "Allow",
+                "Block",
+                move |typed| match typed {
+                    Some(_) => callback.cont(wanted),
+                    None => callback.cancel(),
+                },
+            ));
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            id: u64,
+            origin: Option<&CefString>,
+            wanted: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> i32 {
+            let (Some(callback), Some(origin)) = (callback.cloned(), origin) else {
+                return 0;
+            };
+            self.page.ask(Question::new(
+                Kind::Permission(id),
+                format!("{} wants to", site(&origin.to_string())),
+                &question::permission(wanted),
+                "Allow",
+                "Block",
+                move |typed| {
+                    callback.cont(match typed {
+                        Some(_) => PermissionRequestResult::ACCEPT,
+                        None => PermissionRequestResult::DENY,
+                    });
+                },
+            ));
+            1
+        }
+
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            id: u64,
+            _result: PermissionRequestResult,
+        ) {
+            self.page.withdraw(|k| k == Kind::Permission(id));
         }
     }
 }

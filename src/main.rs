@@ -1,5 +1,6 @@
 mod gpu;
 mod keys;
+mod question;
 mod shell;
 mod state;
 mod theme;
@@ -65,6 +66,8 @@ wrap_app! {
             }
             if let Some(line) = command_line {
                 line.append_switch(Some(&"no-startup-window".into()));
+                // Chromium's own prompt cannot be seen, so the page asks.
+                line.append_switch(Some(&"disable-chrome-login-prompt".into()));
                 if line.has_switch(Some(&"ozone-platform".into())) == 0 {
                     line.append_switch_with_value(
                         Some(&"ozone-platform".into()),

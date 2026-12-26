@@ -17,6 +17,7 @@ use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 use crate::{
     Hit, Icons, MainWindow, SpaceItem, TabItem, Theme,
     gpu::Gpu,
+    question::Typed,
     state::{Id, State},
     web::{Event, Listener, Page},
     words::{self, Action},
@@ -55,6 +56,8 @@ pub struct Shell {
     listed: Cell<Option<(Id, usize)>>,
     sweeping: Timer,
     hits: Rc<VecModel<Hit>>,
+    /// The question that is on screen.
+    asked: Cell<Option<u64>>,
 }
 
 impl Shell {
@@ -100,6 +103,7 @@ impl Shell {
             listed: Cell::default(),
             sweeping: Timer::default(),
             hits: Rc::default(),
+            asked: Cell::default(),
         });
         window.set_hits(shell.hits.clone().into());
         window.set_pinned(shell.pinned.clone().into());
@@ -128,7 +132,8 @@ impl Shell {
         on!(on_edit_address, |shell| shell.act(Action::Address));
         on!(on_new_space, |shell| shell.act(Action::NewSpace));
         on!(on_show_tab, |shell, id| shell.show_tab(id));
-        on!(on_close_tab, |shell, id| shell.close_tab(id));
+        on!(on_close_tab, |shell, id| shell.leave_tab(id));
+        on!(on_question_answered, |shell, yes| shell.answer(yes));
         on!(on_show_space, |shell, id| shell.show_space(id));
         on!(on_edit_space, |shell, id| shell.edit(Some(id)));
         on!(on_ask_edited, |shell, text| shell.suggest(&text));
@@ -281,6 +286,14 @@ impl Shell {
                 page.listen(self.listener(tab));
                 return self.show();
             }
+            Event::Asks => {
+                // One that was closed from the sidebar has to be seen to answer.
+                let page = self.pages.borrow().get(&id).cloned();
+                let hidden = self.shown.get() != Some(id);
+                if hidden && page.is_some_and(|p| p.leaving() && p.question(|_| ()).is_some()) {
+                    return self.show_tab(id);
+                }
+            }
             Event::Closed => return self.close_tab(id),
         }
         self.refresh();
@@ -312,6 +325,54 @@ impl Shell {
         self.show();
     }
 
+    /// Close a tab, if its page lets it.
+    fn leave_tab(self: &Rc<Self>, id: Id) {
+        let page = self.pages.borrow().get(&id).cloned();
+        if !page.is_some_and(|p| p.leave()) {
+            self.close_tab(id);
+        }
+    }
+
+    fn answer(self: &Rc<Self>, yes: bool) {
+        let (Some(window), Some(page), Some(id)) =
+            (self.window.upgrade(), self.page(), self.asked.get())
+        else {
+            return;
+        };
+        let typed = yes.then(|| Typed {
+            first: window.get_question_first().into(),
+            second: window.get_question_second().into(),
+        });
+        window.set_question_second("".into());
+        page.answer(id, typed);
+    }
+
+    /// Put the question of the page that is shown on screen, if it has one.
+    fn show_question(&self, window: &MainWindow) {
+        let page = self.page();
+        let id = page.as_ref().and_then(|p| p.question(|q| q.id));
+        if self.asked.replace(id) == id {
+            return;
+        }
+        if let Some(page) = page {
+            page.question(|q| {
+                window.set_question_title(q.title.as_str().into());
+                window.set_question_text(q.text.as_str().into());
+                window.set_question_hint(q.first.unwrap_or_default().into());
+                window.set_question_first(q.default.as_str().into());
+                window.set_question_second("".into());
+                window.set_question_password(q.password);
+                window.set_question_yes(q.yes.into());
+                window.set_question_no(q.no.into());
+                window.set_question_careful(q.careful);
+            });
+        }
+        window.set_question_open(id.is_some());
+        if !window.get_ask_open() && !window.get_editor_open() {
+            window.invoke_focus_page();
+        }
+    }
+
     fn close_page(&self, id: Id) {
         let page = self.pages.borrow_mut().remove(&id);
         if let Some(page) = page {
@@ -330,6 +391,10 @@ impl Shell {
         };
         let is = |key: Key| text.starts_with(char::from(key));
         let asking = window.get_ask_open();
+        if window.get_question_open() && !asking && !window.get_editor_open() && is(Key::Escape) {
+            self.answer(false);
+            return true;
+        }
         if asking || window.get_editor_open() {
             if is(Key::Escape) {
                 self.close_panels();
@@ -372,7 +437,7 @@ impl Shell {
             Action::CloseTab => {
                 let shown = self.state.borrow().space().active;
                 if let Some(id) = shown {
-                    self.close_tab(id);
+                    self.leave_tab(id);
                 }
             }
             Action::ReopenTab => {
@@ -724,6 +789,10 @@ impl Shell {
         window.set_page_progress(page.map_or(0.0, |p| p.progress()));
         window.set_can_go_back(back);
         window.set_can_go_forward(forward);
+
+        drop(pages);
+        drop(state);
+        self.show_question(&window);
 
         let shell = Rc::downgrade(self);
         let soon = Duration::from_secs(1);

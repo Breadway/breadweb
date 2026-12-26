@@ -223,6 +223,20 @@ export component MainWindow inherits Window {
     callback ask-chosen(index: int);
     callback ask-closed();
 
+    // What the page asks
+    in property <bool> question-open;
+    in property <string> question-title;
+    in property <string> question-text;
+    // Empty if there is nothing to type.
+    in property <string> question-hint;
+    in-out property <string> question-first;
+    in property <bool> question-password;
+    in-out property <string> question-second;
+    in property <string> question-yes;
+    in property <string> question-no;
+    in property <bool> question-careful;
+    callback question-answered(yes: bool);
+
     // The panel for a space
     in property <bool> editor-open;
     in property <bool> editor-new;
@@ -235,8 +249,13 @@ export component MainWindow inherits Window {
     callback editor-deleted();
     callback editor-closed();
 
+    property <int> question-turn;
     public function focus-page() {
-        keys.focus();
+        if (root.question-open) {
+            root.question-turn += 1;
+        } else {
+            keys.focus();
+        }
     }
 
     // 1 while the sidebar is there, and between while it moves.
@@ -248,6 +267,8 @@ export component MainWindow inherits Window {
     animate popup-amount { duration: Theme.fade; easing: ease-out; }
     property <float> ask-amount: ask-open ? 1 : 0;
     animate ask-amount { duration: Theme.fade; easing: ease-out; }
+    property <float> question-amount: question-open ? 1 : 0;
+    animate question-amount { duration: Theme.fade; easing: ease-out; }
     property <float> editor-amount: editor-open ? 1 : 0;
     animate editor-amount { duration: Theme.fade; easing: ease-out; }
 
@@ -547,6 +568,80 @@ export component MainWindow inherits Window {
                             scroll-event(event) => {
                                 root.scrolled(self.mouse-x, self.mouse-y, event.delta-x, event.delta-y, event.modifiers);
                                 accept
+                            }
+                        }
+                    }
+                }
+
+                // It belongs to the tab, so it covers only the page.
+                if root.question-open || root.question-amount > 0: Rectangle {
+                    property <int> turn: root.question-turn;
+                    function take-focus() {
+                        if (root.question-open && !root.ask-open && !root.editor-open) {
+                            if (root.question-hint != "") {
+                                first.take-focus();
+                            } else {
+                                scope.focus();
+                            }
+                        }
+                    }
+                    background: Theme.shade;
+                    border-radius: Theme.radius-control * root.side;
+                    opacity: root.question-amount;
+                    init => { self.take-focus(); }
+                    changed turn => { self.take-focus(); }
+                    TouchArea { }
+                    scope := FocusScope {
+                        focus-on-click: false;
+                        // Keys that nothing inside has used.
+                        key-pressed(event) => {
+                            if (event.text == Key.Return && !root.question-careful) {
+                                root.question-answered(true);
+                                return accept;
+                            }
+                            reject
+                        }
+                        Rectangle {
+                            y: 48px - (1 - root.question-amount) * 16px;
+                            transform-scale: 0.95 + root.question-amount * 0.05;
+                            width: min(440px, parent.width - 32px);
+                            height: box.preferred-height;
+                            border-radius: Theme.radius-panel;
+                            background: Theme.bg;
+                            border-width: 1px;
+                            border-color: Theme.line-rest;
+                            box := VerticalLayout {
+                                padding: Theme.space-section;
+                                spacing: Theme.space-wider;
+                                Words { text: root.question-title; font-size: Theme.text-heading; wrap: word-wrap; }
+                                if root.question-text != "": Words { text: root.question-text; wrap: word-wrap; color: Theme.fg; }
+                                first := Field {
+                                    visible: root.question-hint != "";
+                                    height: self.visible ? Theme.size-button : 0px;
+                                    hint: root.question-hint;
+                                    text <=> root.question-first;
+                                    accepted => { root.question-answered(true); }
+                                }
+                                if root.question-password: Field {
+                                    hint: "Password";
+                                    secret: true;
+                                    text <=> root.question-second;
+                                    accepted => { root.question-answered(true); }
+                                }
+                                HorizontalLayout {
+                                    spacing: Theme.space-base;
+                                    Rectangle { horizontal-stretch: 1; }
+                                    if root.question-no != "": Button {
+                                        text: root.question-no;
+                                        primary: root.question-careful;
+                                        clicked => { root.question-answered(false); }
+                                    }
+                                    Button {
+                                        text: root.question-yes;
+                                        primary: !root.question-careful;
+                                        clicked => { root.question-answered(true); }
+                                    }
+                                }
                             }
                         }
                     }

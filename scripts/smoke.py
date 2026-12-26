@@ -9,6 +9,8 @@ import http.server
 import json
 import os
 import re
+import signal
+import ssl
 import socket
 import struct
 import subprocess
@@ -186,12 +188,28 @@ class Site(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         known = "bread=1" in (self.headers.get("Cookie") or "")
+        server.seen.append(self.path)
+        if self.path == "/secret":
+            # "me" and "pass"
+            allowed = self.headers.get("Authorization") == "Basic bWU6cGFzcw=="
+            self.send_response(200 if allowed else 401)
+            self.send_header("WWW-Authenticate", 'Basic realm="test"')
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(f"<title>{'let in' if allowed else 'kept out'}</title>".encode())
+            return
         self.send_response(200)
         if self.path == "/set":
             self.send_header("Set-Cookie", "bread=1; Max-Age=9999")
         self.send_header("Content-Type", "text/html")
         self.end_headers()
         pages = {
+            "/confirm": "<title>c</title><script>setTimeout(() => document.title = 'confirm ' + confirm('Sure?'), 300)</script>",
+            "/prompt": "<title>p</title><script>setTimeout(() => document.title = 'prompt ' + prompt('Name?', 'x'), 300)</script>",
+            "/where": """<title>w</title><script>navigator.geolocation.getCurrentPosition(
+                () => document.title = 'place given', e => document.title = 'place error ' + e.code)</script>""",
+            "/unsaved": """<title>unsaved</title><body style="margin:0"><input style="width:300px;height:200px">
+                <script>onbeforeunload = e => e.preventDefault()</script>""",
             "/opener": """<title>opener</title><body style="margin:0">
                 <button style="width:300px;height:200px" onclick="window.open('/popup')">log in</button>
                 <script>onmessage = e => document.title = 'opener heard ' + e.data</script>""",
@@ -225,11 +243,102 @@ def saved():
     return json.load(open(os.environ["BREADWEB_PROFILE"] + "/spaces.json"))
 
 
-def visit(path):
+def visit_url(url):
     pointer.tap("t", CTRL)
     time.sleep(0.2)
-    pointer.type(f"localhost:{port}/{path}")
+    pointer.type(url)
     pointer.tap("enter")
+
+
+def visit(path):
+    visit_url(f"localhost:{port}/{path}")
+
+
+def at(x, y):
+    return x + LEFT_EDGE, y + TOP_EDGE
+
+
+def page_processes():
+    """The ones that run pages, and not the graphics."""
+    found = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if os.environ["HOME"] not in open(f"/proc/{pid}/environ").read():
+                continue
+            names = {open(f"/proc/{pid}/task/{t}/comm").read().strip() for t in os.listdir(f"/proc/{pid}/task")}
+        except OSError:
+            continue
+        if "Compositor" in names and "GpuWatchdog" not in names and int(pid) != app.pid:
+            found.append(int(pid))
+    return found
+
+
+def questions():
+    """What pages ask, and what they hear."""
+    visit("confirm")
+    time.sleep(1.5)
+    shot("question")
+    pointer.tap("enter")
+    expect("Enter says yes", r"^confirm true")
+    visit("confirm")
+    time.sleep(1.5)
+    pointer.tap("esc")
+    expect("Escape says no", r"^confirm false")
+    visit("prompt")
+    time.sleep(1.5)
+    pointer.type("bread")
+    pointer.tap("enter")
+    expect("an answer can be typed", r"^prompt bread")
+    visit("secret")
+    time.sleep(1.5)
+    shot("login")
+    pointer.type("me")
+    pointer.tap("tab")
+    pointer.type("pass")
+    pointer.tap("enter")
+    expect("a site can ask for a login", r"^let in")
+    visit("where")
+    time.sleep(1.5)
+    shot("permission")
+    pointer.tap("enter")
+    time.sleep(0.5)
+    check("Enter does not allow a permission", title().startswith("w "), title())
+    pointer.tap("esc")
+    expect("Escape blocks it", r"^place error 1")
+    visit("unsaved")
+    expect("a page with unsaved work", r"^unsaved")
+    pointer.click(*at(150, 100))
+    pointer.type("abc")
+    pointer.tap("w", CTRL)
+    time.sleep(1)
+    shot("unsaved")
+    pointer.tap("esc")
+    time.sleep(0.5)
+    check("it can stay open", title().startswith("unsaved"), title())
+    pointer.tap("w", CTRL)
+    time.sleep(1)
+    pointer.tap("enter")
+    expect("or close", r"^(?!unsaved)")
+    visit_url(f"https://localhost:{safe_port}/get")
+    time.sleep(2)
+    shot("certificate")
+    pointer.tap("enter")
+    time.sleep(0.5)
+    check("Enter does not accept a bad certificate", "stranger" not in title() and "known" not in title(), title())
+    pointer.tap("esc")
+    time.sleep(0.5)
+    check("nor does Escape", "stranger" not in title() and "known" not in title(), title())
+    visit("get")
+    expect("a page that will crash", r"/get")
+    # Killed, because a real crash is only noticed once its dump is saved.
+    for pid in page_processes():
+        os.kill(pid, signal.SIGKILL)
+    time.sleep(1.5)
+    shot("crash")
+    server.seen.clear()
+    pointer.tap("enter")
+    time.sleep(2)
+    check("a page that crashed can be reloaded", "/get" in server.seen, server.seen)
 
 
 def drawing(seconds=3):
@@ -249,11 +358,22 @@ def sway(command):
 os.environ["BREADWEB_STATS"] = "1"
 LOG = open(os.environ.get("BREADWEB_LOG", os.environ["HOME"] + "/breadweb.log"), "w")
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+server.seen = []
 port = server.server_port
 threading.Thread(target=server.serve_forever, daemon=True).start()
+folder = os.environ["HOME"]
+subprocess.run(
+    ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=wrong",
+     "-keyout", folder + "/key.pem", "-out", folder + "/cert.pem"],
+    check=True, capture_output=True)
+safe = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+safe_port = safe.server_port
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(folder + "/cert.pem", folder + "/key.pem")
+safe.socket = context.wrap_socket(safe.socket, server_side=True)
+threading.Thread(target=safe.serve_forever, daemon=True).start()
 pointer = Input()
 app = start(f"file://{ROOT}/scripts/page.html")
-at = lambda x, y: (x + LEFT_EDGE, y + TOP_EDGE)
 try:
     expect("the page opens", r"^ready", 15)
     time.sleep(1)
@@ -365,6 +485,11 @@ try:
     app = start()
     time.sleep(3)
     check("its logins go at the next start", not os.path.exists(folder))
+    stop(app)
+
+    app = start(f"http://localhost:{port}/get")
+    expect("a page opens for the questions", r"/get", 15)
+    questions()
     stop(app)
 
     app = start(f"file://{ROOT}/scripts/page.html")

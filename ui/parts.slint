@@ -110,7 +110,7 @@ export component Button inherits Rectangle {
     keys := FocusScope {
         focus-on-click: false;
         key-pressed(event) => {
-            if (event.text == " ") {
+            if (event.text == " " || event.text == Key.Return) {
                 root.clicked();
                 return accept;
             }
@@ -165,7 +165,9 @@ export component Field inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> hint;
     in property <length> font-size: Theme.text-body;
+    in property <bool> secret;
     callback edited(string);
+    callback accepted;
     height: Theme.size-button;
     border-radius: Theme.radius-control;
     background: Theme.raise2;
@@ -179,6 +181,8 @@ export component Field inherits Rectangle {
         width: parent.width - 2 * Theme.space-wider;
         height: 100%;
         single-line: true;
+        input-type: root.secret ? InputType.password : InputType.text;
+        accepted => { root.accepted(); }
         vertical-alignment: center;
         color: Theme.fg;
         font-family: Theme.font;
