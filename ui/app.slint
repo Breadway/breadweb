@@ -33,6 +33,8 @@ export struct Hit {
 
 component TabRow inherits Rectangle {
     in property <TabItem> tab;
+    // Rows further down lag behind when another space comes in.
+    in property <length> lag;
     callback show;
     callback close;
     property <bool> here;
@@ -53,7 +55,9 @@ component TabRow inherits Rectangle {
     accessible-action-default => { root.show(); }
 
     Rectangle {
-        x: (root.amount - 1) * 24px;
+        x: (root.amount - 1) * 24px + root.lag;
+        transform-scale: touch.pressed ? 0.97 : 1;
+        animate transform-scale { duration: Theme.fade; easing: ease-out; }
         y: 0;
         height: 36px;
         border-radius: Theme.radius-control;
@@ -75,6 +79,8 @@ component TabRow inherits Rectangle {
             width: 20px;
             height: 20px;
             border-radius: 6px;
+            transform-scale: touch.has-hover ? 1.12 : 1;
+            animate transform-scale { duration: Theme.motion; easing: ease-out-back; }
             background: root.tab.loading ? Theme.button-hover.with-alpha(0%) : Theme.button-hover;
             animate background { duration: Theme.fade; }
             Words {
@@ -116,7 +122,9 @@ component TabRow inherits Rectangle {
                 name: "x";
                 size: 12px;
                 tint: cross.has-hover ? Theme.fg : Theme.mute;
+                transform-rotation: cross.has-hover ? 90deg : 0deg;
                 animate tint { duration: Theme.fade; }
+                animate transform-rotation { duration: Theme.motion; easing: ease-out-quint; }
             }
         }
     }
@@ -169,6 +177,9 @@ export component MainWindow inherits Window {
     in property <length> popup-height;
     // The page before this one, which it fades in over.
     in property <image> old-page;
+    in property <bool> page-loading;
+    // From 0 to 1.
+    in property <float> page-progress;
     out property <length> page-width: area.width;
     out property <length> page-height: area.height;
     callback page-resized();
@@ -231,6 +242,10 @@ export component MainWindow inherits Window {
     // 1 while the sidebar is there, and between while it moves.
     property <float> side: sidebar ? 1 : 0;
     animate side { duration: Theme.motion; easing: ease-out-quint; }
+    property <float> load-amount: page-loading ? 1 : 0;
+    animate load-amount { duration: Theme.motion; easing: ease-out; }
+    property <float> popup-amount: popup-open ? 1 : 0;
+    animate popup-amount { duration: Theme.fade; easing: ease-out; }
     property <float> ask-amount: ask-open ? 1 : 0;
     animate ask-amount { duration: Theme.fade; easing: ease-out; }
     property <float> editor-amount: editor-open ? 1 : 0;
@@ -242,6 +257,8 @@ export component MainWindow inherits Window {
     animate list-shift { duration: jump ? 0ms : Theme.motion; easing: ease-out-quint; }
     property <float> page-shift;
     animate page-shift { duration: jump ? 0ms : Theme.motion; easing: ease-out-quint; }
+    property <float> page-rise;
+    animate page-rise { duration: jump ? 0ms : Theme.motion; easing: ease-out-quint; }
     property <float> page-veil;
     animate page-veil { duration: jump ? 0ms : Theme.fade; easing: ease-out; }
 
@@ -257,15 +274,18 @@ export component MainWindow inherits Window {
         root.list-shift = 0;
     }
 
-    public function turn-page(from: float) {
+    // The page comes in from this side, and from below (1) or above (-1).
+    public function turn-page(from: float, rise: float) {
         root.jump = true;
         root.page-shift = from;
+        root.page-rise = rise;
         root.page-veil = 1;
-        if (root.page-shift == from && root.page-veil == 1) {
+        if (root.page-shift == from && root.page-rise == rise && root.page-veil == 1) {
             root.jump = false;
         }
         root.jump = false;
         root.page-shift = 0;
+        root.page-rise = 0;
         root.page-veil = 0;
     }
 
@@ -289,8 +309,8 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: Theme.space-tight;
                         alignment: start;
-                        IconButton { icon: "back"; label: "Back"; enabled: root.can-go-back; clicked => { root.go-back(); } }
-                        IconButton { icon: "forward"; label: "Forward"; enabled: root.can-go-forward; clicked => { root.go-forward(); } }
+                        IconButton { icon: "back"; label: "Back"; nudge: -5px; enabled: root.can-go-back; clicked => { root.go-back(); } }
+                        IconButton { icon: "forward"; label: "Forward"; nudge: 5px; enabled: root.can-go-forward; clicked => { root.go-forward(); } }
                         IconButton { property <int> turns; icon: "reload"; label: "Reload"; enabled: root.has-page; turn: turns * 360deg; clicked => { self.turns += 1; root.reload(); } }
                     }
 
@@ -321,6 +341,7 @@ export component MainWindow inherits Window {
                         spacing: Theme.space-small;
                         Words {
                             text: root.space-name;
+                            opacity: 1 - abs(root.list-shift);
                             color: Theme.mute;
                             font-size: Theme.text-note;
                             overflow: elide;
@@ -355,7 +376,8 @@ export component MainWindow inherits Window {
                             }
                             rows := VerticalLayout {
                                 alignment: start;
-                                for tab in root.pinned: TabRow {
+                                for tab[i] in root.pinned: TabRow {
+                                    lag: root.list-shift * min(i, 12) * 16px;
                                     tab: tab;
                                     show => { root.show-tab(tab.id); }
                                     close => { root.close-tab(tab.id); }
@@ -366,7 +388,8 @@ export component MainWindow inherits Window {
                                     clip: true;
                                     Rectangle { y: 4px; height: 1px; background: Theme.line-rest; }
                                 }
-                                for tab in root.tabs: TabRow {
+                                for tab[i] in root.tabs: TabRow {
+                                    lag: root.list-shift * min(i + root.pinned-count, 12) * 16px;
                                     tab: tab;
                                     show => { root.show-tab(tab.id); }
                                     close => { root.close-tab(tab.id); }
@@ -379,7 +402,14 @@ export component MainWindow inherits Window {
                                     accessible-role: button;
                                     accessible-label: "New tab";
                                     accessible-action-default => { root.new-tab(); }
-                                    Glyph { x: 10px; name: "plus"; tint: Theme.mute; }
+                                    Glyph {
+                                        x: 10px;
+                                        name: "plus";
+                                        tint: add.has-hover ? Theme.accent : Theme.mute;
+                                        transform-rotation: add.has-hover ? 90deg : 0deg;
+                                        animate tint { duration: Theme.fade; }
+                                        animate transform-rotation { duration: Theme.motion; easing: ease-out-quint; }
+                                    }
                                     Words { x: 36px; text: "New tab"; color: Theme.mute; }
                                     add := TouchArea {
                                         mouse-cursor: MouseCursor.pointer;
@@ -460,6 +490,8 @@ export component MainWindow inherits Window {
                         }
                         if root.has-page: Image {
                             x: root.page-shift * 60px;
+                            y: root.page-rise * 40px;
+                            transform-scale: 1 - root.page-veil * 0.03;
                             opacity: 1 - root.page-veil;
                             width: 100%;
                             height: 100%;
@@ -472,8 +504,19 @@ export component MainWindow inherits Window {
                             y: root.popup-y;
                             width: root.popup-width;
                             height: root.popup-height;
+                            opacity: root.popup-amount;
                             source: root.popup;
                             image-fit: fill;
+                        }
+                        // Made anew for each load, so that it never runs backwards.
+                        if root.load-amount > 0: Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: parent.width * (root.page-loading ? root.page-progress : 1);
+                            height: 3px;
+                            background: Theme.accent;
+                            opacity: root.load-amount;
+                            animate width { duration: Theme.motion; easing: ease-out; }
                         }
                         touch := TouchArea {
                             mouse-cursor: root.page-cursor == 1 ? MouseCursor.pointer
@@ -513,6 +556,7 @@ export component MainWindow inherits Window {
             TouchArea { enabled: root.ask-open; clicked => { root.ask-closed(); } }
             Rectangle {
                 y: parent.height * 22% - (1 - root.ask-amount) * 16px;
+                transform-scale: 0.95 + root.ask-amount * 0.05;
                 width: min(640px, parent.width - 48px);
                 height: 2 * Theme.space-wider + Theme.size-field + root.hits.length * 44px;
                 animate height { duration: Theme.fade; easing: ease-out; }
@@ -545,15 +589,24 @@ export component MainWindow inherits Window {
                         edited(text) => { root.ask-edited(text); }
                     }
                     for hit[i] in root.hits: Rectangle {
+                        property <bool> here;
+                        property <float> amount: here ? 1 : 0;
+                        animate amount { delay: Theme.motion * 0.12 * i; duration: Theme.motion; easing: ease-out-quint; }
+                        init => {
+                            if (self.amount < 1) {
+                                self.here = true;
+                            }
+                        }
+                        opacity: amount;
                         height: Theme.size-row;
                         border-radius: Theme.radius-row;
                         background: i != root.hit && over.has-hover ? Theme.raise : transparent;
                         accessible-role: button;
                         accessible-label: hit.title;
                         accessible-action-default => { root.ask-chosen(i); }
-                        Glyph { x: Theme.space-wider; name: hit.icon; tint: i == root.hit ? Theme.accent : Theme.mute; }
+                        Glyph { x: Theme.space-wider - (1 - parent.amount) * 20px; name: hit.icon; tint: i == root.hit ? Theme.accent : Theme.mute; }
                         HorizontalLayout {
-                            x: 40px;
+                            x: 40px - (1 - parent.amount) * 20px;
                             width: parent.width - 52px;
                             spacing: Theme.space-wider;
                             Words { text: hit.title; overflow: elide; horizontal-stretch: 1; }
@@ -583,6 +636,7 @@ export component MainWindow inherits Window {
             TouchArea { enabled: root.editor-open; clicked => { root.editor-closed(); } }
             Rectangle {
                 y: (parent.height - self.height) / 2 - (1 - root.editor-amount) * 16px;
+                transform-scale: 0.95 + root.editor-amount * 0.05;
                 width: 380px;
                 height: form.preferred-height;
                 border-radius: Theme.radius-panel;

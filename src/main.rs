@@ -33,6 +33,8 @@ const LONGEST_WAIT: Duration = Duration::from_millis(33);
 
 thread_local! {
     static PUMP: Timer = Timer::default();
+    /// How often the window was drawn.
+    static DRAWN: Cell<u64> = const { Cell::new(0) };
     static PUMPING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -240,6 +242,9 @@ fn main() -> anyhow::Result<()> {
     window
         .window()
         .set_rendering_notifier(move |state, api| {
+            if matches!(state, slint::RenderingState::AfterRendering) {
+                DRAWN.set(DRAWN.get() + 1);
+            }
             if let (
                 slint::RenderingState::RenderingSetup,
                 slint::GraphicsAPI::WGPU30 { device, queue, .. },
@@ -259,13 +264,18 @@ fn main() -> anyhow::Result<()> {
 
     let stats = Timer::default();
     if std::env::var_os("BREADWEB_STATS").is_some() {
-        let (last, first) = (Cell::new(0), Cell::new(false));
+        let (last, first, drawn) = (Cell::new(0), Cell::new(false), Cell::new(0));
         stats.start(TimerMode::Repeated, Duration::from_secs(1), move || {
             let frames = web::frames();
             if frames > 0 && !first.replace(true) {
                 eprintln!("stats: first frame within {:?}", started.elapsed());
             }
-            eprintln!("stats: {} frames", frames - last.replace(frames));
+            let draws = DRAWN.get();
+            eprintln!(
+                "stats: {} frames, window drawn {} times",
+                frames - last.replace(frames),
+                draws - drawn.replace(draws)
+            );
         });
     }
 

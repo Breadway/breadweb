@@ -49,6 +49,7 @@ pub struct Page {
     shown: Cell<bool>,
     closing: Cell<bool>,
     loading: Cell<bool>,
+    progress: Cell<f32>,
     ways: Cell<(bool, bool)>,
     cursor: Cell<i32>,
     /// The last frame, to show at once when the tab is chosen again.
@@ -83,6 +84,7 @@ impl Page {
             shown: Cell::default(),
             closing: Cell::default(),
             loading: Cell::new(true),
+            progress: Cell::new(0.1),
             ways: Cell::default(),
             cursor: Cell::default(),
             picture: RefCell::default(),
@@ -178,6 +180,11 @@ impl Page {
 
     pub fn loading(&self) -> bool {
         self.loading.get()
+    }
+
+    /// How much has loaded, from 0 to 1.
+    pub fn progress(&self) -> f32 {
+        self.progress.get()
     }
 
     /// Whether it can go back, and forward.
@@ -411,7 +418,7 @@ wrap_render_handler! {
                         window.set_page(picture);
                         if first {
                             window.set_old_page(Default::default());
-                            window.invoke_turn_page(0.0);
+                            window.invoke_turn_page(0.0, 0.0);
                         }
                         FRAMES.set(FRAMES.get() + 1);
                     }
@@ -445,6 +452,11 @@ wrap_display_handler! {
             {
                 (self.page.tell)(Event::Address(url.to_string()));
             }
+        }
+
+        fn on_loading_progress_change(&self, _browser: Option<&mut Browser>, progress: f64) {
+            self.page.progress.set((progress as f32).clamp(0.1, 1.0));
+            (self.page.tell)(Event::Loading);
         }
 
         fn on_cursor_change(
@@ -491,6 +503,9 @@ wrap_load_handler! {
             back: i32,
             forward: i32,
         ) {
+            if loading != 0 && !self.page.loading.replace(loading != 0) {
+                self.page.progress.set(0.1);
+            }
             self.page.loading.set(loading != 0);
             self.page.ways.set((back != 0, forward != 0));
             (self.page.tell)(Event::Loading);

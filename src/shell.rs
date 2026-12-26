@@ -12,7 +12,7 @@ use std::{
 };
 
 use cef::{RequestContext, RequestContextSettings, request_context_create_context};
-use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, platform::Key};
+use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 
 use crate::{
     Hit, Icons, MainWindow, SpaceItem, TabItem, Theme,
@@ -54,6 +54,7 @@ pub struct Shell {
     /// The space whose tabs those are, and its place.
     listed: Cell<Option<(Id, usize)>>,
     sweeping: Timer,
+    hits: Rc<VecModel<Hit>>,
 }
 
 impl Shell {
@@ -98,7 +99,9 @@ impl Shell {
             spaces: Rc::default(),
             listed: Cell::default(),
             sweeping: Timer::default(),
+            hits: Rc::default(),
         });
+        window.set_hits(shell.hits.clone().into());
         window.set_pinned(shell.pinned.clone().into());
         window.set_tabs(shell.tabs.clone().into());
         window.set_spaces(shell.spaces.clone().into());
@@ -146,6 +149,9 @@ impl Shell {
     pub fn start(self: &Rc<Self>, gpu: Gpu) {
         if self.gpu.set(Rc::new(gpu)).is_ok() {
             self.show();
+            if let Some(window) = self.window.upgrade() {
+                window.invoke_turn_list(-1.0);
+            }
         }
     }
 
@@ -171,7 +177,15 @@ impl Shell {
 
     /// Show the tab that should be, opening it if it has not been yet.
     fn show(self: &Rc<Self>) {
+        let row = |w: &MainWindow| w.get_active_row();
+        let old = self.window.upgrade().as_ref().map_or(-1, row);
         let from = self.refresh();
+        let new = self.window.upgrade().as_ref().map_or(-1, row);
+        let rise = if from == 0.0 && old >= 0 && new >= 0 {
+            (new - old).signum() as f32
+        } else {
+            0.0
+        };
         let Some(gpu) = self.gpu.get() else { return };
         let (tab, space) = {
             let state = self.state.borrow();
@@ -219,7 +233,7 @@ impl Shell {
                 page.show();
             }
             if let Some(window) = window {
-                window.invoke_turn_page(from);
+                window.invoke_turn_page(from, rise);
             }
         }
         self.refresh();
@@ -488,7 +502,17 @@ impl Shell {
         *self.choices.borrow_mut() = choices;
         self.choice.set(0);
         if let Some(window) = self.window.upgrade() {
-            window.set_hits(ModelRc::new(VecModel::from(hits)));
+            // Lines that stay keep their place, and only new ones come in.
+            while self.hits.row_count() > hits.len() {
+                self.hits.remove(self.hits.row_count() - 1);
+            }
+            for (i, hit) in hits.into_iter().enumerate() {
+                if i < self.hits.row_count() {
+                    self.hits.set_row_data(i, hit);
+                } else {
+                    self.hits.push(hit);
+                }
+            }
             window.set_hit(0);
         }
     }
@@ -685,6 +709,8 @@ impl Shell {
         window.set_has_page(tab.is_some());
         let page = tab.and_then(|t| pages.get(&t.id));
         let (back, forward) = page.map_or((false, false), |p| p.ways());
+        window.set_page_loading(page.is_some_and(|p| p.loading()));
+        window.set_page_progress(page.map_or(0.0, |p| p.progress()));
         window.set_can_go_back(back);
         window.set_can_go_forward(forward);
 
