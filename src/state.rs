@@ -1,0 +1,304 @@
+//! Spaces and their tabs, and the file they are kept in.
+
+use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+pub type Id = i32;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    pub id: Id,
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Space {
+    pub id: Id,
+    pub name: String,
+    pub icon: String,
+    /// Its cookies and logins are not shared with the other spaces.
+    #[serde(default)]
+    pub own_logins: bool,
+    #[serde(default)]
+    pub tabs: Vec<Tab>,
+    #[serde(default)]
+    pub active: Option<Id>,
+}
+
+impl Space {
+    /// Its tabs as the sidebar shows them.
+    pub fn order(&self) -> Vec<&Tab> {
+        let pinned = self.tabs.iter().filter(|t| t.pinned);
+        pinned
+            .chain(self.tabs.iter().filter(|t| !t.pinned))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct State {
+    pub spaces: Vec<Space>,
+    /// The id of the space that is shown.
+    pub active: Id,
+    /// Never used twice, because a space's logins are kept under its id.
+    next: Id,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let mut state = Self {
+            spaces: Vec::new(),
+            active: 0,
+            next: 1,
+        };
+        state.add_space("Personal", "globe", false);
+        state
+    }
+}
+
+impl State {
+    fn id(&mut self) -> Id {
+        self.next += 1;
+        self.next - 1
+    }
+
+    /// The space that is shown. There is always at least one.
+    pub fn space(&self) -> &Space {
+        let shown = self.spaces.iter().find(|s| s.id == self.active);
+        shown.unwrap_or(&self.spaces[0])
+    }
+
+    fn space_mut(&mut self) -> &mut Space {
+        let shown = self.spaces.iter().position(|s| s.id == self.active);
+        &mut self.spaces[shown.unwrap_or(0)]
+    }
+
+    pub fn find_space(&mut self, id: Id) -> Option<&mut Space> {
+        self.spaces.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn home_of(&self, tab: Id) -> Option<&Space> {
+        self.spaces
+            .iter()
+            .find(|s| s.tabs.iter().any(|t| t.id == tab))
+    }
+
+    pub fn tab(&self, id: Id) -> Option<&Tab> {
+        self.spaces
+            .iter()
+            .flat_map(|s| &s.tabs)
+            .find(|t| t.id == id)
+    }
+
+    pub fn tab_mut(&mut self, id: Id) -> Option<&mut Tab> {
+        self.spaces
+            .iter_mut()
+            .flat_map(|s| &mut s.tabs)
+            .find(|t| t.id == id)
+    }
+
+    /// Adds a space and shows it.
+    pub fn add_space(&mut self, name: &str, icon: &str, own_logins: bool) -> Id {
+        let id = self.id();
+        self.spaces.push(Space {
+            id,
+            name: name.into(),
+            icon: icon.into(),
+            own_logins,
+            tabs: Vec::new(),
+            active: None,
+        });
+        self.active = id;
+        id
+    }
+
+    /// Removes a space, unless it is the last one, and returns its tabs.
+    pub fn remove_space(&mut self, id: Id) -> Vec<Id> {
+        let Some(at) = self.spaces.iter().position(|s| s.id == id) else {
+            return Vec::new();
+        };
+        if self.spaces.len() == 1 {
+            return Vec::new();
+        }
+        let gone = self.spaces.remove(at);
+        if self.active == id {
+            self.active = self.spaces[at.min(self.spaces.len() - 1)].id;
+        }
+        gone.tabs.iter().map(|t| t.id).collect()
+    }
+
+    /// Adds a tab after the one it came from, or at the end.
+    pub fn add_tab(&mut self, url: &str, from: Option<Id>, show: bool) -> Id {
+        let id = self.id();
+        let home = from.and_then(|f| self.home_of(f)).map(|s| s.id);
+        if let Some(home) = home.filter(|_| show) {
+            self.active = home;
+        }
+        let space = match home.and_then(|h| self.spaces.iter().position(|s| s.id == h)) {
+            Some(at) => &mut self.spaces[at],
+            None => self.space_mut(),
+        };
+        let at = space
+            .tabs
+            .iter()
+            .position(|t| Some(t.id) == from)
+            .map_or(space.tabs.len(), |at| at + 1);
+        space.tabs.insert(
+            at,
+            Tab {
+                id,
+                url: url.into(),
+                title: String::new(),
+                pinned: false,
+            },
+        );
+        if show || space.active.is_none() {
+            space.active = Some(id);
+        }
+        id
+    }
+
+    pub fn show_tab(&mut self, id: Id) {
+        if let Some(space) = self.home_of(id).map(|s| s.id) {
+            self.active = space;
+            self.space_mut().active = Some(id);
+        }
+    }
+
+    /// Removes a tab and shows its neighbour.
+    pub fn remove_tab(&mut self, id: Id) -> Option<Tab> {
+        let home = self.home_of(id)?.id;
+        let space = self.find_space(home)?;
+        let order: Vec<Id> = space.order().iter().map(|t| t.id).collect();
+        let place = order.iter().position(|t| *t == id)?;
+        if space.active == Some(id) {
+            let next = order.get(place + 1);
+            space.active = next.or(order[..place].last()).copied();
+        }
+        let at = space.tabs.iter().position(|t| t.id == id)?;
+        Some(space.tabs.remove(at))
+    }
+
+    /// The tab this many places along, going round at the ends.
+    pub fn along(&self, by: i32) -> Option<Id> {
+        let space = self.space();
+        let order = space.order();
+        let now = order.iter().position(|t| Some(t.id) == space.active)?;
+        let to = (now as i32 + by).rem_euclid(order.len() as i32);
+        Some(order[to as usize].id)
+    }
+
+    pub fn load(file: &Path) -> Result<Option<Self>> {
+        let text = match fs::read_to_string(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            text => text?,
+        };
+        let mut state: Self = serde_json::from_str(&text)?;
+        anyhow::ensure!(!state.spaces.is_empty(), "there are no spaces in it");
+        // An id that is used again could show one space's logins in another.
+        let ids = |s: &Space| s.tabs.iter().map(|t| t.id).chain([s.id]).max();
+        let most = state.spaces.iter().filter_map(ids).max().unwrap_or(0);
+        state.next = state.next.max(most + 1);
+        Ok(Some(state))
+    }
+
+    pub fn save(&self, file: &Path) -> Result<()> {
+        let new = file.with_extension("new");
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&new)?;
+        out.write_all(&serde_json::to_vec_pretty(self)?)?;
+        out.sync_all()?;
+        fs::rename(new, file)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_tabs(n: i32) -> (State, Vec<Id>) {
+        let mut state = State::default();
+        let ids = (0..n)
+            .map(|i| state.add_tab(&format!("https://{i}.test"), None, true))
+            .collect();
+        (state, ids)
+    }
+
+    #[test]
+    fn closing_a_tab_shows_its_neighbour() {
+        let (mut state, ids) = with_tabs(3);
+        state.show_tab(ids[1]);
+        state.remove_tab(ids[1]);
+        assert_eq!(state.space().active, Some(ids[2]));
+        state.remove_tab(ids[2]);
+        assert_eq!(state.space().active, Some(ids[0]));
+        state.remove_tab(ids[0]);
+        assert_eq!(state.space().active, None);
+    }
+
+    #[test]
+    fn closing_another_tab_changes_nothing_else() {
+        let (mut state, ids) = with_tabs(3);
+        state.remove_tab(ids[0]);
+        assert_eq!(state.space().active, Some(ids[2]));
+    }
+
+    #[test]
+    fn pinned_tabs_come_first_and_stepping_goes_round() {
+        let (mut state, ids) = with_tabs(3);
+        state.tab_mut(ids[2]).unwrap().pinned = true;
+        assert_eq!(state.space().order()[0].id, ids[2]);
+        assert_eq!(state.along(1), Some(ids[0]));
+        assert_eq!(state.along(-1), Some(ids[1]));
+    }
+
+    #[test]
+    fn a_link_opens_beside_its_tab_even_in_a_hidden_space() {
+        let (mut state, ids) = with_tabs(2);
+        let first = state.active;
+        let second = state.add_space("Work", "note", true);
+        let new = state.add_tab("https://new.test", Some(ids[0]), false);
+        assert_eq!(state.active, second);
+        assert_eq!(state.home_of(new).unwrap().id, first);
+        assert_eq!(state.home_of(new).unwrap().tabs[1].id, new);
+    }
+
+    #[test]
+    fn the_last_space_stays() {
+        let (mut state, ids) = with_tabs(1);
+        let first = state.active;
+        assert!(state.remove_space(first).is_empty());
+        let second = state.add_space("Work", "note", false);
+        assert_eq!(state.remove_space(first), ids);
+        assert_eq!(state.active, second);
+    }
+
+    #[test]
+    fn it_is_the_same_after_a_restart_and_ids_are_new() {
+        let dir = std::env::temp_dir().join(format!("breadweb-state-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("spaces.json");
+        assert!(State::load(&file).unwrap().is_none());
+        let (mut state, _) = with_tabs(2);
+        let gone = state.add_space("Work", "note", true);
+        state.remove_space(gone);
+        state.save(&file).unwrap();
+        let mut back = State::load(&file).unwrap().unwrap();
+        assert_eq!(back, state);
+        assert!(back.add_space("New", "note", true) > gone);
+        fs::write(&file, "{").unwrap();
+        assert!(State::load(&file).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

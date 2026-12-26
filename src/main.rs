@@ -1,0 +1,334 @@
+mod gpu;
+mod keys;
+mod question;
+mod shell;
+mod state;
+mod theme;
+mod web;
+mod words;
+
+use std::{
+    cell::Cell,
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, ensure};
+use cef::{args::Args, rc::Rc, *};
+use slint::{
+    ComponentHandle, Timer, TimerMode,
+    language::{KeyboardModifiers, PointerEventButton, PointerEventKind},
+    wgpu_30::{WGPUConfiguration, WGPUSettings, wgpu},
+};
+
+use shell::Shell;
+
+mod ui {
+    slint::include_modules!();
+}
+pub use ui::{Hit, Icons, MainWindow, SpaceItem, TabItem, Theme};
+
+/// CEF may have work that it does not ask for, so it is never left for longer.
+const LONGEST_WAIT: Duration = Duration::from_millis(33);
+
+thread_local! {
+    static PUMP: Timer = Timer::default();
+    /// How often the window was drawn.
+    static DRAWN: Cell<u64> = const { Cell::new(0) };
+    static PUMPING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[link(name = "glib-2.0")]
+unsafe extern "C" {
+    fn g_main_context_iteration(context: *mut std::ffi::c_void, may_block: i32) -> i32;
+}
+
+/// Chromium's screen sharing talks to the desktop through GLib, whose events
+/// nothing else in this program handles.
+fn pump_glib() {
+    // Not without end, in case there is always more.
+    for _ in 0..20 {
+        // SAFETY: null is the default context, and only this thread runs it.
+        if unsafe { g_main_context_iteration(std::ptr::null_mut(), 0) } == 0 {
+            break;
+        }
+    }
+}
+
+fn pump_in(delay: Duration) {
+    PUMP.with(|timer| timer.start(TimerMode::SingleShot, delay.min(LONGEST_WAIT), pump));
+}
+
+fn pump() {
+    pump_in(LONGEST_WAIT);
+    if !PUMPING.replace(true) {
+        pump_glib();
+        do_message_loop_work();
+        PUMPING.set(false);
+    }
+}
+
+wrap_app! {
+    struct Engine;
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            process: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            // Only the main process, which has no name.
+            if process.is_some_and(|p| !p.to_string().is_empty()) {
+                return;
+            }
+            if let Some(line) = command_line {
+                line.append_switch(Some(&"no-startup-window".into()));
+                // Chromium's own prompt cannot be seen, so the page asks.
+                line.append_switch(Some(&"disable-chrome-login-prompt".into()));
+                if line.has_switch(Some(&"ozone-platform".into())) == 0 {
+                    line.append_switch_with_value(
+                        Some(&"ozone-platform".into()),
+                        Some(&"wayland".into()),
+                    );
+                }
+                // Chromium only looks for a keyring in desktops that it knows.
+                if line.has_switch(Some(&"password-store".into())) == 0 {
+                    line.append_switch_with_value(
+                        Some(&"password-store".into()),
+                        Some(&"gnome-libsecret".into()),
+                    );
+                }
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(EngineProcess::new())
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct EngineProcess;
+
+    impl BrowserProcessHandler {
+        // Called from any thread.
+        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            let delay = Duration::from_millis(delay_ms.max(0) as u64);
+            let _ = slint::invoke_from_event_loop(move || pump_in(delay));
+        }
+    }
+}
+
+fn profile() -> anyhow::Result<PathBuf> {
+    if let Some(folder) = std::env::var_os("BREADWEB_PROFILE") {
+        return Ok(std::path::absolute(folder)?);
+    }
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))
+        .context("HOME is not set")?;
+    Ok(data.join("breadweb"))
+}
+
+fn flags(modifiers: &KeyboardModifiers) -> u32 {
+    [
+        (modifiers.shift, keys::SHIFT),
+        (modifiers.control, keys::CONTROL),
+        (modifiers.alt, keys::ALT),
+    ]
+    .iter()
+    .filter(|(held, _)| *held)
+    .fold(0, |all, (_, flag)| all | flag)
+}
+
+fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
+    let shell = std::rc::Rc::downgrade(all);
+    window.on_page_resized(move || {
+        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
+            page.resized();
+        }
+    });
+    let shell = std::rc::Rc::downgrade(all);
+    window.on_page_focused(move |focused| {
+        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
+            page.focused(focused);
+        }
+    });
+    let shell = std::rc::Rc::downgrade(all);
+    window.on_pointer(move |kind, button, x, y, modifiers| {
+        let Some(page) = shell.upgrade().and_then(|s| s.page()) else {
+            return;
+        };
+        let modifiers = flags(&modifiers);
+        let down = match kind {
+            PointerEventKind::Move => return page.moved(x, y, modifiers),
+            PointerEventKind::Down => true,
+            _ => false,
+        };
+        let button = match button {
+            PointerEventButton::Left => MouseButtonType::LEFT,
+            PointerEventButton::Middle => MouseButtonType::MIDDLE,
+            PointerEventButton::Right => MouseButtonType::RIGHT,
+            _ => return,
+        };
+        page.button(button, down, x, y, modifiers);
+    });
+    let shell = std::rc::Rc::downgrade(all);
+    window.on_scrolled(move |x, y, dx, dy, modifiers| {
+        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
+            page.scrolled(x, y, dx, dy, flags(&modifiers));
+        }
+    });
+    let shell = std::rc::Rc::downgrade(all);
+    window.on_key(move |text, modifiers, down| {
+        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
+            page.key(&text, flags(&modifiers), down);
+        }
+    });
+}
+
+fn main() -> anyhow::Result<()> {
+    let started = Instant::now();
+    // Without this, CEF 156 to 159 share no frames on AMD graphics. Remove it
+    // with CEF 160: https://github.com/chromiumembedded/cef/issues/4354
+    if std::env::var_os("AMD_DEBUG").is_none() {
+        // SAFETY: no other thread has started yet.
+        unsafe { std::env::set_var("AMD_DEBUG", "nodcc") };
+    }
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    let args = Args::new();
+    let mut engine = Engine::new();
+    // CEF starts this program again for each of its other processes.
+    let code = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut engine),
+        std::ptr::null_mut(),
+    );
+    if code >= 0 {
+        std::process::exit(code);
+    }
+
+    let profile = profile()?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&profile)?;
+    let folder = profile
+        .to_str()
+        .context("the profile's path is not UTF-8")?;
+    let settings = Settings {
+        windowless_rendering_enabled: 1,
+        external_message_pump: 1,
+        root_cache_path: folder.into(),
+        cache_path: folder.into(),
+        ..Default::default()
+    };
+
+    let mut graphics = WGPUSettings::default();
+    graphics.backends = wgpu::Backends::VULKAN;
+    graphics.device_required_features = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .require_wgpu_30(WGPUConfiguration::Automatic(graphics))
+        .select()?;
+    let window = MainWindow::new()?;
+
+    ensure!(
+        initialize(
+            Some(args.as_main_args()),
+            Some(&settings),
+            Some(&mut engine),
+            std::ptr::null_mut(),
+        ) == 1,
+        "CEF did not start"
+    );
+
+    let look = theme::Watch::new();
+    look.apply(&window);
+    let looking = Timer::default();
+    let weak = window.as_weak();
+    looking.start(TimerMode::Repeated, Duration::from_secs(2), move || {
+        if let Some(window) = weak.upgrade() {
+            look.apply(&window);
+        }
+    });
+
+    theme::follow_motion(&window);
+
+    let shell = Shell::new(&window, profile)?;
+    connect(&window, &shell);
+    if let Some(url) = std::env::args().skip(1).find(|a| !a.starts_with('-')) {
+        shell.open(&url);
+    }
+    let weak = std::rc::Rc::downgrade(&shell);
+    window
+        .window()
+        .set_rendering_notifier(move |state, api| {
+            if matches!(state, slint::RenderingState::AfterRendering) {
+                DRAWN.set(DRAWN.get() + 1);
+                web::drawn();
+                let shell = weak.clone();
+                if shell
+                    .upgrade()
+                    .and_then(|s| s.page())
+                    .is_some_and(|p| p.paused())
+                {
+                    // Not while drawing.
+                    Timer::single_shot(Duration::ZERO, move || {
+                        if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
+                            page.resume();
+                        }
+                    });
+                }
+            }
+            if let (
+                slint::RenderingState::RenderingSetup,
+                slint::GraphicsAPI::WGPU30 { device, queue, .. },
+            ) = (state, api)
+            {
+                let gpu = gpu::Gpu::new(device.clone(), queue.clone());
+                let shell = weak.clone();
+                // After this frame, when the window has its size.
+                Timer::single_shot(Duration::ZERO, move || {
+                    if let Some(shell) = shell.upgrade() {
+                        shell.start(gpu);
+                    }
+                });
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("no rendering notifier: {e}"))?;
+
+    let stats = Timer::default();
+    if std::env::var_os("BREADWEB_STATS").is_some() {
+        let (last, first, drawn) = (Cell::new(0), Cell::new(false), Cell::new(0));
+        stats.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            let frames = web::frames();
+            if frames > 0 && !first.replace(true) {
+                eprintln!("stats: first frame within {:?}", started.elapsed());
+            }
+            let draws = DRAWN.get();
+            let spent = gpu::spent();
+            eprintln!(
+                "stats: {} frames, window drawn {} times, frames took {:?} of which waiting {:?}",
+                frames - last.replace(frames),
+                draws - drawn.replace(draws),
+                spent.0,
+                spent.1,
+            );
+        });
+    }
+
+    pump();
+    window.run()?;
+
+    // CEF must see every page go before it can stop.
+    shell.close_all();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while web::open_pages() > 0 && Instant::now() < limit {
+        do_message_loop_work();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shutdown();
+    Ok(())
+}

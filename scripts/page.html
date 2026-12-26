@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ready</title>
+<style>
+  body { margin: 0; font: 20px sans-serif; background: #fff; color: #111; }
+  input, select { position: absolute; left: 100px; width: 300px; height: 40px; font-size: 20px; }
+  input { top: 100px; }
+  select { top: 200px; }
+  #box { position: absolute; left: 600px; top: 100px; width: 100px; height: 100px; background: #06c; }
+  #tall { height: 5000px; background: linear-gradient(#fff, #fc8); }
+</style>
+<div id="tall"></div>
+<input id="text">
+<select id="pick"><option>one</option><option>two</option><option>three</option></select>
+<div id="box"></div>
+<script>
+  // The title tells the test what happened.
+  const say = () => {
+    document.title = `text=${text.value} pick=${pick.value} scroll=${Math.round(scrollY)}`;
+  };
+  text.oninput = pick.onchange = onscroll = say;
+  const spin = (t) => {
+    box.style.transform = `rotate(${t / 10}deg)`;
+    requestAnimationFrame(spin);
+  };
+  if (location.hash === "#spin") requestAnimationFrame(spin);
+</script>

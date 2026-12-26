@@ -2,8 +2,21 @@
 
 The web browser for Bread OS.
 
-**Status: a plan. There is no code yet.** BOS ships Zen, and keeps it until
-breadweb can be trusted with logins, video calls and streaming.
+**Status: early prototype.** It opens real sites, with tabs, spaces, logins and
+screen sharing. Downloads, history and much else are still missing, and the
+graphics process is not fully sandboxed yet, so keep important accounts out of
+it. BOS ships Zen, and keeps it until breadweb can be trusted with logins, video
+calls and streaming.
+
+## Try it
+
+```sh
+scripts/build.sh
+target/release/breadweb
+```
+
+The first build downloads CEF, about 170 MB. `scripts/hidden.sh scripts/smoke.py`
+tests it with real keys and clicks, away from the desktop.
 
 ## Why
 

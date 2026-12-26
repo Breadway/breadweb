@@ -1,0 +1,1082 @@
+//! One page: CEF draws it, and what the user does is sent to it.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+
+use cef::{rc::Rc, *};
+
+use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
+
+use crate::question::{self, Kind, Question, Typed};
+use crate::{
+    MainWindow,
+    gpu::{Frames, Gpu},
+    keys,
+};
+
+thread_local! {
+    /// Pages that CEF has not let go of.
+    static OPEN: Cell<usize> = const { Cell::new(0) };
+    /// Pages by number, for calls that come from other threads.
+    static PAGES: RefCell<HashMap<u64, std::rc::Weak<Page>>> = RefCell::default();
+    static FRAMES: Cell<u64> = const { Cell::new(0) };
+    /// Since when a frame has been waiting for the window to be drawn.
+    static WAITING: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// CEF must not be stopped before this is 0.
+pub fn open_pages() -> usize {
+    OPEN.get()
+}
+
+pub fn frames() -> u64 {
+    FRAMES.get()
+}
+
+/// The window was drawn, so it can be seen.
+pub fn drawn() {
+    WAITING.set(None);
+}
+
+/// A window that is not drawn for this long is on another workspace or covered.
+const UNSEEN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What a page tells the window around it.
+pub enum Event {
+    Address(String),
+    Title(String),
+    Loading,
+    Open {
+        url: String,
+        show: bool,
+    },
+    /// The page opened a window, which is to be a tab. They can talk to each
+    /// other, as sites that log in through a popup need.
+    Popup {
+        page: std::rc::Rc<Page>,
+        show: bool,
+    },
+    /// It has something to ask, or no longer does.
+    Asks,
+    /// The page closed itself.
+    Closed,
+}
+
+pub type Listener = std::rc::Rc<dyn Fn(Event)>;
+
+pub struct Page {
+    window: slint::Weak<MainWindow>,
+    gpu: std::rc::Rc<Gpu>,
+    listener: RefCell<Option<Listener>>,
+    /// What happened before anyone listened.
+    untold: RefCell<Vec<Event>>,
+    popup: bool,
+    number: u64,
+    questions: RefCell<VecDeque<Question>>,
+    /// Asked to close, which it may refuse.
+    leaving: Cell<bool>,
+    browser: RefCell<Option<Browser>>,
+    size: Cell<(i32, i32)>,
+    scale: Cell<f32>,
+    /// The size of the screen that the window is on.
+    screen: Cell<Option<(i32, i32)>>,
+    /// The mouse buttons that are held.
+    buttons: Cell<u32>,
+    clicks: Cell<Clicks>,
+    shown: Cell<bool>,
+    closing: Cell<bool>,
+    /// Told to stop drawing, because the window cannot be seen.
+    paused: Cell<bool>,
+    loading: Cell<bool>,
+    progress: Cell<f32>,
+    ways: Cell<(bool, bool)>,
+    cursor: Cell<i32>,
+    frames: Frames,
+    popup_frames: Frames,
+    /// The last frame, to show at once when the tab is chosen again.
+    picture: RefCell<slint::Image>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Clicks {
+    at: Option<std::time::Instant>,
+    x: i32,
+    y: i32,
+    count: i32,
+}
+
+impl Page {
+    fn new(
+        window: slint::Weak<MainWindow>,
+        gpu: std::rc::Rc<Gpu>,
+        popup: bool,
+    ) -> std::rc::Rc<Self> {
+        thread_local! {
+            static NEXT: Cell<u64> = const { Cell::new(0) };
+        }
+        let number = NEXT.replace(NEXT.get() + 1);
+        let page = std::rc::Rc::new(Self {
+            window,
+            gpu,
+            listener: RefCell::default(),
+            untold: RefCell::default(),
+            popup,
+            number,
+            questions: RefCell::default(),
+            leaving: Cell::default(),
+            browser: RefCell::default(),
+            size: Cell::new((1280, 800)),
+            scale: Cell::new(1.0),
+            screen: Cell::default(),
+            buttons: Cell::default(),
+            clicks: Cell::default(),
+            shown: Cell::default(),
+            closing: Cell::default(),
+            paused: Cell::default(),
+            loading: Cell::new(true),
+            progress: Cell::new(0.1),
+            ways: Cell::default(),
+            cursor: Cell::default(),
+            frames: Frames::default(),
+            popup_frames: Frames::default(),
+            picture: RefCell::default(),
+        });
+        PAGES.with_borrow_mut(|all| all.insert(number, std::rc::Rc::downgrade(&page)));
+        page.measure();
+        page
+    }
+
+    fn ask(&self, question: Question) {
+        self.questions.borrow_mut().push_back(question);
+        self.tell(Event::Asks);
+    }
+
+    /// Take back the questions that these are.
+    fn withdraw(&self, which: impl Fn(Kind) -> bool) {
+        let all = self.questions.take();
+        let (gone, stay): (VecDeque<_>, _) = all.into_iter().partition(|q| which(q.kind));
+        *self.questions.borrow_mut() = stay;
+        if !gone.is_empty() {
+            drop(gone);
+            self.tell(Event::Asks);
+        }
+    }
+
+    /// Look at the question that is first in line.
+    pub fn question<T>(&self, look: impl FnOnce(&Question) -> T) -> Option<T> {
+        self.questions.borrow().front().map(look)
+    }
+
+    pub fn answer(&self, id: u64, typed: Option<Typed>) {
+        let first = self.questions.borrow().front().map(|q| q.id);
+        if first == Some(id) {
+            let question = self.questions.borrow_mut().pop_front();
+            if let Some(question) = question {
+                question.answer(typed);
+            }
+            self.tell(Event::Asks);
+        }
+    }
+
+    pub fn leaving(&self) -> bool {
+        self.leaving.get()
+    }
+
+    /// Close, unless the page has unsaved work and the user stays. A page that
+    /// does not answer closes the second time. False if there is nothing open.
+    pub fn leave(&self) -> bool {
+        let Some(host) = self.host() else {
+            return false;
+        };
+        let again = self.leaving.replace(true) && self.questions.borrow().is_empty();
+        host.close_browser(again.into());
+        true
+    }
+
+    fn client(page: &std::rc::Rc<Self>) -> Client {
+        PageClient::new(
+            PageRender::new(page.clone()),
+            PageDisplay::new(page.clone()),
+            PageLife::new(page.clone()),
+            PageLoad::new(page.clone()),
+            PageRequests::new(page.clone(), page.number),
+            PageDialogs::new(page.clone()),
+            PagePermissions::new(page.clone()),
+        )
+    }
+
+    /// Hear what happens from now on, and what already has.
+    pub fn listen(&self, listener: Listener) {
+        *self.listener.borrow_mut() = Some(listener);
+        let untold = self.untold.take();
+        for event in untold {
+            self.tell(event);
+        }
+    }
+
+    fn tell(&self, event: Event) {
+        let listener = self.listener.borrow().clone();
+        match listener {
+            Some(listener) => listener(event),
+            None => self.untold.borrow_mut().push(event),
+        }
+    }
+
+    pub fn open(
+        window: slint::Weak<MainWindow>,
+        gpu: std::rc::Rc<Gpu>,
+        url: &str,
+        logins: Option<&mut RequestContext>,
+        listener: Listener,
+    ) -> std::rc::Rc<Self> {
+        let page = Self::new(window, gpu, false);
+        page.listen(listener);
+        let info = WindowInfo {
+            windowless_rendering_enabled: 1,
+            shared_texture_enabled: 1,
+            ..Default::default()
+        };
+        let settings = BrowserSettings {
+            windowless_frame_rate: 60,
+            background_color: 0xffff_ffff,
+            ..Default::default()
+        };
+        let mut client = Self::client(&page);
+        let started = browser_host_create_browser(
+            Some(&info),
+            Some(&mut client),
+            Some(&url.into()),
+            Some(&settings),
+            None,
+            logins,
+        );
+        if started == 1 {
+            OPEN.set(OPEN.get() + 1);
+        } else {
+            eprintln!("breadweb: CEF did not open {url}");
+        }
+        page
+    }
+
+    fn pause(&self) {
+        if self.shown.get()
+            && !self.paused.replace(true)
+            && let Some(host) = self.host()
+        {
+            host.was_hidden(1);
+        }
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.get()
+    }
+
+    /// Draw again, if it was paused.
+    pub fn resume(&self) {
+        if self.paused.replace(false)
+            && self.shown.get()
+            && let Some(host) = self.host()
+        {
+            host.was_hidden(0);
+        }
+    }
+
+    pub fn show(&self) {
+        self.shown.set(true);
+        self.paused.set(false);
+        WAITING.set(None);
+        if let Some(window) = self.window.upgrade() {
+            window.set_page(self.picture.borrow().clone());
+            window.set_page_cursor(self.cursor.get());
+        }
+        if let Some(host) = self.host() {
+            host.was_hidden(0);
+            host.set_focus(1);
+        }
+        self.resized();
+    }
+
+    pub fn hide(&self) {
+        self.shown.set(false);
+        self.paused.set(false);
+        self.buttons.set(0);
+        if let Some(window) = self.window.upgrade() {
+            window.set_popup_open(false);
+            window.set_popup(Default::default());
+        }
+        if let Some(host) = self.host() {
+            host.set_focus(0);
+            host.was_hidden(1);
+        }
+        // Only the picture is needed until it is shown again.
+        self.frames.clear();
+        self.popup_frames.clear();
+    }
+
+    pub fn go(&self, url: &str) {
+        let frame = self.browser.borrow().as_ref().and_then(|b| b.main_frame());
+        if let Some(frame) = frame {
+            frame.load_url(Some(&url.into()));
+        }
+    }
+
+    fn browser(&self) -> Option<Browser> {
+        self.browser.borrow().clone()
+    }
+
+    pub fn reload(&self) {
+        if let Some(browser) = self.browser() {
+            browser.reload();
+        }
+    }
+
+    pub fn back(&self) {
+        if let Some(browser) = self.browser() {
+            browser.go_back();
+        }
+    }
+
+    pub fn forward(&self) {
+        if let Some(browser) = self.browser() {
+            browser.go_forward();
+        }
+    }
+
+    pub fn loading(&self) -> bool {
+        self.loading.get()
+    }
+
+    /// How much has loaded, from 0 to 1.
+    pub fn progress(&self) -> f32 {
+        self.progress.get()
+    }
+
+    /// Whether it can go back, and forward.
+    pub fn ways(&self) -> (bool, bool) {
+        self.ways.get()
+    }
+
+    fn host(&self) -> Option<BrowserHost> {
+        self.browser.borrow().as_ref()?.host()
+    }
+
+    fn measure(&self) {
+        if let Some(window) = self.window.upgrade() {
+            self.size.set((
+                (window.get_page_width() as i32).max(1),
+                (window.get_page_height() as i32).max(1),
+            ));
+            let scale = window.window().scale_factor();
+            self.scale.set(scale);
+            let screen = window.window().with_winit_window(|w| {
+                let size = w.current_monitor()?.size();
+                let part = |n: u32| (n as f32 / scale).round() as i32;
+                Some((part(size.width), part(size.height)))
+            });
+            self.screen.set(screen.flatten());
+        }
+    }
+
+    pub fn resized(&self) {
+        self.measure();
+        if let Some(host) = self.host() {
+            host.notify_screen_info_changed();
+            host.was_resized();
+        }
+    }
+
+    pub fn focused(&self, focused: bool) {
+        if let Some(host) = self.host() {
+            host.set_focus(focused.into());
+        }
+    }
+
+    fn mouse(&self, x: f32, y: f32, modifiers: u32) -> MouseEvent {
+        MouseEvent {
+            x: x as i32,
+            y: y as i32,
+            modifiers: modifiers | self.buttons.get(),
+        }
+    }
+
+    pub fn moved(&self, x: f32, y: f32, modifiers: u32) {
+        if let Some(host) = self.host() {
+            host.send_mouse_move_event(Some(&self.mouse(x, y, modifiers)), 0);
+        }
+    }
+
+    pub fn button(&self, button: MouseButtonType, down: bool, x: f32, y: f32, modifiers: u32) {
+        let flag = match button {
+            MouseButtonType::LEFT => keys::LEFT_BUTTON,
+            MouseButtonType::MIDDLE => keys::MIDDLE_BUTTON,
+            MouseButtonType::RIGHT => keys::RIGHT_BUTTON,
+            _ => 0,
+        };
+        self.buttons.set(if down {
+            self.buttons.get() | flag
+        } else {
+            self.buttons.get() & !flag
+        });
+        let event = self.mouse(x, y, modifiers);
+        if down {
+            let last = self.clicks.get();
+            let again = last.at.is_some_and(|at| at.elapsed().as_millis() < 400)
+                && (last.x - event.x).abs() < 5
+                && (last.y - event.y).abs() < 5;
+            self.clicks.set(Clicks {
+                at: Some(std::time::Instant::now()),
+                x: event.x,
+                y: event.y,
+                count: if again { last.count % 3 + 1 } else { 1 },
+            });
+        }
+        if let Some(host) = self.host() {
+            host.send_mouse_click_event(
+                Some(&event),
+                button,
+                (!down).into(),
+                self.clicks.get().count.max(1),
+            );
+        }
+    }
+
+    pub fn scrolled(&self, x: f32, y: f32, dx: f32, dy: f32, modifiers: u32) {
+        if let Some(host) = self.host() {
+            host.send_mouse_wheel_event(
+                Some(&self.mouse(x, y, modifiers)),
+                dx.round() as i32,
+                dy.round() as i32,
+            );
+        }
+    }
+
+    pub fn key(&self, text: &str, modifiers: u32, down: bool) {
+        let (Some(host), Some(key)) = (self.host(), keys::pressed(text)) else {
+            return;
+        };
+        let mut event = KeyEvent {
+            type_: if down {
+                KeyEventType::RAWKEYDOWN
+            } else {
+                KeyEventType::KEYUP
+            },
+            modifiers,
+            windows_key_code: key.code,
+            character: key.types,
+            unmodified_character: key.types,
+            ..Default::default()
+        };
+        host.send_key_event(Some(&event));
+        if down && key.types != 0 && modifiers & (keys::CONTROL | keys::ALT) == 0 {
+            event.type_ = KeyEventType::CHAR;
+            event.windows_key_code = key.types.into();
+            host.send_key_event(Some(&event));
+        }
+    }
+
+    pub fn close(&self) {
+        self.closing.set(true);
+        drop(self.questions.take());
+        if let Some(host) = self.host() {
+            host.close_browser(1);
+        }
+    }
+}
+
+wrap_client! {
+    struct PageClient {
+        render: RenderHandler,
+        display: DisplayHandler,
+        life: LifeSpanHandler,
+        load: LoadHandler,
+        requests: RequestHandler,
+        dialogs: JsdialogHandler,
+        permissions: PermissionHandler,
+    }
+
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> {
+            Some(self.render.clone())
+        }
+
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(self.display.clone())
+        }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(self.life.clone())
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(self.load.clone())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.requests.clone())
+        }
+
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(self.dialogs.clone())
+        }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(self.permissions.clone())
+        }
+    }
+}
+
+wrap_render_handler! {
+    struct PageRender {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            if let Some(rect) = rect {
+                (rect.width, rect.height) = self.page.size.get();
+            }
+        }
+
+        fn screen_info(&self, _browser: Option<&mut Browser>, info: Option<&mut ScreenInfo>) -> i32 {
+            let Some(info) = info else { return 0 };
+            info.device_scale_factor = self.page.scale.get();
+            let (width, height) = self.page.size.get();
+            // Dropdowns are kept inside this one.
+            info.available_rect = Rect { x: 0, y: 0, width, height };
+            // A shared screen is made no bigger than this one.
+            let (w, h) = self.page.screen.get().unwrap_or((width, height));
+            info.rect = Rect { x: 0, y: 0, width: w.max(width), height: h.max(height) };
+            1
+        }
+
+        fn on_popup_show(&self, _browser: Option<&mut Browser>, show: i32) {
+            if !self.page.shown.get() {
+                return;
+            }
+            if let Some(window) = self.page.window.upgrade() {
+                window.set_popup_open(show != 0);
+                if show == 0 {
+                    self.page.popup_frames.clear();
+                    window.set_popup(Default::default());
+                }
+            }
+        }
+
+        fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            if let (Some(window), Some(rect)) = (self.page.window.upgrade(), rect) {
+                window.set_popup_x(rect.x as f32);
+                window.set_popup_y(rect.y as f32);
+                window.set_popup_width(rect.width as f32);
+                window.set_popup_height(rect.height as f32);
+            }
+        }
+
+        fn on_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            _kind: PaintElementType,
+            _dirty: Option<&[Rect]>,
+            _buffer: *const u8,
+            _width: i32,
+            _height: i32,
+        ) {
+            eprintln!("breadweb: CEF drew a frame on the CPU, which is not shown");
+        }
+
+        fn on_accelerated_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            kind: PaintElementType,
+            _dirty: Option<&[Rect]>,
+            info: Option<&AcceleratedPaintInfo>,
+        ) {
+            let (Some(window), Some(info)) = (self.page.window.upgrade(), info) else {
+                return;
+            };
+            let frames = if kind == PaintElementType::POPUP {
+                &self.page.popup_frames
+            } else {
+                &self.page.frames
+            };
+            // SAFETY: this is the callback that the frame belongs to.
+            match unsafe { self.page.gpu.picture(frames, info) } {
+                Ok(picture) if kind == PaintElementType::POPUP => {
+                    if self.page.shown.get() {
+                        window.set_popup(picture);
+                    }
+                }
+                Ok(picture) => {
+                    *self.page.picture.borrow_mut() = picture.clone();
+                    if self.page.shown.get() {
+                        let first = window.get_page().size().width == 0;
+                        window.set_page(picture);
+                        if first {
+                            window.set_old_page(Default::default());
+                            window.invoke_turn_page(0.0, 0.0);
+                        }
+                        FRAMES.set(FRAMES.get() + 1);
+                        // The compositor asks for no drawing while the window
+                        // is out of sight. This frame is still to be drawn, so
+                        // the window will be as soon as it is seen again.
+                        let since = WAITING.get().unwrap_or_else(std::time::Instant::now);
+                        WAITING.set(Some(since));
+                        if since.elapsed() > UNSEEN {
+                            let page = self.page.clone();
+                            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                                if WAITING.get().is_some() {
+                                    page.pause();
+                                }
+                            });
+                        }
+                    }
+                }
+                Err(error) => eprintln!("breadweb: could not show a frame: {error}"),
+            }
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct PageDisplay {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl DisplayHandler {
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            if let Some(title) = title {
+                self.page.tell(Event::Title(title.to_string()));
+            }
+        }
+
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            if let (Some(frame), Some(url)) = (frame, url)
+                && frame.is_main() == 1
+            {
+                // These were for the page before.
+                self.page.withdraw(|k| k == Kind::Media);
+                self.page.tell(Event::Address(url.to_string()));
+            }
+        }
+
+        fn on_loading_progress_change(&self, _browser: Option<&mut Browser>, progress: f64) {
+            self.page.progress.set((progress as f32).clamp(0.1, 1.0));
+            self.page.tell(Event::Loading);
+        }
+
+        fn on_cursor_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cursor: std::os::raw::c_ulong,
+            kind: CursorType,
+            _custom: Option<&CursorInfo>,
+        ) -> i32 {
+            self.page.cursor.set(match kind {
+                CursorType::HAND => 1,
+                CursorType::IBEAM => 2,
+                CursorType::CROSS => 3,
+                CursorType::WAIT => 4,
+                CursorType::NOTALLOWED => 5,
+                CursorType::MOVE => 6,
+                CursorType::GRAB => 7,
+                CursorType::GRABBING => 8,
+                CursorType::COLUMNRESIZE | CursorType::EASTWESTRESIZE => 9,
+                CursorType::ROWRESIZE | CursorType::NORTHSOUTHRESIZE => 10,
+                CursorType::NONE => 11,
+                _ => 0,
+            });
+            if let Some(window) = self.page.window.upgrade()
+                && self.page.shown.get()
+            {
+                window.set_page_cursor(self.page.cursor.get());
+            }
+            1
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct PageLoad {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            loading: i32,
+            back: i32,
+            forward: i32,
+        ) {
+            if loading != 0 && !self.page.loading.replace(loading != 0) {
+                self.page.progress.set(0.1);
+            }
+            self.page.loading.set(loading != 0);
+            self.page.ways.set((back != 0, forward != 0));
+            self.page.tell(Event::Loading);
+        }
+    }
+}
+
+/// Open a link in a tab of its own.
+fn in_a_tab(page: &Page, url: Option<&CefString>, how: WindowOpenDisposition) {
+    if let Some(url) = url.map(|u| u.to_string()).filter(|u| !u.is_empty()) {
+        page.tell(Event::Open {
+            url,
+            show: how != WindowOpenDisposition::NEW_BACKGROUND_TAB,
+        });
+    }
+}
+
+wrap_request_handler! {
+    struct PageRequests {
+        page: std::rc::Rc<Page>,
+        number: u64,
+    }
+
+    impl RequestHandler {
+        // Called on another thread, where the page must not be touched.
+        fn auth_credentials(
+            &self,
+            _browser: Option<&mut Browser>,
+            _origin: Option<&CefString>,
+            proxy: i32,
+            host: Option<&CefString>,
+            port: i32,
+            _realm: Option<&CefString>,
+            _scheme: Option<&CefString>,
+            callback: Option<&mut AuthCallback>,
+        ) -> i32 {
+            let (Some(callback), Some(host)) = (callback.cloned(), host) else {
+                return 0;
+            };
+            let what = if proxy != 0 { "The proxy " } else { "" };
+            let host = match port {
+                80 | 443 => host.to_string(),
+                port => format!("{host}:{port}"),
+            };
+            let title = format!("{what}{host} asks you to log in");
+            let number = self.number;
+            slint::invoke_from_event_loop(move || {
+                let page = PAGES.with_borrow(|all| all.get(&number)?.upgrade());
+                let Some(page) = page else {
+                    return callback.cancel();
+                };
+                let mut question = Question::new(
+                    Kind::Login,
+                    title,
+                    "",
+                    "Log in",
+                    "Cancel",
+                    move |typed| match typed {
+                        Some(t) => callback.cont(
+                            Some(&t.first.as_str().into()),
+                            Some(&t.second.as_str().into()),
+                        ),
+                        None => callback.cancel(),
+                    },
+                );
+                question.first = Some("Name");
+                question.password = true;
+                page.ask(question);
+            })
+            .is_ok()
+            .into()
+        }
+
+        fn on_certificate_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            error: Errorcode,
+            url: Option<&CefString>,
+            _info: Option<&mut Sslinfo>,
+            callback: Option<&mut Callback>,
+        ) -> i32 {
+            let (Some(callback), Some(url)) = (callback.cloned(), url) else {
+                return 0;
+            };
+            let text = format!(
+                "Someone may be pretending to be this site, and could read what you \
+                 send, such as passwords.\n\nIts certificate is not valid ({}).",
+                format!("{:?}", error.as_ref()).trim_start_matches("ERR_")
+            );
+            self.page.ask(Question::new(
+                Kind::Certificate,
+                format!("{} is not safe", site(&url.to_string())),
+                &text,
+                "Open it anyway",
+                "Stay away",
+                move |typed| match typed {
+                    Some(_) => callback.cont(),
+                    None => callback.cancel(),
+                },
+            ));
+            1
+        }
+
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            _code: i32,
+            _text: Option<&CefString>,
+        ) {
+            let text = if status == TerminationStatus::PROCESS_OOM {
+                "It ran out of memory."
+            } else {
+                "Anything you had typed in it is lost."
+            };
+            self.page.withdraw(|_| true);
+            let page = std::rc::Rc::downgrade(&self.page);
+            self.page.ask(Question::new(
+                Kind::Crash,
+                "This page crashed".into(),
+                text,
+                "Reload",
+                "Not now",
+                move |typed| {
+                    if let (Some(_), Some(page)) = (typed, page.upgrade()) {
+                        page.reload();
+                    }
+                },
+            ));
+        }
+
+        // A link that was clicked with Ctrl or the middle button.
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+            how: WindowOpenDisposition,
+            user: i32,
+        ) -> i32 {
+            if user != 0 {
+                in_a_tab(&self.page, url, how);
+            }
+            1
+        }
+    }
+}
+
+/// The part of an address that says whose page it is.
+fn site(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    if host.is_empty() { "This page" } else { host }
+}
+
+wrap_jsdialog_handler! {
+    struct PageDialogs {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin: Option<&CefString>,
+            kind: JsdialogType,
+            text: Option<&CefString>,
+            default: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            _suppress: Option<&mut i32>,
+        ) -> i32 {
+            let Some(callback) = callback.cloned() else { return 0 };
+            let origin = origin.map(|o| o.to_string()).unwrap_or_default();
+            let text = text.map(|t| t.to_string()).unwrap_or_default();
+            let no = if kind == JsdialogType::ALERT { "" } else { "Cancel" };
+            let mut question = Question::new(
+                Kind::Script,
+                format!("{} says", site(&origin)),
+                &text,
+                "OK",
+                no,
+                move |typed| {
+                    let text = typed.as_ref().map(|t| t.first.as_str().into());
+                    callback.cont(typed.is_some().into(), text.as_ref());
+                },
+            );
+            if kind == JsdialogType::PROMPT {
+                question.first = Some("Answer");
+                question.default = default.map(|d| d.to_string()).unwrap_or_default();
+            }
+            self.page.ask(question);
+            1
+        }
+
+        fn on_before_unload_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _text: Option<&CefString>,
+            reload: i32,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> i32 {
+            let Some(callback) = callback.cloned() else { return 0 };
+            let page = std::rc::Rc::downgrade(&self.page);
+            self.page.ask(Question::new(
+                Kind::Script,
+                "Leave this page?".into(),
+                "What you changed on it may not be saved.",
+                if reload != 0 { "Reload" } else { "Leave" },
+                "Stay",
+                move |typed| {
+                    if let (None, Some(page)) = (&typed, page.upgrade()) {
+                        page.leaving.set(false);
+                    }
+                    callback.cont(typed.is_some().into(), None);
+                },
+            ));
+            1
+        }
+
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            self.page.withdraw(|k| k == Kind::Script);
+        }
+    }
+}
+
+wrap_permission_handler! {
+    struct PagePermissions {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            origin: Option<&CefString>,
+            wanted: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> i32 {
+            let (Some(callback), Some(origin)) = (callback.cloned(), origin) else {
+                return 0;
+            };
+            // Chromium cannot record the computer's sound here, and asking it to
+            // would fail the picture too.
+            let wanted = wanted & !question::COMPUTER_SOUND;
+            if wanted == 0 {
+                return 0;
+            }
+            self.page.ask(Question::new(
+                Kind::Media,
+                format!("{} wants to", site(&origin.to_string())),
+                &question::media(wanted),
+                "Allow",
+                "Block",
+                move |typed| match typed {
+                    Some(_) => callback.cont(wanted),
+                    None => callback.cancel(),
+                },
+            ));
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            id: u64,
+            origin: Option<&CefString>,
+            wanted: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> i32 {
+            let (Some(callback), Some(origin)) = (callback.cloned(), origin) else {
+                return 0;
+            };
+            self.page.ask(Question::new(
+                Kind::Permission(id),
+                format!("{} wants to", site(&origin.to_string())),
+                &question::permission(wanted),
+                "Allow",
+                "Block",
+                move |typed| {
+                    callback.cont(match typed {
+                        Some(_) => PermissionRequestResult::ACCEPT,
+                        None => PermissionRequestResult::DENY,
+                    });
+                },
+            ));
+            1
+        }
+
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            id: u64,
+            _result: PermissionRequestResult,
+        ) {
+            self.page.withdraw(|k| k == Kind::Permission(id));
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct PageLife {
+        page: std::rc::Rc<Page>,
+    }
+
+    impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: i32,
+            _url: Option<&CefString>,
+            _name: Option<&CefString>,
+            how: WindowOpenDisposition,
+            user: i32,
+            _features: Option<&PopupFeatures>,
+            info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra: Option<&mut Option<DictionaryValue>>,
+            _no_javascript: Option<&mut i32>,
+        ) -> i32 {
+            // Windows that nobody asked for are not opened.
+            let (Some(info), Some(client)) = (info, client) else {
+                return 1;
+            };
+            if user == 0 {
+                return 1;
+            }
+            let popup = Page::new(self.page.window.clone(), self.page.gpu.clone(), true);
+            info.windowless_rendering_enabled = 1;
+            info.shared_texture_enabled = 1;
+            *client = Some(Page::client(&popup));
+            self.page.tell(Event::Popup {
+                page: popup,
+                show: how != WindowOpenDisposition::NEW_BACKGROUND_TAB,
+            });
+            0
+        }
+
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            *self.page.browser.borrow_mut() = browser.cloned();
+            if self.page.popup {
+                OPEN.set(OPEN.get() + 1);
+            }
+            if self.page.closing.get() {
+                self.page.close();
+            } else if self.page.shown.get() {
+                self.page.show();
+            } else {
+                self.page.hide();
+            }
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            let gone = self.page.browser.borrow_mut().take();
+            drop(gone);
+            OPEN.set(OPEN.get().saturating_sub(1));
+            if !self.page.closing.get() {
+                self.page.tell(Event::Closed);
+            }
+        }
+    }
+}

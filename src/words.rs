@@ -1,0 +1,161 @@
+//! What the user types: shortcuts, and addresses or searches.
+
+use slint::platform::Key;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Action {
+    NewTab,
+    CloseTab,
+    ReopenTab,
+    /// This many tabs along.
+    Along(i32),
+    /// The tab at this place, or the last one.
+    Tab(usize),
+    LastTab,
+    Pin,
+    Address,
+    Reload,
+    Back,
+    Forward,
+    Space(usize),
+    NewSpace,
+    EditSpace,
+    Sidebar,
+}
+
+pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Action> {
+    let c = text.chars().next()?.to_ascii_lowercase();
+    let is = |key: Key| c == char::from(key);
+    if is(Key::F5) {
+        return Some(Action::Reload);
+    }
+    match (control, alt, shift) {
+        (true, false, _) if is(Key::Backtab) => Some(Action::Along(-1)),
+        (true, false, _) if is(Key::Tab) => Some(Action::Along(if shift { -1 } else { 1 })),
+        (true, false, true) if c == 't' => Some(Action::ReopenTab),
+        (true, false, false) => match c {
+            't' => Some(Action::NewTab),
+            'w' => Some(Action::CloseTab),
+            'd' => Some(Action::Pin),
+            'l' => Some(Action::Address),
+            'r' => Some(Action::Reload),
+            '1'..='8' => Some(Action::Tab(c as usize - '1' as usize)),
+            '9' => Some(Action::LastTab),
+            _ => None,
+        },
+        (false, true, false) if is(Key::LeftArrow) => Some(Action::Back),
+        (false, true, false) if is(Key::RightArrow) => Some(Action::Forward),
+        (false, true, false) => match c {
+            '1'..='9' => Some(Action::Space(c as usize - '1' as usize)),
+            'n' => Some(Action::NewSpace),
+            'e' => Some(Action::EditSpace),
+            'b' => Some(Action::Sidebar),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The address that was typed, if it is one.
+fn address(text: &str) -> Option<String> {
+    if text.contains(char::is_whitespace) {
+        return None;
+    }
+    if text.contains("://") || text == "about:blank" {
+        return Some(text.into());
+    }
+    let host = text.split(['/', '?', '#']).next()?;
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
+        Some(_) => return None,
+        None => host,
+    };
+    if name == "localhost" || name.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Some(format!("http://{text}"));
+    }
+    let (before, end) = name.rsplit_once('.')?;
+    let real = !before.is_empty()
+        && end.chars().count() >= 2
+        && end.chars().all(char::is_alphabetic)
+        && !name.contains(['@', '\'', '"', '(', ')']);
+    real.then(|| format!("https://{text}"))
+}
+
+/// Where to go for what was typed, and whether that is a search.
+pub fn target(text: &str) -> Option<(String, bool)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(url) = address(text) {
+        return Some((url, false));
+    }
+    let query: String = text
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    Some((format!("https://duckduckgo.com/?q={query}"), true))
+}
+
+/// An address without the parts that nobody reads.
+pub fn short(url: &str) -> &str {
+    let url = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    url.strip_prefix("www.")
+        .unwrap_or(url)
+        .trim_end_matches('/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_opened() {
+        for (typed, url) in [
+            ("bos.breadway.dev", "https://bos.breadway.dev"),
+            (" example.com/a?b=c ", "https://example.com/a?b=c"),
+            ("example.com:8080/x", "https://example.com:8080/x"),
+            ("localhost:3000", "http://localhost:3000"),
+            ("192.168.1.102:80", "http://192.168.1.102:80"),
+            ("file:///tmp/a.html", "file:///tmp/a.html"),
+        ] {
+            assert_eq!(target(typed), Some((url.into(), false)), "{typed}");
+        }
+    }
+
+    #[test]
+    fn everything_else_is_searched_for() {
+        for (typed, query) in [
+            ("bread", "bread"),
+            ("what is 1.5", "what%20is%201.5"),
+            ("1.5", "1.5"),
+            ("c++ & é", "c%2B%2B%20%26%20%C3%A9"),
+            ("javascript:alert(1)", "javascript%3Aalert%281%29"),
+        ] {
+            let url = format!("https://duckduckgo.com/?q={query}");
+            assert_eq!(target(typed), Some((url, true)), "{typed}");
+        }
+        assert_eq!(target("  "), None);
+    }
+
+    #[test]
+    fn shortcuts_need_exactly_their_keys() {
+        let tab = char::from(Key::Tab).to_string();
+        assert_eq!(shortcut("t", false, true, false), Some(Action::NewTab));
+        assert_eq!(shortcut("T", true, true, false), Some(Action::ReopenTab));
+        assert_eq!(shortcut("t", false, false, false), None);
+        assert_eq!(shortcut("t", false, true, true), None);
+        assert_eq!(shortcut("2", false, false, true), Some(Action::Space(1)));
+        assert_eq!(shortcut("c", false, true, false), None);
+        assert_eq!(shortcut(&tab, true, true, false), Some(Action::Along(-1)));
+        assert_eq!(shortcut(&tab, false, false, false), None);
+    }
+}
