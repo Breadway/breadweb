@@ -83,6 +83,8 @@ pub struct Passwords {
     filled: Cell<Option<Instant>>,
     clipboard: RefCell<Option<Child>>,
     clearing: Timer,
+    /// What waits for the vault to open, or for the panel to be given up.
+    unlock_hooks: RefCell<Option<(Box<dyn FnOnce()>, Box<dyn FnOnce()>)>>,
 }
 
 impl Passwords {
@@ -112,6 +114,7 @@ impl Passwords {
             filled: Cell::default(),
             clipboard: RefCell::default(),
             clearing: Timer::default(),
+            unlock_hooks: RefCell::default(),
         });
         let ui = window.global::<Vault>();
         ui.set_logins(all.rows.clone().into());
@@ -163,9 +166,37 @@ impl Passwords {
         self.load();
     }
 
+    fn fire_open(&self) {
+        if let Some((opened, _)) = self.unlock_hooks.borrow_mut().take() {
+            opened();
+        }
+    }
+
+    /// Open or unlock the vault, and then do something. If the panel goes
+    /// away without that, do the other thing.
+    pub fn unlock_for(
+        self: &Rc<Self>,
+        page: Option<Rc<Page>>,
+        opened: impl FnOnce() + 'static,
+        cancelled: impl FnOnce() + 'static,
+    ) {
+        if self.is_open() && self.ui(|ui| ui.get_state()) == Some("open".into()) {
+            opened();
+            return;
+        }
+        *self.unlock_hooks.borrow_mut() = Some((Box::new(opened), Box::new(cancelled)));
+        if !self.is_open() {
+            self.open(page);
+        }
+    }
+
     /// Close the panel, and forget what was in it.
     pub fn close(&self) {
         self.close_hints();
+        let hooks = self.unlock_hooks.borrow_mut().take();
+        if let Some((_, cancelled)) = hooks {
+            cancelled();
+        }
         if !self.is_open() {
             return;
         }
@@ -234,7 +265,10 @@ impl Passwords {
                     }
                 });
                 match text("state").as_str() {
-                    "open" => me.list(),
+                    "open" => {
+                        me.fire_open();
+                        me.list();
+                    }
                     state => me.state(state),
                 }
             }
@@ -441,6 +475,7 @@ impl Passwords {
             ui.set_password("".into());
             ui.set_code("".into());
         });
+        self.fire_open();
         self.list();
     }
 

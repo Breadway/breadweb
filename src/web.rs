@@ -7,7 +7,7 @@ use cef::{rc::Rc, *};
 
 use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
 
-use crate::fields::{self, Field, Used};
+use crate::fields::{self, Field, PasskeyMsg, Used};
 use crate::files::{self, Ask, Want};
 use crate::question::{self, Kind, Question, Typed};
 use crate::saves::{self, How, Save};
@@ -122,6 +122,15 @@ pub enum Event {
     Used(Used),
     /// The page copied or cut this text.
     Copied(String),
+    /// A passkey request, or its answer.
+    Passkey(PasskeyMsg),
+    /// Where the page's favicon is.
+    Icons(Vec<String>),
+    /// Something happened in the browser's debugging protocol.
+    DevtoolsEvent {
+        method: String,
+        params: serde_json::Value,
+    },
     /// It has something to ask, or no longer does.
     Asks,
     /// The page closed itself.
@@ -137,7 +146,7 @@ pub struct Page {
     /// What happened before anyone listened.
     untold: RefCell<Vec<Event>>,
     popup: bool,
-    number: u64,
+    pub number: u64,
     questions: RefCell<VecDeque<Question>>,
     /// Asked to close, which it may refuse.
     leaving: Cell<bool>,
@@ -151,6 +160,12 @@ pub struct Page {
     clicks: Cell<Clicks>,
     /// A page asked to copy, and is still waiting for the answer to that.
     copying: Cell<bool>,
+    /// Messages from Chromium's own debugging protocol, and their numbers.
+    devtools: RefCell<Option<Registration>>,
+    devtools_next: Cell<i32>,
+    devtools_waiting: RefCell<HashMap<i32, Box<dyn FnOnce(Result<serde_json::Value, String>)>>>,
+    /// The secret the passkey helper in the page expects with an answer.
+    passkey_token: RefCell<String>,
     shown: Cell<bool>,
     closing: Cell<bool>,
     /// Told to stop drawing, because the window cannot be seen.
@@ -192,6 +207,10 @@ impl Page {
             number,
             questions: RefCell::default(),
             copying: Cell::default(),
+            devtools: RefCell::default(),
+            devtools_next: Cell::new(1),
+            devtools_waiting: RefCell::default(),
+            passkey_token: RefCell::default(),
             leaving: Cell::default(),
             browser: RefCell::default(),
             size: Cell::new((1280, 800)),
@@ -462,28 +481,115 @@ impl Page {
     pub fn paste(&self) {
         let number = self.number;
         std::thread::spawn(move || {
-            let Some(text) = crate::clipboard::read() else {
+            let Some(clip) = crate::clipboard::read() else {
                 return;
             };
             let _ = slint::invoke_from_event_loop(move || {
                 let page = PAGES.with_borrow(|all| all.get(&number).and_then(|w| w.upgrade()));
                 if let Some(page) = page {
-                    page.insert(&text);
+                    match clip {
+                        crate::clipboard::Clip::Text(text) => page.insert(&text),
+                        crate::clipboard::Clip::Image { bytes, mime } => {
+                            page.insert_image(&bytes, mime)
+                        }
+                    }
                 }
             });
         });
     }
 
-    fn insert(&self, text: &str) {
-        let Some(frame) = self
-            .browser()
-            .and_then(|b| b.focused_frame().or_else(|| b.main_frame()))
-        else {
+    fn clipboard_api(self: &std::rc::Rc<Self>, payload: &str) {
+        let Ok(request) = serde_json::from_str::<serde_json::Value>(payload) else {
             return;
         };
+        let id = request["id"].as_str().unwrap_or_default().to_owned();
+        match request["op"].as_str().unwrap_or_default() {
+            "write" => {
+                let text = request["text"].as_str().unwrap_or_default();
+                crate::clipboard::write(text, self.window.upgrade().as_ref());
+                self.clip_reply(&id, true, "");
+            }
+            "write_image" => {
+                use base64::Engine;
+                let mime = request["mime"].as_str().unwrap_or_default().to_owned();
+                let encoded = request["encoded"].as_str().unwrap_or_default();
+                let ok = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .ok()
+                    .filter(|bytes| bytes.len() <= 32 * 1024 * 1024)
+                    .is_some_and(|bytes| crate::clipboard::write_image(&bytes, &mime));
+                self.clip_reply(&id, ok, "");
+            }
+            "read" => {
+                let number = self.number;
+                std::thread::spawn(move || {
+                    let text = match crate::clipboard::read() {
+                        Some(crate::clipboard::Clip::Text(text)) => text,
+                        _ => String::new(),
+                    };
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let page =
+                            PAGES.with_borrow(|all| all.get(&number).and_then(|w| w.upgrade()));
+                        if let Some(page) = page {
+                            page.clip_reply(&id, true, &text);
+                        }
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn clip_reply(&self, id: &str, ok: bool, text: &str) {
+        let id = serde_json::Value::from(id).to_string();
         let text = serde_json::Value::from(text).to_string();
-        let script = format!("window.__breadwebInsert && window.__breadwebInsert({text})");
-        frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+        let script =
+            format!("window.__breadwebClipReply && window.__breadwebClipReply({id}, {ok}, {text})");
+        if let Some(frame) = self.browser().and_then(|b| b.main_frame()) {
+            frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+        }
+    }
+
+    fn run_script(&self, script: &str) {
+        if let Some(frame) = self
+            .browser()
+            .and_then(|b| b.focused_frame().or_else(|| b.main_frame()))
+        {
+            frame.execute_java_script(Some(&script.into()), None, 0);
+        }
+    }
+
+    fn insert(self: &std::rc::Rc<Self>, text: &str) {
+        let number = self.number;
+        let text = text.to_owned();
+        // Chromium's own input path works in shadow roots and rich editors too.
+        self.devtools_call(
+            "Input.insertText",
+            serde_json::json!({ "text": text }),
+            move |reply| {
+                if reply.is_ok() {
+                    return;
+                }
+                let Some(page) =
+                    PAGES.with_borrow(|all| all.get(&number).and_then(|w| w.upgrade()))
+                else {
+                    return;
+                };
+                let quoted = serde_json::Value::from(text).to_string();
+                let script =
+                    format!("window.__breadwebInsert && window.__breadwebInsert({quoted})");
+                page.run_script(&script);
+            },
+        );
+    }
+
+    fn insert_image(&self, bytes: &[u8], mime: &str) {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let values = serde_json::json!([mime, encoded]).to_string();
+        let script =
+            format!("window.__breadwebPasteImage && window.__breadwebPasteImage(...{values})");
+        self.run_script(&script);
     }
 
     /// Where the page really is, whatever it says about itself.
@@ -554,6 +660,89 @@ impl Page {
     /// Whether it can go back, and forward.
     pub fn ways(&self) -> (bool, bool) {
         self.ways.get()
+    }
+
+    /// Ask Chromium's debugging protocol something, and hear the answer.
+    pub fn devtools_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        done: impl FnOnce(Result<serde_json::Value, String>) + 'static,
+    ) {
+        let Some(host) = self.host() else {
+            done(Err("the page is gone".into()));
+            return;
+        };
+        let id = self.devtools_next.replace(self.devtools_next.get() + 1);
+        // CEF may answer while sending, so listen first.
+        self.devtools_waiting
+            .borrow_mut()
+            .insert(id, Box::new(done));
+        if !crate::passkeys::send(&host, id, method, params) {
+            let waiting = self.devtools_waiting.borrow_mut().remove(&id);
+            if let Some(done) = waiting {
+                done(Err("the browser did not take the message".into()));
+            }
+        }
+    }
+
+    pub fn attach_devtools(&self, page: std::rc::Weak<Page>) {
+        let Some(host) = self.host() else { return };
+        let mut observer = crate::passkeys::Observer::new(page);
+        *self.devtools.borrow_mut() = host.add_dev_tools_message_observer(Some(&mut observer));
+        // Sites that offer a dark theme should use it.
+        self.devtools_call(
+            "Emulation.setEmulatedMedia",
+            serde_json::json!({
+                "features": [{ "name": "prefers-color-scheme", "value": "dark" }]
+            }),
+            |_| {},
+        );
+    }
+
+    pub fn devtools_message(&self, bytes: &[u8]) {
+        let Ok(message) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return;
+        };
+        if let Some(id) = message["id"].as_i64() {
+            let waiting = self.devtools_waiting.borrow_mut().remove(&(id as i32));
+            if let Some(done) = waiting {
+                let outcome = match message.get("error") {
+                    Some(error) => Err(error["message"]
+                        .as_str()
+                        .unwrap_or("the browser refused")
+                        .to_owned()),
+                    None => Ok(message["result"].clone()),
+                };
+                done(outcome);
+            }
+        } else if let Some(method) = message["method"].as_str() {
+            if method.starts_with("WebAuthn.") {
+                self.tell(Event::DevtoolsEvent {
+                    method: method.to_owned(),
+                    params: message["params"].clone(),
+                });
+            }
+        }
+    }
+
+    /// Tell the passkey helper in the page the user's choice.
+    pub fn passkey_reply(&self, message: serde_json::Value) {
+        let token = self.passkey_token.borrow().clone();
+        if token.is_empty() {
+            return;
+        }
+        let token = serde_json::Value::from(token).to_string();
+        let message = message.to_string();
+        let script =
+            format!("window.__breadwebPasskey && window.__breadwebPasskey({token}, {message})");
+        if let Some(frame) = self.browser().and_then(|b| b.main_frame()) {
+            frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+        }
+    }
+
+    pub fn set_passkey_token(&self, token: &str) {
+        *self.passkey_token.borrow_mut() = token.to_owned();
     }
 
     fn host(&self) -> Option<BrowserHost> {
@@ -713,10 +902,28 @@ wrap_client! {
             _source: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> i32 {
+            if let Some(icons) = message.as_deref().and_then(fields::icons) {
+                if frame.is_some_and(|f| f.is_main() != 0) {
+                    self.page.tell(Event::Icons(icons.urls));
+                }
+                return 1;
+            }
+            if let Some(passkey) = message.as_deref().and_then(fields::passkey) {
+                if frame.is_some_and(|f| f.is_main() != 0) {
+                    self.page.tell(Event::Passkey(passkey));
+                }
+                return 1;
+            }
             if let Some(clip) = message.as_deref().and_then(fields::clip) {
-                // Only a selection that breadweb asked for goes to the clipboard.
-                if self.page.copying.replace(false) && !clip.text.is_empty() {
-                    self.page.tell(Event::Copied(clip.text));
+                match clip.kind.as_str() {
+                    // Only a selection that breadweb asked for goes to the clipboard.
+                    "copy" | "cut" => {
+                        if self.page.copying.replace(false) && !clip.text.is_empty() {
+                            self.page.tell(Event::Copied(clip.text));
+                        }
+                    }
+                    "api" => self.page.clipboard_api(&clip.text),
+                    _ => {}
                 }
                 return 1;
             }
@@ -1602,6 +1809,7 @@ wrap_life_span_handler! {
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             *self.page.browser.borrow_mut() = browser.cloned();
+            self.page.attach_devtools(std::rc::Rc::downgrade(&self.page));
             if self.page.popup {
                 OPEN.set(OPEN.get() + 1);
             }

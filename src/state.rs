@@ -48,6 +48,18 @@ pub struct State {
     pub active: Id,
     /// Never used twice, because a space's logins are kept under its id.
     next: Id,
+    #[serde(default = "sidebar_width_default")]
+    pub sidebar_width: f32,
+    #[serde(default = "sidebar_open_default")]
+    pub sidebar_open: bool,
+}
+
+fn sidebar_width_default() -> f32 {
+    240.0
+}
+
+fn sidebar_open_default() -> bool {
+    true
 }
 
 impl Default for State {
@@ -56,6 +68,8 @@ impl Default for State {
             spaces: Vec::new(),
             active: 0,
             next: 1,
+            sidebar_width: sidebar_width_default(),
+            sidebar_open: sidebar_open_default(),
         };
         state.add_space("Personal", "globe", false);
         state
@@ -74,7 +88,7 @@ impl State {
         shown.unwrap_or(&self.spaces[0])
     }
 
-    fn space_mut(&mut self) -> &mut Space {
+    pub fn space_mut(&mut self) -> &mut Space {
         let shown = self.spaces.iter().position(|s| s.id == self.active);
         &mut self.spaces[shown.unwrap_or(0)]
     }

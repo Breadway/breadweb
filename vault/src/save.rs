@@ -215,3 +215,177 @@ mod tests {
         assert_ne!(*one, *generate());
     }
 }
+
+/// Encrypted passkeys for every login that has one, from the server.
+pub enum SyncedPasskeys {
+    Done(Vec<(String, Vec<Value>)>),
+    Unauthorized,
+}
+
+pub async fn fetch_passkeys(server: &str, token: &str) -> Result<SyncedPasskeys> {
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let res = client
+        .get(format!("{server}/sync"))
+        .bearer_auth(token)
+        .header("Bitwarden-Client-Name", "cli")
+        .header("Bitwarden-Client-Version", "2026.10.0")
+        .header("Device-Type", "8")
+        .send()
+        .await
+        .context("the server did not answer")?;
+    match res.status() {
+        StatusCode::OK => {}
+        StatusCode::UNAUTHORIZED => return Ok(SyncedPasskeys::Unauthorized),
+        status => bail!("the server did not sync ({status})"),
+    }
+    let body: Value = res.json().await?;
+    let mut list = Vec::new();
+    let mut ciphers = body["ciphers"].as_array().cloned().unwrap_or_default();
+    ciphers.append(&mut body["Ciphers"].as_array().cloned().unwrap_or_default());
+    for cipher in ciphers {
+        let Some(login) = find(&cipher, "login") else {
+            continue;
+        };
+        let Some(creds) = find(login, "fido2Credentials").and_then(Value::as_array) else {
+            continue;
+        };
+        if creds.is_empty() {
+            continue;
+        }
+        let Some(id) = find(&cipher, "id").and_then(Value::as_str) else {
+            continue;
+        };
+        list.push((id.to_owned(), creds.clone()));
+    }
+    Ok(SyncedPasskeys::Done(list))
+}
+
+fn find<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    value
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+impl Draft {
+    /// Adds an encrypted passkey to a login, or makes a login that is only
+    /// a passkey.
+    pub async fn send_passkey(
+        server: &str,
+        id: Option<&str>,
+        key_check: Option<&str>,
+        fido: &Value,
+        new_name: &str,
+        new_user: &str,
+        new_uri: &str,
+        token: &str,
+    ) -> Result<()> {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let all = format!("{server}/ciphers");
+        if let Some(id) = id {
+            let one = format!("{all}/{id}");
+            let mut now = ask(client.get(&one), token).await?;
+            ensure!(
+                now["key"].as_str() == key_check,
+                "it was changed somewhere else, so try again"
+            );
+            ensure!(now["login"].is_object(), "that is not a login");
+            let mut changed = Map::new();
+            for name in KEPT {
+                if let Some(value) = now.get_mut(name) {
+                    changed.insert(name.into(), value.take());
+                }
+            }
+            changed.insert("lastKnownRevisionDate".into(), now["revisionDate"].take());
+            let mut login = changed["login"].clone();
+            let Some(login) = login.as_object_mut() else {
+                bail!("that is not a login");
+            };
+            login.remove("uri");
+            let mut creds = login
+                .get("fido2Credentials")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            creds.push(fido.clone());
+            login.insert("fido2Credentials".into(), creds.into());
+            changed.insert("login".into(), login.clone().into());
+            ask(client.put(one).json(&Value::Object(changed)), token).await?;
+        } else {
+            let body = json!({
+                "type": 1,
+                "folderId": null,
+                "organizationId": null,
+                "name": new_name,
+                "notes": null,
+                "favorite": false,
+                "reprompt": 0,
+                "login": {
+                    "username": new_user,
+                    "password": null,
+                    "totp": null,
+                    "uris": [{ "uri": new_uri, "match": null }],
+                    "fido2Credentials": [fido],
+                },
+            });
+            ask(client.post(all).json(&body), token).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Draft {
+    pub async fn send_counter(
+        server: &str,
+        id: &str,
+        key_check: Option<&str>,
+        index: usize,
+        sealed: &str,
+        token: &str,
+    ) -> Result<()> {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let one = format!("{server}/ciphers/{id}");
+        let mut now = ask(client.get(&one), token).await?;
+        ensure!(
+            now["key"].as_str() == key_check,
+            "it was changed somewhere else, so try again"
+        );
+        let mut changed = Map::new();
+        for name in KEPT {
+            if let Some(value) = now.get_mut(name) {
+                changed.insert(name.into(), value.take());
+            }
+        }
+        changed.insert("lastKnownRevisionDate".into(), now["revisionDate"].take());
+        let Some(login) = changed.get_mut("login").and_then(Value::as_object_mut) else {
+            bail!("that is not a login");
+        };
+        let Some(creds) = login
+            .get_mut("fido2Credentials")
+            .and_then(Value::as_array_mut)
+        else {
+            bail!("that login has no passkey");
+        };
+        let Some(cred) = creds.get_mut(index).and_then(Value::as_object_mut) else {
+            bail!("that passkey is gone");
+        };
+        let key = cred
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("counter"))
+            .cloned()
+            .unwrap_or_else(|| "counter".into());
+        cred.insert(key, Value::String(sealed.to_owned()));
+        ask(client.put(one).json(&Value::Object(changed)), token).await?;
+        Ok(())
+    }
+}

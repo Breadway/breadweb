@@ -1,8 +1,9 @@
 //! The vault: what is on disk is encrypted, and the keys are only here.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine;
 use rbw::{
     api::TwoFactorProviderType,
     cipherstring::CipherString,
@@ -12,12 +13,101 @@ use rbw::{
     locked::{Keys, Password},
 };
 use serde::Serialize;
+use serde_json::{Value, json};
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{save::Draft, site};
 
 pub type Secret = Zeroizing<String>;
+
+fn b64url(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The bytes of a credential ID as Bitwarden stores it.
+pub fn credential_bytes(saved: &str) -> Option<Vec<u8>> {
+    let raw = saved.strip_prefix("b64.").and_then(|t| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(t)
+            .ok()
+    });
+    if raw.is_some() {
+        return raw;
+    }
+    let hex: String = saved.chars().filter(|c| *c != '-').collect();
+    (saved.len() == 36 && hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| {
+            (0..16)
+                .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+                .collect::<Option<Vec<u8>>>()
+        })
+        .flatten()
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+    value
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))?
+        .1
+        .as_str()
+}
+
+/// One passkey, with only what a list needs decrypted.
+#[derive(Clone, Serialize)]
+pub struct PasskeyInfo {
+    pub cipher_id: String,
+    pub index: usize,
+    pub name: String,
+    pub user: String,
+    pub rp_id: String,
+    pub user_name: String,
+    pub user_display_name: String,
+    pub credential_id: String,
+    pub discoverable: bool,
+}
+
+#[derive(Serialize)]
+pub struct PasskeySecret {
+    pub cipher_id: String,
+    pub rp_id: String,
+    pub credential_id: String,
+    pub private_key: Secret,
+    pub user_handle: String,
+    pub user_name: String,
+    pub user_display_name: String,
+    pub counter: u32,
+    pub discoverable: bool,
+}
+
+/// What the browser made for a new passkey.
+pub struct PasskeyFields {
+    pub credential_id: String,
+    pub private_key: String,
+    pub rp_id: String,
+    pub rp_name: String,
+    pub user_name: String,
+    pub user_display_name: String,
+    pub user_handle: String,
+    pub counter: u32,
+    pub discoverable: bool,
+}
+
+/// An encrypted passkey, ready for a login.
+pub struct PasskeyDraft {
+    pub server: String,
+    /// The login to add it to, or none for a new one.
+    pub id: Option<String>,
+    /// The login's own key, as the server has it.
+    pub key_check: Option<String>,
+    /// The encrypted passkey.
+    pub fido: Value,
+    /// For a new login: its encrypted name, username and address.
+    pub new_name: Option<String>,
+    pub new_user: String,
+    pub new_uri: String,
+}
 
 /// What may be shown in a list. It has nothing secret in it.
 #[derive(Clone, Serialize)]
@@ -47,6 +137,8 @@ pub struct Vault {
     config: Config,
     db: Option<Db>,
     open: Option<Open>,
+    /// Encrypted passkeys from the last raw sync, by login.
+    raw_passkeys: Option<HashMap<String, Vec<Value>>>,
 }
 
 pub enum LoggedIn {
@@ -205,6 +297,7 @@ impl Vault {
             config,
             db,
             open: None,
+            raw_passkeys: None,
         }
     }
 
@@ -223,6 +316,30 @@ impl Vault {
 
     pub fn lock(&mut self) {
         self.open = None;
+        self.raw_passkeys = None;
+    }
+
+    /// Where the API is, and the tokens to ask it.
+    pub fn api(&self) -> Result<(String, String, String)> {
+        let db = self.db.as_ref().context("log in first")?;
+        let access = db.access_token.clone().context("log in first")?;
+        let refresh = db.refresh_token.clone().unwrap_or_default();
+        Ok((self.config.base_url(), access, refresh))
+    }
+
+    pub fn access_token(&self) -> Result<String> {
+        self.db
+            .as_ref()
+            .and_then(|d| d.access_token.clone())
+            .context("log in first")
+    }
+
+    pub fn raw_passkeys_loaded(&self) -> bool {
+        self.raw_passkeys.is_some()
+    }
+
+    pub fn set_raw_passkeys(&mut self, list: Vec<(String, Vec<Value>)>) {
+        self.raw_passkeys = Some(list.into_iter().collect());
     }
 
     pub async fn login(
@@ -284,6 +401,7 @@ impl Vault {
         db.save(&self.config.server_name(), &email)?;
         self.open = Some(unlock_with(&db, &email, &password)?);
         self.db = Some(db);
+        self.raw_passkeys = None;
         Ok(LoggedIn::Yes)
     }
 
@@ -324,6 +442,8 @@ impl Vault {
         if let Some(open) = &mut self.open {
             open.learn(db);
         }
+        // The passkeys will be fetched again when they are needed.
+        self.raw_passkeys = None;
         Ok(())
     }
 
@@ -406,6 +526,221 @@ impl Vault {
             Some(known) if password(known).is_some_and(|p| *p == secret) => (false, None),
             Some(known) => (true, Some(known.login.clone())),
             None => (true, None),
+        })
+    }
+
+    /// Passkeys of logins that fit this relying party.
+    pub fn list_passkeys(&self, rp_id: &str) -> Result<Vec<PasskeyInfo>> {
+        let open = self.opened()?;
+        let db = self.db.as_ref().context("log in first")?;
+        let raw = self
+            .raw_passkeys
+            .as_ref()
+            .context("the passkeys are not loaded")?;
+        let wanted = rp_id.to_lowercase();
+        let mut found = Vec::new();
+        for (id, credentials) in raw {
+            let Some(entry) = db.entries.iter().find(|e| e.id == *id) else {
+                continue;
+            };
+            let Some(login) = open
+                .known
+                .iter()
+                .find(|k| k.login.id == *id)
+                .map(|k| &k.login)
+            else {
+                continue;
+            };
+            for (index, raw) in credentials.iter().enumerate() {
+                let read = |name: &str| -> Option<String> {
+                    let text = field(raw, name)?;
+                    open.read(entry, text).ok().map(|s| s.to_string())
+                };
+                let Some(rp) = read("rpId") else {
+                    continue;
+                };
+                if !rp.eq_ignore_ascii_case(&wanted) {
+                    continue;
+                }
+                let Some(saved) = read("credentialId") else {
+                    continue;
+                };
+                let Some(bytes) = credential_bytes(&saved) else {
+                    continue;
+                };
+                let user_name = read("userName").unwrap_or_default();
+                let user_display_name = read("userDisplayName").unwrap_or_default();
+                found.push(PasskeyInfo {
+                    cipher_id: id.clone(),
+                    index,
+                    name: login.name.clone(),
+                    user: if login.user.is_empty() {
+                        user_name.clone()
+                    } else {
+                        login.user.clone()
+                    },
+                    rp_id: rp,
+                    user_name,
+                    user_display_name,
+                    credential_id: b64url(&bytes),
+                    discoverable: read("discoverable").is_some_and(|d| d == "true"),
+                });
+            }
+        }
+        found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(found)
+    }
+
+    /// The secret parts of one passkey, to answer a page with.
+    pub fn passkey(&self, id: &str, index: usize, password: Option<&str>) -> Result<PasskeySecret> {
+        let (entry, _known, open) = self.entry(id, password)?;
+        let raw = self
+            .raw_passkeys
+            .as_ref()
+            .and_then(|all| all.get(id))
+            .and_then(|list| list.get(index))
+            .context("that passkey is gone")?;
+        let read = |name: &str| -> Result<Secret> {
+            let text = field(raw, name).with_context(|| format!("the passkey has no {name}"))?;
+            open.read(entry, text)
+        };
+        let algorithm = read("keyAlgorithm")?;
+        let curve = read("keyCurve")?;
+        ensure!(
+            algorithm.as_str() == "ECDSA" && curve.as_str() == "P-256",
+            "only P-256 passkeys can be used here"
+        );
+        let saved = read("credentialId")?;
+        let bytes = credential_bytes(&saved).context("its credential ID is not valid")?;
+        let key = read("keyValue")?;
+        ensure!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(key.as_bytes())
+                .is_ok(),
+            "its key is not valid"
+        );
+        let handle = read("userHandle").unwrap_or_default();
+        let counter = read("counter")
+            .ok()
+            .and_then(|c| c.parse::<u32>().ok())
+            .unwrap_or(0);
+        let user_name = read("userName").unwrap_or_default();
+        let user_display_name = read("userDisplayName").unwrap_or_default();
+        Ok(PasskeySecret {
+            cipher_id: id.to_owned(),
+            rp_id: read("rpId")?.to_string(),
+            credential_id: b64url(&bytes),
+            private_key: key,
+            user_handle: handle.to_string(),
+            user_name: user_name.to_string(),
+            user_display_name: user_display_name.to_string(),
+            counter,
+            discoverable: read("discoverable").is_ok_and(|d| d.as_str() == "true"),
+        })
+    }
+
+    /// The new sign count of a passkey, encrypted for its login.
+    pub fn passkey_counter(
+        &self,
+        id: &str,
+        index: usize,
+        counter: u32,
+        password: Option<&str>,
+    ) -> Result<(String, Option<String>, String)> {
+        let entry = self.entry(id, password)?.0;
+        let raw = self
+            .raw_passkeys
+            .as_ref()
+            .and_then(|all| all.get(id))
+            .and_then(|list| list.get(index))
+            .context("that passkey is gone")?;
+        let _ = raw;
+        let open = self.opened()?;
+        let (base, own) = open.keys(entry)?;
+        let keys = own.as_ref().unwrap_or(base);
+        let sealed =
+            CipherString::encrypt_symmetric(keys, counter.to_string().as_bytes())?.to_string();
+        Ok((self.config.base_url(), entry.key.clone(), sealed))
+    }
+
+    pub fn set_raw_counter(&mut self, id: &str, index: usize, sealed: &str) {
+        if let Some(raw) = self
+            .raw_passkeys
+            .as_mut()
+            .and_then(|all| all.get_mut(id))
+            .and_then(|list| list.get_mut(index))
+            .and_then(Value::as_object_mut)
+        {
+            if let Some(key) = raw
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case("counter"))
+                .cloned()
+            {
+                raw.insert(key, Value::String(sealed.to_owned()));
+            } else {
+                raw.insert("counter".into(), Value::String(sealed.to_owned()));
+            }
+        }
+    }
+
+    /// A new passkey, encrypted for the login it goes into.
+    pub fn passkey_draft(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        page: &Url,
+        made: &PasskeyFields,
+        password: Option<&str>,
+    ) -> Result<PasskeyDraft> {
+        ensure!(
+            matches!(page.scheme(), "http" | "https"),
+            "a passkey needs a web page"
+        );
+        let entry = id.map(|id| self.entry(id, password)).transpose()?;
+        let key_check = entry.as_ref().and_then(|(entry, ..)| entry.key.clone());
+        let open = self.opened()?;
+        let (base, own) = match &entry {
+            Some((entry, ..)) => {
+                let (keys, own) = open.keys(entry)?;
+                (keys, own)
+            }
+            None => (&open.own, None),
+        };
+        let keys = own.as_ref().unwrap_or(base);
+        let seal = |text: &str| -> Result<String> {
+            Ok(CipherString::encrypt_symmetric(keys, text.as_bytes())?.to_string())
+        };
+        let created = humantime::format_rfc3339_millis(SystemTime::now()).to_string();
+        let fido = json!({
+            "credentialId": seal(&format!("b64.{}", made.credential_id))?,
+            "keyType": seal("public-key")?,
+            "keyAlgorithm": seal("ECDSA")?,
+            "keyCurve": seal("P-256")?,
+            "keyValue": seal(&made.private_key)?,
+            "rpId": seal(&made.rp_id)?,
+            "userHandle": seal(&made.user_handle)?,
+            "userName": seal(&made.user_name)?,
+            "counter": seal(&made.counter.to_string())?,
+            "rpName": seal(&made.rp_name)?,
+            "userDisplayName": seal(&made.user_display_name)?,
+            "discoverable": seal(if made.discoverable { "true" } else { "false" })?,
+            "creationDate": created,
+        });
+        let host = page.host_str().unwrap_or_default();
+        let display = if name.trim().is_empty() {
+            host
+        } else {
+            name.trim()
+        };
+        let origin = page.origin().ascii_serialization();
+        Ok(PasskeyDraft {
+            server: self.config.base_url(),
+            id: id.map(str::to_owned),
+            key_check,
+            fido,
+            new_name: Some(seal(display)?),
+            new_user: seal(&made.user_name)?,
+            new_uri: seal(&origin)?,
         })
     }
 

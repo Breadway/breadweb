@@ -7,6 +7,8 @@ use zeroize::Zeroizing;
 pub const MESSAGE: &str = "breadweb.field";
 const USED: &str = "breadweb.used";
 const CLIP: &str = "breadweb.clip";
+const PASSKEY: &str = "breadweb.passkey";
+const ICONS: &str = "breadweb.icons";
 const LONGEST: usize = 1024;
 
 /// What a login form was sent with.
@@ -15,8 +17,60 @@ pub struct Used {
     pub secret: Zeroizing<String>,
 }
 
+/// Where the page's icon is.
+pub struct IconMsg {
+    pub urls: Vec<String>,
+}
+
+pub fn icons(message: &ProcessMessage) -> Option<IconMsg> {
+    if CefString::from(&message.name()).to_string() != ICONS {
+        return None;
+    }
+    let list = message.argument_list()?;
+    let value: serde_json::Value =
+        serde_json::from_str(&CefString::from(&list.string(1)).to_string()).ok()?;
+    Some(IconMsg {
+        urls: value["urls"]
+            .as_array()?
+            .iter()
+            .filter_map(|u| u.as_str().map(str::to_owned))
+            .collect(),
+    })
+}
+
+/// One message from the passkey helper in a page.
+pub struct PasskeyMsg {
+    pub event: String,
+    pub data: serde_json::Value,
+}
+
+pub fn passkey(message: &ProcessMessage) -> Option<PasskeyMsg> {
+    if CefString::from(&message.name()).to_string() != PASSKEY {
+        return None;
+    }
+    let list = message.argument_list()?;
+    let event = CefString::from(&list.string(0)).to_string();
+    let data = serde_json::from_str(&CefString::from(&list.string(1)).to_string()).ok()?;
+    Some(PasskeyMsg { event, data })
+}
+
+fn token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if let Ok(mut source) = std::fs::File::open("/dev/urandom") {
+        if source.read_exact(&mut bytes).is_ok() {
+            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{now:032x}")
+}
+
 /// A selection that the page copied or cut.
 pub struct Clip {
+    pub kind: String,
     pub text: String,
 }
 
@@ -25,9 +79,9 @@ pub fn clip(message: &ProcessMessage) -> Option<Clip> {
         return None;
     }
     let list = message.argument_list()?;
-    let text = list.string(1);
     Some(Clip {
-        text: CefString::from(&text).to_string(),
+        kind: CefString::from(&list.string(0)).to_string(),
+        text: CefString::from(&list.string(1)).to_string(),
     })
 }
 
@@ -56,6 +110,70 @@ wrap_v8_handler! {
         ) -> i32 {
             let frame = v8_context_get_current_context().and_then(|c| c.frame());
             let message = process_message_create(Some(&CLIP.into()));
+            let (Some(frame), Some(mut message), Some(arguments)) = (frame, message, arguments)
+            else {
+                return 1;
+            };
+            let Some(list) = message.argument_list() else {
+                return 1;
+            };
+            for (i, value) in arguments.iter().take(2).enumerate() {
+                if let Some(value) = value {
+                    list.set_string(i, Some(&CefString::from(&value.string_value())));
+                }
+            }
+            frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct IconsSend;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> i32 {
+            let frame = v8_context_get_current_context().and_then(|c| c.frame());
+            let message = process_message_create(Some(&ICONS.into()));
+            let (Some(frame), Some(mut message), Some(arguments)) = (frame, message, arguments)
+            else {
+                return 1;
+            };
+            let Some(list) = message.argument_list() else {
+                return 1;
+            };
+            for (i, value) in arguments.iter().take(2).enumerate() {
+                if let Some(value) = value {
+                    list.set_string(i, Some(&CefString::from(&value.string_value())));
+                }
+            }
+            frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct PasskeySend;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> i32 {
+            let frame = v8_context_get_current_context().and_then(|c| c.frame());
+            let message = process_message_create(Some(&PASSKEY.into()));
             let (Some(frame), Some(mut message), Some(arguments)) = (frame, message, arguments)
             else {
                 return 1;
@@ -201,6 +319,29 @@ wrap_render_process_handler! {
                 // `eval` here runs nothing, while this does. The script takes
                 // the function off the window again.
                 frame.execute_java_script(Some(&include_str!("used.js").into()), None, 0);
+            }
+            if let (Some(global), Some(mut send)) = (
+                context.global(),
+                v8_value_create_function(Some(&"send".into()), Some(&mut PasskeySend::new())),
+            ) {
+                global.set_value_bykey(
+                    Some(&"breadwebPasskey".into()),
+                    Some(&mut send),
+                    V8Propertyattribute::default(),
+                );
+                let script = include_str!("webauthn.js").replace("__BREADWEB_TOKEN__", &token());
+                frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+            }
+            if let (Some(global), Some(mut send)) = (
+                context.global(),
+                v8_value_create_function(Some(&"send".into()), Some(&mut IconsSend::new())),
+            ) {
+                global.set_value_bykey(
+                    Some(&"breadwebIcons".into()),
+                    Some(&mut send),
+                    V8Propertyattribute::default(),
+                );
+                frame.execute_java_script(Some(&include_str!("icons.js").into()), None, 0);
             }
         }
 

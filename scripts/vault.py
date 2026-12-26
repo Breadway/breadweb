@@ -376,6 +376,73 @@ def main():
     filled = vault.ask("fill", id=mill["id"], page="https://mill.com")
     check("and can be filled", filled == {"user": "miller", "password": "s3cret-new"}, filled)
 
+    def url64(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    made = dict(
+        credential_id=url64(bytes(range(1, 17))),
+        private_key=url64(bytes(range(32))),
+        user_handle=url64(b"baker-handle"),
+    )
+    passkey = dict(
+        id=ids["Bakery"],
+        name="Bakery",
+        page="https://accounts.bakery.com/login",
+        rp_id="bakery.com",
+        rp_name="Bakery",
+        user_name="baker@bakery.com",
+        user_display_name="Baker",
+        user_handle=made["user_handle"],
+        credential_id=made["credential_id"],
+        private_key=made["private_key"],
+        sign_count=0,
+        discoverable=True,
+    )
+    check("saving a passkey on a login", vault.ask("passkey_save", **passkey) == {})
+    listed = vault.ask("passkey_list", rp_id="bakery.com")
+    found = listed["passkeys"]
+    check(
+        "it is listed for its site",
+        len(found) == 1
+        and found[0]["name"] == "Bakery"
+        and found[0]["credential_id"] == made["credential_id"]
+        and found[0]["discoverable"],
+        found,
+    )
+    check("and not for another", vault.ask("passkey_list", rp_id="example.com")["passkeys"] == [])
+    secret = vault.ask("passkey_get", id=ids["Bakery"], index=found[0]["index"])
+    check(
+        "its secret is only given on use",
+        secret["private_key"] == made["private_key"]
+        and secret["user_handle"] == made["user_handle"]
+        and secret["rp_id"] == "bakery.com",
+        secret,
+    )
+    raw = account.get(f"/api/ciphers/{ids['Bakery']}")
+    creds = raw["login"]["fido2Credentials"]
+    check("on the server the passkey is encrypted", len(creds) == 1 and "private" not in str(creds), list(creds[0])[:3])
+    made2 = dict(
+        id=None,
+        name="Example",
+        page="https://passkey.example/signup",
+        rp_id="passkey.example",
+        rp_name="Example",
+        user_name="someone@example.com",
+        user_display_name="Some One",
+        user_handle=url64(b"handle-two"),
+        credential_id=url64(bytes(range(17, 33))),
+        private_key=url64(bytes(range(32, 64))),
+        sign_count=0,
+        discoverable=False,
+    )
+    check("a new login can be just a passkey", vault.ask("passkey_save", **made2) == {})
+    found = vault.ask("passkey_list", rp_id="passkey.example")["passkeys"]
+    check("which is listed too", len(found) == 1 and found[0]["user_name"] == "someone@example.com", found)
+    change = dict(id=ids["Bakery"], name="Bakery", user="baker", secret=None)
+    vault.ask("save", **change)
+    after = vault.ask("passkey_list", rp_id="bakery.com")["passkeys"]
+    check("changing the login keeps the passkey", len(after) == 1, after)
+
     # What rbw does not know about has to stay.
     seen = account.get(f"/api/ciphers/{ids['Guarded']}")
     passkey = {n: seal("x", account.keys) for n in (

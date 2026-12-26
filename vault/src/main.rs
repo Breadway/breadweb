@@ -25,7 +25,7 @@ use tokio::{
 use url::Url;
 use zeroize::Zeroizing;
 
-use vault::{LoggedIn, Secret, Vault};
+use vault::{LoggedIn, PasskeyFields, Secret, Vault};
 
 const LONGEST_LINE: u64 = 64 * 1024;
 /// What breadlock tells breadd once the screen is locked.
@@ -69,6 +69,35 @@ enum Request {
         user: String,
         secret: Secret,
     },
+    PasskeyList {
+        rp_id: String,
+    },
+    PasskeyGet {
+        id: String,
+        index: usize,
+        password: Option<Secret>,
+    },
+    PasskeyCounter {
+        id: String,
+        index: usize,
+        counter: u32,
+        password: Option<Secret>,
+    },
+    PasskeySave {
+        id: Option<String>,
+        name: String,
+        page: Url,
+        rp_id: String,
+        rp_name: String,
+        user_name: String,
+        user_display_name: String,
+        user_handle: String,
+        credential_id: String,
+        private_key: Secret,
+        sign_count: u32,
+        discoverable: bool,
+        password: Option<Secret>,
+    },
     /// Without an id, it is a new login.
     Save {
         id: Option<String>,
@@ -94,11 +123,138 @@ async fn sync(all: &Shared) -> Result<()> {
     all.vault.lock().await.take(&tokens, fresh)
 }
 
+async fn refresh_passkeys(all: &Shared) -> Result<()> {
+    let (server, access, refresh) = all.vault.lock().await.api()?;
+    let list = match save::fetch_passkeys(&server, &access).await? {
+        save::SyncedPasskeys::Done(list) => list,
+        save::SyncedPasskeys::Unauthorized => {
+            // The short-lived token may have run out; a sync gets a new one.
+            let tokens = (access, refresh);
+            let fresh = vault::ask(&tokens.0, &tokens.1).await?;
+            all.vault.lock().await.take(&tokens, fresh)?;
+            let access = all.vault.lock().await.access_token()?;
+            match save::fetch_passkeys(&server, &access).await? {
+                save::SyncedPasskeys::Done(list) => list,
+                save::SyncedPasskeys::Unauthorized => {
+                    anyhow::bail!("the server refused the login, so log in again")
+                }
+            }
+        }
+    };
+    all.vault.lock().await.set_raw_passkeys(list);
+    Ok(())
+}
+
 async fn answer(all: &Shared, request: Request) -> Result<Value> {
     // Being looked at is not being used.
     if !matches!(request, Request::Status | Request::Sync) {
         *all.used.lock().await = Instant::now();
     }
+    let request = match request {
+        Request::PasskeyList { rp_id } => {
+            let loaded = all.vault.lock().await.raw_passkeys_loaded();
+            if !loaded && let Err(error) = refresh_passkeys(all).await {
+                let still = all.vault.lock().await.raw_passkeys_loaded();
+                if !still {
+                    return Err(error.context("the passkeys could not be loaded"));
+                }
+            }
+            let vault = all.vault.lock().await;
+            return Ok(json!({ "passkeys": vault.list_passkeys(&rp_id)? }));
+        }
+        Request::PasskeyGet {
+            id,
+            index,
+            password,
+        } => {
+            let vault = all.vault.lock().await;
+            let password = password.as_ref().map(|p| p.as_str());
+            let secret = tokio::task::block_in_place(|| vault.passkey(&id, index, password))?;
+            return Ok(json!(secret));
+        }
+        Request::PasskeyCounter {
+            id,
+            index,
+            counter,
+            password,
+        } => {
+            let (server, key_check, sealed, tokens) = {
+                let vault = all.vault.lock().await;
+                let password = password.as_ref().map(|p| p.as_str());
+                let (server, key_check, sealed) = tokio::task::block_in_place(|| {
+                    vault.passkey_counter(&id, index, counter, password)
+                })?;
+                (
+                    server,
+                    key_check,
+                    sealed,
+                    vault.tokens().context("log in first")?,
+                )
+            };
+            save::Draft::send_counter(
+                &server,
+                &id,
+                key_check.as_deref(),
+                index,
+                &sealed,
+                &tokens.0,
+            )
+            .await?;
+            all.vault.lock().await.set_raw_counter(&id, index, &sealed);
+            return Ok(json!({}));
+        }
+        Request::PasskeySave {
+            id,
+            name,
+            page,
+            rp_id,
+            rp_name,
+            user_name,
+            user_display_name,
+            user_handle,
+            credential_id,
+            private_key,
+            sign_count,
+            discoverable,
+            password,
+        } => {
+            sync(all).await.context("the server did not answer")?;
+            let (draft, tokens) = {
+                let vault = all.vault.lock().await;
+                let made = PasskeyFields {
+                    credential_id,
+                    private_key: private_key.to_string(),
+                    rp_id,
+                    rp_name,
+                    user_name,
+                    user_display_name,
+                    user_handle,
+                    counter: sign_count,
+                    discoverable,
+                };
+                let password = password.as_ref().map(|p| p.as_str());
+                let draft = tokio::task::block_in_place(|| {
+                    vault.passkey_draft(id.as_deref(), &name, &page, &made, password)
+                })?;
+                (draft, vault.tokens().context("log in first")?)
+            };
+            save::Draft::send_passkey(
+                &draft.server,
+                draft.id.as_deref(),
+                draft.key_check.as_deref(),
+                &draft.fido,
+                draft.new_name.as_deref().unwrap_or_default(),
+                &draft.new_user,
+                &draft.new_uri,
+                &tokens.0,
+            )
+            .await?;
+            // Saved; getting in step is a bonus.
+            let _ = sync(all).await;
+            return Ok(json!({}));
+        }
+        other => other,
+    };
     let text = |s: &Option<Secret>| s.as_ref().map(|s| s.to_string()).map(Zeroizing::new);
     let mut vault = match request {
         Request::Sync => {
@@ -183,7 +339,13 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
             let secret = tokio::task::block_in_place(|| vault.copy(&id, &part, password))?;
             json!({ "text": *secret })
         }
-        Request::Sync | Request::Save { .. } | Request::Generate => {
+        Request::Sync
+        | Request::Save { .. }
+        | Request::Generate
+        | Request::PasskeyList { .. }
+        | Request::PasskeyGet { .. }
+        | Request::PasskeyCounter { .. }
+        | Request::PasskeySave { .. } => {
             unreachable!("answered above")
         }
     })

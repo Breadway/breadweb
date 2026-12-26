@@ -6,37 +6,98 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// What another program put there. Empty or missing is nothing to paste.
-pub fn read() -> Option<String> {
+/// What another program put there.
+pub enum Clip {
+    Text(String),
+    Image { bytes: Vec<u8>, mime: &'static str },
+}
+
+const TEXT_TYPES: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "TEXT",
+    "STRING",
+];
+const IMAGE_TYPES: [&str; 5] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+];
+/// Nothing bigger is pasted, so a huge file cannot stall the window.
+const MOST: usize = 32 * 1024 * 1024;
+
+fn wl(args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("timeout")
-        .args(["1", "wl-paste", "--no-newline"])
+        .arg("2")
+        .arg("wl-paste")
+        .args(args)
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(out.stdout).ok()?;
-    (!text.is_empty()).then_some(text)
+    out.status.success().then_some(out.stdout)
 }
 
-/// Put text there for every program, and let it go when another takes over.
-/// Falls back to the window's own clipboard if wl-copy is not there.
-pub fn write(text: &str, window: Option<&crate::MainWindow>) -> bool {
+/// What the clipboard holds, if it is text or a picture.
+pub fn read() -> Option<Clip> {
+    let types = wl(&["--list-types"])?;
+    let types = String::from_utf8_lossy(&types);
+    let offered: Vec<&str> = types.lines().map(str::trim).collect();
+    for wanted in TEXT_TYPES {
+        if offered.contains(&wanted)
+            && let Some(bytes) = wl(&["--no-newline", "--type", wanted])
+            && !bytes.is_empty()
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            return Some(Clip::Text(text));
+        }
+    }
+    for wanted in IMAGE_TYPES {
+        if offered.contains(&wanted)
+            && let Some(bytes) = wl(&["--no-newline", "--type", wanted])
+            && !bytes.is_empty()
+            && bytes.len() <= MOST
+        {
+            return Some(Clip::Image {
+                bytes,
+                mime: wanted,
+            });
+        }
+    }
+    // A few compositors do not list types.
+    let bytes = wl(&["--no-newline"])?;
+    (!bytes.is_empty())
+        .then(|| String::from_utf8(bytes).ok())
+        .flatten()
+        .map(Clip::Text)
+}
+
+fn put(bytes: &[u8], mime: &str) -> bool {
     let started = Command::new("wl-copy")
-        .args(["--type", "text/plain;charset=utf-8"])
+        .args(["--type", mime])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
     if let Ok(mut child) = started {
         if let Some(mut input) = child.stdin.take() {
-            let _ = input.write_all(text.as_bytes());
+            let _ = input.write_all(bytes);
         }
         // It forks into the background, and exits when it has the text.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
+        return true;
+    }
+    false
+}
+
+/// Put text there for every program, and let it go when another takes over.
+/// Falls back to the window's own clipboard if wl-copy is not there.
+pub fn write(text: &str, window: Option<&crate::MainWindow>) -> bool {
+    if put(text.as_bytes(), "text/plain;charset=utf-8") {
         return true;
     }
     if let Some(window) = window {
@@ -46,15 +107,10 @@ pub fn write(text: &str, window: Option<&crate::MainWindow>) -> bool {
     false
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nothing_to_paste_is_none() {
-        // Without a Wayland display there is no clipboard to ask.
-        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            assert_eq!(read(), None);
-        }
+/// Put a picture there, such as one a page's copy button made.
+pub fn write_image(bytes: &[u8], mime: &str) -> bool {
+    if !mime.starts_with("image/") {
+        return false;
     }
+    put(bytes, mime)
 }

@@ -109,7 +109,11 @@ pub fn target(text: &str) -> Option<(String, bool)> {
     if let Some(url) = address(text) {
         return Some((url, false));
     }
-    let query: String = text
+    Some((search_url(&text), true))
+}
+
+fn query_part(text: &str) -> String {
+    text.trim()
         .bytes()
         .map(|b| match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -117,8 +121,43 @@ pub fn target(text: &str) -> Option<(String, bool)> {
             }
             b => format!("%{b:02X}"),
         })
-        .collect();
-    Some((format!("https://www.google.com/search?q={query}"), true))
+        .collect()
+}
+
+/// The search page for a query.
+pub fn search_url(query: &str) -> String {
+    format!("https://www.google.com/search?q={}", query_part(query))
+}
+
+/// The query searched for, if this is a Google search address.
+pub fn searched(url: &str) -> Option<String> {
+    let (host, rest) = url.split_once("://")?.1.split_once('/')?;
+    if !matches!(host, "www.google.com" | "google.com") {
+        return None;
+    }
+    let (_, query) = rest.split_once('?')?;
+    let raw = query.split('&').find_map(|part| part.strip_prefix("q="))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok().filter(|s| !s.trim().is_empty())
 }
 
 /// An address without the parts that nobody reads.
@@ -148,6 +187,18 @@ mod tests {
         ] {
             assert_eq!(target(typed), Some((url.into(), false)), "{typed}");
         }
+    }
+
+    #[test]
+    fn a_search_can_be_read_back() {
+        let url = search_url("bread & butter 1.5");
+        assert_eq!(
+            url,
+            "https://www.google.com/search?q=bread%20%26%20butter%201.5"
+        );
+        assert_eq!(searched(&url).as_deref(), Some("bread & butter 1.5"));
+        assert_eq!(searched("https://example.com/?q=x"), None);
+        assert_eq!(searched("https://example.com/"), None);
     }
 
     #[test]

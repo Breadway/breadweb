@@ -2,12 +2,17 @@ mod clipboard;
 mod fields;
 mod files;
 mod gpu;
+mod history;
+mod icons;
 mod keys;
+mod passkey;
+mod passkeys;
 mod passwords;
 mod question;
 mod saves;
 mod shell;
 mod state;
+mod suggest;
 mod theme;
 mod vault;
 mod web;
@@ -34,7 +39,8 @@ mod ui {
     slint::include_modules!();
 }
 pub use ui::{
-    Hit, Icons, LoginItem, MainWindow, MenuItem, SaveItem, SpaceItem, TabItem, Theme, Vault,
+    Hit, Icons, LoginItem, MainWindow, MenuItem, Passkey, SaveItem, SpaceItem, TabItem, Theme,
+    Vault,
 };
 
 /// CEF may have work that it does not ask for, so it is never left for longer.
@@ -94,6 +100,8 @@ wrap_app! {
                 line.append_switch(Some(&"no-startup-window".into()));
                 // Chromium's own prompt cannot be seen, so the page asks.
                 line.append_switch(Some(&"disable-chrome-login-prompt".into()));
+                // Pages and their form controls follow the dark window.
+                line.append_switch(Some(&"force-dark-mode".into()));
                 // It cancels the file chooser when the page gets narrow, which the
                 // chooser itself causes when windows are tiled. It is there for
                 // tiny popup windows, and here those are tabs.

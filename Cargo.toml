@@ -13,6 +13,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico", "gif", "webp"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 zeroize = "1"
 # The version that wgpu uses.
 ash = "0.38"
