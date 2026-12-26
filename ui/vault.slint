@@ -8,11 +8,19 @@ export struct LoginItem {
     // It is for the page that is shown.
     here: bool,
     has-code: bool,
+    // login, card, identity, note or ssh.
+    kind: string,
+}
+
+export struct PartItem {
+    label: string,
+    value: string,
+    secret: bool,
 }
 
 export global Vault {
     in-out property <bool> open;
-    // wait, new, code, locked, guarded, open, edit or broken.
+    // wait, new, code, locked, guarded, open, view, edit or broken.
     in-out property <string> state;
     in-out property <string> error;
     in-out property <bool> busy;
@@ -27,6 +35,18 @@ export global Vault {
     in-out property <string> search;
     in property <[LoginItem]> logins;
     in-out property <int> hit;
+
+    in property <string> view-name;
+    in property <[PartItem]> parts;
+    in-out property <int> part;
+    // Deleting takes a second press.
+    in-out property <bool> armed;
+    in property <string> style;
+    callback viewed(index: int);
+    callback part-chosen(index: int);
+    callback deleted();
+    callback back();
+    callback style-changed();
 
     in-out property <bool> edit-new;
     in-out property <string> edit-name;
@@ -157,7 +177,7 @@ export component VaultPanel inherits Rectangle {
     Rectangle {
         y: parent.height * 18% - (1 - root.amount) * 16px;
         transform-scale: 0.95 + root.amount * 0.05;
-        width: min(Vault.state == "open" ? 560px : 400px, parent.width - 48px);
+        width: min(Vault.state == "open" || Vault.state == "view" ? 560px : 400px, parent.width - 48px);
         height: body.preferred-height;
         animate width, height { duration: Theme.fade; easing: ease-out; }
         border-radius: Theme.radius-panel;
@@ -178,12 +198,14 @@ export component VaultPanel inherits Rectangle {
                 spacing: Theme.space-base;
                 VerticalLayout { alignment: center; Glyph { name: "shield"; tint: Theme.accent; size: 18px; } }
                 Words {
+                    overflow: elide;
                     horizontal-stretch: 1;
                     font-size: Theme.text-heading;
                     text: Vault.state == "new" ? "Log in to Bitwarden"
                         : Vault.state == "code" ? "One more step"
                         : Vault.state == "edit" ? (Vault.edit-new ? "New login" : "Edit login")
-                        : Vault.state == "guarded" ? "This login is protected"
+                        : Vault.state == "view" ? Vault.view-name
+                        : Vault.state == "guarded" ? "This item is protected"
                         : Vault.state == "locked" ? "Unlock your passwords" : "Passwords";
                 }
             }
@@ -217,6 +239,10 @@ export component VaultPanel inherits Rectangle {
                     Field { horizontal-stretch: 1; hint: Vault.edit-new ? "Password" : "New password, or leave it empty"; text <=> Vault.edit-secret; }
                     Button { text: "Generate"; clicked => { Vault.generate(); } }
                 }
+                HorizontalLayout {
+                    Words { horizontal-stretch: 1; text: "New passwords are made of"; color: Theme.mute; font-size: Theme.text-note; }
+                    Button { text: Vault.style; clicked => { Vault.style-changed(); } }
+                }
             }
             if Vault.state == "locked" || Vault.state == "guarded": VerticalLayout {
                 property <int> turn: Vault.turn;
@@ -227,6 +253,39 @@ export component VaultPanel inherits Rectangle {
                 master := Field { hint: "Master password"; secret: true; text <=> Vault.password; }
             }
 
+            if Vault.state == "view": VerticalLayout {
+                spacing: Theme.space-base;
+                FocusScope { height: 0px; init => { self.focus(); } }
+                Flickable {
+                    height: min(420px, parts.preferred-height);
+                    content-height: parts.preferred-height;
+                    parts := VerticalLayout {
+                        alignment: start;
+                        spacing: 2px;
+                        for part[i] in Vault.parts: Rectangle {
+                            height: 50px;
+                            border-radius: Theme.radius-row;
+                            background: i == Vault.part ? Theme.raise2 : on.has-hover ? Theme.raise : transparent;
+                            accessible-role: button;
+                            accessible-label: "Copy " + part.label;
+                            accessible-action-default => { Vault.part-chosen(i); }
+                            on := TouchArea { mouse-cursor: pointer; clicked => { Vault.part-chosen(i); } }
+                            Words { x: 14px; y: 7px; width: parent.width - 28px; text: part.label; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
+                            Words { x: 14px; y: 25px; width: parent.width - 28px; text: part.secret ? "••••••••" : part.value; overflow: elide; }
+                        }
+                    }
+                }
+                if Vault.parts.length == 0: Words { height: 40px; text: "There is nothing in it"; color: Theme.mute; horizontal-alignment: center; }
+                HorizontalLayout {
+                    spacing: Theme.space-wider;
+                    Hint { keys: "Enter"; does: "copy"; }
+                    Hint { keys: "Esc"; does: "back"; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: Vault.armed ? "Press again to delete" : "Delete"; alarm: Vault.armed; clicked => { Vault.deleted(); } }
+                    Button { text: "Back"; clicked => { Vault.back(); } }
+                }
+            }
+
             if Vault.state == "open": VerticalLayout {
                 property <int> turn: Vault.turn;
                 spacing: Theme.space-base;
@@ -235,11 +294,11 @@ export component VaultPanel inherits Rectangle {
                 search := Field {
                     height: Theme.size-field;
                     font-size: Theme.text-input;
-                    hint: "Search your logins";
+                    hint: "Search your vault";
                     text <=> Vault.search;
                     edited(text) => { Vault.edited(text); }
                 }
-                if Vault.logins.length == 0: Words { height: 40px; text: "No logins found"; color: Theme.mute; horizontal-alignment: center; }
+                if Vault.logins.length == 0: Words { height: 40px; text: "Nothing found"; color: Theme.mute; horizontal-alignment: center; }
                 VerticalLayout {
                     spacing: 2px;
                     for login[i] in Vault.logins: Rectangle {
@@ -253,7 +312,7 @@ export component VaultPanel inherits Rectangle {
                             mouse-cursor: pointer;
                             clicked => { Vault.chosen(i); }
                         }
-                        Glyph { x: 14px; name: login.here ? "shield" : "globe"; tint: login.here ? Theme.accent : Theme.mute; }
+                        Glyph { x: 14px; name: login.here ? "shield" : login.kind == "card" ? "card" : login.kind == "identity" ? "person" : login.kind == "note" ? "note" : login.kind == "ssh" ? "term" : "globe"; tint: login.here ? Theme.accent : Theme.mute; }
                         Words { x: 44px; y: 7px; width: parent.width - 230px; text: login.name; overflow: elide; }
                         Words { x: 44px; y: 27px; width: parent.width - 230px; text: login.user; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
                         Words {
@@ -269,7 +328,8 @@ export component VaultPanel inherits Rectangle {
                 }
                 HorizontalLayout {
                     spacing: Theme.space-wider;
-                    Hint { keys: "Enter"; does: "fill"; }
+                    Hint { keys: "Enter"; does: Vault.hit >= 0 && Vault.hit < Vault.logins.length && Vault.logins[Vault.hit].kind != "login" ? "view" : "fill"; }
+                    Hint { keys: "Ctrl+I"; does: "view"; }
                     Hint { keys: "Ctrl+P"; does: "password"; }
                     Hint { keys: "Ctrl+U"; does: "name"; }
                     if Vault.hit >= 0 && Vault.hit < Vault.logins.length && Vault.logins[Vault.hit].has-code: Hint { keys: "Ctrl+O"; does: "code"; }
@@ -282,7 +342,7 @@ export component VaultPanel inherits Rectangle {
 
             if Vault.error != "": Words { text: Vault.error; color: Theme.red; wrap: word-wrap; }
 
-            if Vault.state != "open" && Vault.state != "wait" && Vault.state != "broken": HorizontalLayout {
+            if Vault.state != "open" && Vault.state != "view" && Vault.state != "wait" && Vault.state != "broken": HorizontalLayout {
                 spacing: Theme.space-base;
                 if Vault.state == "locked": Button { text: "Log out"; clicked => { Vault.logout(); } }
                 Rectangle { horizontal-stretch: 1; }

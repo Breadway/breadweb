@@ -63,7 +63,20 @@ enum Request {
         part: String,
         password: Option<Secret>,
     },
-    Generate,
+    View {
+        id: String,
+        password: Option<Secret>,
+    },
+    /// Puts it in the trash.
+    Delete {
+        id: String,
+        password: Option<Secret>,
+    },
+    Generate {
+        #[serde(default)]
+        style: save::Style,
+        length: Option<usize>,
+    },
     Check {
         page: Url,
         user: String,
@@ -285,7 +298,25 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
             let _ = sync(all).await;
             return Ok(json!({}));
         }
-        Request::Generate => return Ok(json!({ "text": *save::generate() })),
+        Request::Generate { style, length } => {
+            return Ok(json!({ "text": *save::generate(style, length) }));
+        }
+        Request::Delete { id, password } => {
+            let (place, tokens) = {
+                let vault = all.vault.lock().await;
+                let password = password.as_ref().map(|p| p.as_str());
+                let place = tokio::task::block_in_place(|| vault.place(&id, password))?;
+                (place, vault.tokens().context("log in first")?)
+            };
+            // A sync gets a new token if this one has run out.
+            if save::trash(&place, &tokens.0).await.is_err() {
+                sync(all).await.context("the server did not answer")?;
+                let tokens = all.vault.lock().await.tokens().context("log in first")?;
+                save::trash(&place, &tokens.0).await?;
+            }
+            let _ = sync(all).await;
+            return Ok(json!({}));
+        }
         _ => all.vault.lock().await,
     };
     Ok(match request {
@@ -333,6 +364,12 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
             let (user, secret) = tokio::task::block_in_place(|| vault.fill(&id, &page, password))?;
             json!({ "user": *user, "password": *secret })
         }
+        Request::View { id, password } => {
+            let password = text(&password);
+            let password = password.as_ref().map(|p| p.as_str());
+            let parts = tokio::task::block_in_place(|| vault.view(&id, password))?;
+            json!({ "parts": parts })
+        }
         Request::Copy { id, part, password } => {
             let password = text(&password);
             let password = password.as_ref().map(|p| p.as_str());
@@ -341,7 +378,8 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
         }
         Request::Sync
         | Request::Save { .. }
-        | Request::Generate
+        | Request::Generate { .. }
+        | Request::Delete { .. }
         | Request::PasskeyList { .. }
         | Request::PasskeyGet { .. }
         | Request::PasskeyCounter { .. }

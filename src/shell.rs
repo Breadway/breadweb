@@ -54,6 +54,7 @@ enum TabAction {
     Unload,
     UnloadOthers,
     MuteSite,
+    AdsHere,
     Close,
     CloseOthers,
 }
@@ -834,6 +835,7 @@ impl Shell {
             TabAction::Duplicate,
             TabAction::Copy(url.clone()),
             TabAction::MuteSite,
+            TabAction::AdsHere,
             TabAction::Unload,
             TabAction::UnloadOthers,
             TabAction::Close,
@@ -869,6 +871,16 @@ impl Shell {
                 label: if muted { "Unmute tab" } else { "Mute tab" }.into(),
                 enabled: has_url,
                 apart: true,
+            },
+            MenuItem {
+                label: if crate::adblock::active(&url) {
+                    "Allow ads on this site"
+                } else {
+                    "Block ads on this site"
+                }
+                .into(),
+                enabled: crate::adblock::enabled() && web::origin(&url).is_some(),
+                apart: false,
             },
             MenuItem {
                 label: "Unload tab".into(),
@@ -989,6 +1001,7 @@ impl Shell {
                 }
                 self.show_tab(id);
             }
+            TabAction::AdsHere => self.toggle_ads(id),
             TabAction::MuteSite => {
                 let muted = {
                     let mut state = self.state.borrow_mut();
@@ -1523,6 +1536,12 @@ impl Shell {
             Action::History => self.open_library("history"),
             Action::Bookmarks => self.open_library("bookmarks"),
             Action::BookmarkPage => self.toggle_bookmark(),
+            Action::AdsHere => {
+                let shown = self.state.borrow().space().active;
+                if let Some(id) = shown {
+                    self.toggle_ads(id);
+                }
+            }
             Action::PrivateSpace => {
                 self.state.borrow_mut().show_private();
                 self.show();
@@ -2202,7 +2221,7 @@ impl Shell {
                 switch(
                     "ads",
                     "Block ads and trackers",
-                    "Reload open pages after changing this",
+                    "Ctrl+Shift+B allows them on one site",
                     settings.block_ads,
                 ),
                 switch(
@@ -2334,6 +2353,28 @@ impl Shell {
         }
         self.apply_settings();
         self.draw_settings();
+    }
+
+    /// Allow or block ads on the site of this tab.
+    fn toggle_ads(self: &Rc<Self>, id: Id) {
+        let url = self.state.borrow().tab(id).map(|t| t.url.clone());
+        let site = crate::adblock::host(&url.unwrap_or_default()).to_owned();
+        if site.is_empty() || !crate::adblock::enabled() {
+            return;
+        }
+        {
+            let mut settings = self.settings.borrow_mut();
+            if settings.ads_allowed.contains(&site) {
+                settings.ads_allowed.retain(|s| *s != site);
+            } else {
+                settings.ads_allowed.push(site);
+            }
+            settings.save();
+        }
+        self.apply_settings();
+        // A page's process learns this only when it starts.
+        self.unload_page(id);
+        self.show();
     }
 
     fn choose_downloads(self: &Rc<Self>) {

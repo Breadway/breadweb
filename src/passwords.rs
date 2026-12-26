@@ -11,9 +11,10 @@ use std::{
 
 use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
+use zeroize::Zeroizing;
 
 use crate::{
-    LoginItem, MainWindow, Vault,
+    LoginItem, MainWindow, PartItem, Vault,
     fields::{Field, Used},
     vault::{self, Reply},
     web::{Page, origin},
@@ -38,6 +39,7 @@ struct Login {
     user: String,
     site: String,
     has_code: bool,
+    kind: String,
     /// What a search looks through.
     words: String,
 }
@@ -46,7 +48,16 @@ struct Login {
 enum Want {
     Fill,
     Copy(&'static str),
+    View,
 }
+
+/// What new passwords can be made of, by the name that the vault knows.
+const STYLES: [(&str, &str); 4] = [
+    ("groups", "Easy to type"),
+    ("symbols", "With symbols"),
+    ("words", "Words"),
+    ("pin", "Digits"),
+];
 
 pub struct Passwords {
     window: slint::Weak<MainWindow>,
@@ -57,6 +68,12 @@ pub struct Passwords {
     here: Cell<usize>,
     found: RefCell<Vec<usize>>,
     rows: Rc<VecModel<LoginItem>>,
+    /// The item that is looked at, and the names of its parts.
+    viewed: RefCell<Option<(Login, Vec<String>)>>,
+    /// The master password that it needed, while it is looked at.
+    view_password: RefCell<Option<Zeroizing<String>>>,
+    parts: Rc<VecModel<PartItem>>,
+    style: Cell<usize>,
     /// What needs the master password first.
     guarded: RefCell<Option<(String, Want)>>,
     /// The login that is changed, or nothing for a new one.
@@ -97,6 +114,10 @@ impl Passwords {
             here: Cell::default(),
             found: RefCell::default(),
             rows: Rc::default(),
+            viewed: RefCell::default(),
+            view_password: RefCell::default(),
+            parts: Rc::default(),
+            style: Cell::default(),
             guarded: RefCell::default(),
             changing: RefCell::default(),
             saving: RefCell::default(),
@@ -119,6 +140,8 @@ impl Passwords {
         let ui = window.global::<Vault>();
         ui.set_logins(all.rows.clone().into());
         ui.set_hints(all.hint_rows.clone().into());
+        ui.set_parts(all.parts.clone().into());
+        ui.set_style(STYLES[0].1.into());
         macro_rules! on {
             ($event:ident, |$me:ident $(, $arg:ident)*| $do:expr) => {{
                 let $me = Rc::downgrade(&all);
@@ -132,7 +155,12 @@ impl Passwords {
         on!(on_closed, |me| me.close());
         on!(on_submitted, |me| me.submit());
         on!(on_edited, |me, text| me.search(&text));
-        on!(on_chosen, |me, i| me.want(i as usize, Want::Fill));
+        on!(on_chosen, |me, i| me.pick(i as usize));
+        on!(on_viewed, |me, i| me.want(i as usize, Want::View));
+        on!(on_part_chosen, |me, i| me.copy_part(i as usize));
+        on!(on_deleted, |me| me.delete());
+        on!(on_back, |me| me.leave_view());
+        on!(on_style_changed, |me| me.next_style());
         on!(on_compose, |me| me.compose(None));
         on!(on_generate, |me| me.generate());
         on!(on_hint_chosen, |me, i| me.take_hint(i as usize));
@@ -203,6 +231,7 @@ impl Passwords {
         self.turn.set(self.turn.get() + 1);
         self.page.borrow_mut().take();
         self.guarded.borrow_mut().take();
+        self.forget_view();
         self.changing.borrow_mut().take();
         self.saving.borrow_mut().take();
         self.code_kind.set(None);
@@ -305,6 +334,7 @@ impl Passwords {
             site: logins[*i].site.as_str().into(),
             here: *i < self.here.get(),
             has_code: logins[*i].has_code,
+            kind: logins[*i].kind.as_str().into(),
         });
         self.rows.set_vec(rows.collect::<Vec<_>>());
         *self.found.borrow_mut() = found;
@@ -403,10 +433,116 @@ impl Passwords {
     }
 
     fn generate(self: &Rc<Self>) {
-        self.ask(json!({ "do": "generate" }), |me, reply| match reply {
-            Ok(reply) => {
-                let text = reply["text"].as_str().unwrap_or_default();
-                me.ui(|ui| ui.set_edit_secret(text.into()));
+        let (style, _) = STYLES[self.style.get()];
+        self.ask(
+            json!({ "do": "generate", "style": style }),
+            |me, reply| match reply {
+                Ok(reply) => {
+                    let text = reply["text"].as_str().unwrap_or_default();
+                    me.ui(|ui| ui.set_edit_secret(text.into()));
+                }
+                Err(error) => me.error(&error),
+            },
+        );
+    }
+
+    fn next_style(self: &Rc<Self>) {
+        self.style.set((self.style.get() + 1) % STYLES.len());
+        self.ui(|ui| ui.set_style(STYLES[self.style.get()].1.into()));
+        self.generate();
+    }
+
+    fn kind(&self, row: usize) -> Option<String> {
+        let (found, logins) = (self.found.borrow(), self.logins.borrow());
+        found.get(row).map(|i| logins[*i].kind.clone())
+    }
+
+    /// Logins are filled, and everything else is looked at.
+    fn pick(self: &Rc<Self>, row: usize) {
+        let login = self.kind(row).is_some_and(|k| k == "login");
+        self.want(row, if login { Want::Fill } else { Want::View });
+    }
+
+    fn forget_view(&self) {
+        self.viewed.borrow_mut().take();
+        self.view_password.borrow_mut().take();
+        self.parts.set_vec(Vec::new());
+        self.ui(|ui| ui.set_armed(false));
+    }
+
+    fn leave_view(&self) {
+        self.forget_view();
+        self.ui(|ui| ui.set_error("".into()));
+        self.state("open");
+    }
+
+    fn show_view(&self, id: &str, reply: &Value, password: Option<Zeroizing<String>>) {
+        let login = self.logins.borrow().iter().find(|l| l.id == id).cloned();
+        let Some(login) = login else { return };
+        let text = |part: &Value, name: &str| part[name].as_str().unwrap_or_default().to_owned();
+        let parts: Vec<&Value> = reply["parts"].as_array().into_iter().flatten().collect();
+        let rows = parts.iter().map(|part| PartItem {
+            label: text(part, "label").into(),
+            value: text(part, "value").replace('\n', " ").into(),
+            secret: part["value"].is_null(),
+        });
+        self.parts.set_vec(rows.collect::<Vec<_>>());
+        let names = parts.iter().map(|part| text(part, "id")).collect();
+        self.ui(|ui| {
+            ui.set_view_name(login.name.as_str().into());
+            ui.set_part(0);
+            ui.set_armed(false);
+        });
+        *self.viewed.borrow_mut() = Some((login, names));
+        *self.view_password.borrow_mut() = password;
+        self.state("view");
+    }
+
+    /// What is asked about the item that is looked at.
+    fn about_viewed(&self, what: &str) -> Option<Value> {
+        let viewed = self.viewed.borrow();
+        let mut request = json!({ "do": what, "id": viewed.as_ref()?.0.id });
+        if let Some(password) = &*self.view_password.borrow() {
+            request["password"] = password.as_str().into();
+        }
+        Some(request)
+    }
+
+    fn copy_part(self: &Rc<Self>, i: usize) {
+        let part = self
+            .viewed
+            .borrow()
+            .as_ref()
+            .and_then(|v| v.1.get(i).cloned());
+        let Some((mut request, part)) = self.about_viewed("copy").zip(part) else {
+            return;
+        };
+        request["part"] = part.into();
+        self.ui(|ui| ui.set_part(i as i32));
+        self.ask(request, |me, reply| {
+            let copied = reply.and_then(|r| {
+                me.copy(r["text"].as_str().unwrap_or_default())
+                    .map_err(|e| e.to_string())
+            });
+            match copied {
+                Ok(()) => me.close(),
+                Err(error) => me.error(&error),
+            }
+        });
+    }
+
+    fn delete(self: &Rc<Self>) {
+        if !self.ui(|ui| ui.get_armed()).unwrap_or(false) {
+            self.ui(|ui| ui.set_armed(true));
+            return;
+        }
+        let Some(request) = self.about_viewed("delete") else {
+            return;
+        };
+        self.ask(request, |me, reply| match reply {
+            Ok(_) => {
+                me.forget_view();
+                me.list();
             }
             Err(error) => me.error(&error),
         });
@@ -509,10 +645,12 @@ impl Passwords {
                 json!({ "do": "fill", "id": id, "page": address })
             }
             Want::Copy(part) => json!({ "do": "copy", "id": id, "part": part }),
+            Want::View => json!({ "do": "view", "id": id }),
         };
         let asked_on = request["page"].as_str().map(str::to_owned);
-        if let Some(password) = password {
-            request["password"] = password.into();
+        let password = password.map(Zeroizing::new);
+        if let Some(password) = &password {
+            request["password"] = password.as_str().into();
         }
         self.ask(request, move |me, reply| match reply {
             Err(error) if error == "guarded" => {
@@ -542,6 +680,10 @@ impl Passwords {
                         if let (Some(page), Some(address)) = (page, asked_on) {
                             page.fill(&address, text("user"), text("password"), false);
                         }
+                    }
+                    Want::View => {
+                        me.ui(|ui| ui.set_password("".into()));
+                        me.show_view(&id, &reply, password);
                     }
                     Want::Copy(_) => match me.copy(text("text")) {
                         Ok(()) => me.close(),
@@ -603,6 +745,7 @@ impl Passwords {
             site: l.site.as_str().into(),
             here: true,
             has_code: l.has_code,
+            kind: l.kind.as_str().into(),
         });
         let mut rows: Vec<_> = rows.collect();
         if locked {
@@ -856,8 +999,28 @@ impl Passwords {
                     ui.set_edit_secret("".into());
                 });
                 self.state("open");
+            } else if state == "view" {
+                self.leave_view();
             } else {
                 self.close();
+            }
+            return true;
+        }
+        if state == "view" {
+            let part = self.ui(|ui| ui.get_part()).unwrap_or(0).max(0) as usize;
+            let count = self.parts.row_count();
+            if is(Key::Return) {
+                self.copy_part(part);
+            } else if count > 0 && (is(Key::UpArrow) || is(Key::DownArrow)) {
+                let step = if is(Key::UpArrow) { count - 1 } else { 1 };
+                self.ui(|ui| {
+                    ui.set_part(((part + step) % count) as i32);
+                    ui.set_armed(false);
+                });
+            } else if is(Key::Delete) {
+                self.delete();
+            } else {
+                return control;
             }
             return true;
         }
@@ -875,7 +1038,7 @@ impl Passwords {
         let hit = self.ui(|ui| ui.get_hit()).unwrap_or(0).max(0) as usize;
         let count = self.found.borrow().len();
         if is(Key::Return) {
-            self.want(hit, Want::Fill);
+            self.pick(hit);
             return true;
         }
         if count > 0 && (is(Key::UpArrow) || is(Key::DownArrow)) {
@@ -885,6 +1048,14 @@ impl Passwords {
         }
         if control && !shift {
             match text.to_ascii_lowercase().as_str() {
+                "i" => {
+                    self.want(hit, Want::View);
+                    return true;
+                }
+                "e" if self.kind(hit).is_some_and(|k| k != "login") => {
+                    self.error("Only logins can be changed here so far");
+                    return true;
+                }
                 key @ ("n" | "e") => {
                     // Fields that appear during a key press do not get the keyboard.
                     let row = (key == "e").then_some(hit);
@@ -931,8 +1102,10 @@ fn logins(reply: &Value, most: usize) -> Vec<Login> {
     all.map(|l| {
         let (name, user) = (text(l, "name"), text(l, "user"));
         let site = crate::words::short(&text(l, "site")).to_owned();
+        let (kind, folder) = (text(l, "kind"), text(l, "folder"));
         Login {
-            words: format!("{name} {user} {site}").to_lowercase(),
+            words: format!("{name} {user} {site} {kind} {folder}").to_lowercase(),
+            kind,
             id: text(l, "id"),
             has_code: l["has_code"] == true,
             name,

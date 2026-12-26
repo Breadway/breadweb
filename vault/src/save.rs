@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail, ensure};
 use rbw::pwgen::{Type, pwgen};
 use reqwest::{Client, RequestBuilder, StatusCode, redirect::Policy};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
@@ -136,21 +137,74 @@ async fn ask(request: RequestBuilder, token: &str) -> Result<Value> {
     }
 }
 
-/// Three groups, which most sites take and which can be typed over.
-pub fn generate() -> Secret {
+/// Put an item in the trash, where Bitwarden keeps it for 30 days.
+pub async fn trash(place: &str, token: &str) -> Result<()> {
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let answer = client
+        .put(format!("{place}/delete"))
+        .bearer_auth(token)
+        .header("Bitwarden-Client-Name", "cli")
+        .header("Bitwarden-Client-Version", "2026.10.0")
+        .header("Device-Type", "8")
+        .send()
+        .await
+        .context("the server did not answer")?;
+    let status = answer.status();
+    ensure!(
+        status.is_success(),
+        "the server did not delete it ({status})"
+    );
+    Ok(())
+}
+
+/// What a new password is made of.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Style {
+    /// Three groups, which most sites take and which can be typed over.
+    #[default]
+    Groups,
+    /// Letters, digits and symbols.
+    Symbols,
+    /// Words, which can be remembered.
+    Words,
+    /// Only digits.
+    Pin,
+}
+
+pub fn generate(style: Style, length: Option<usize>) -> Secret {
+    let has = |text: &str, kind: fn(&char) -> bool| text.chars().any(|c| kind(&c));
+    let mixed = |text: &str| {
+        has(text, char::is_ascii_digit)
+            && has(text, char::is_ascii_lowercase)
+            && has(text, char::is_ascii_uppercase)
+    };
     loop {
-        let letters = Zeroizing::new(pwgen(Type::NoSymbols, 18));
-        let has = |kind: fn(&char) -> bool| letters.chars().any(|c| kind(&c));
-        if has(char::is_ascii_digit)
-            && has(char::is_ascii_lowercase)
-            && has(char::is_ascii_uppercase)
-        {
-            return Zeroizing::new(format!(
-                "{}-{}-{}",
-                &letters[..6],
-                &letters[6..12],
-                &letters[12..]
-            ));
+        match style {
+            Style::Words => {
+                let words = Zeroizing::new(pwgen(Type::Diceware, length.unwrap_or(5).clamp(3, 12)));
+                return Zeroizing::new(words.replace(' ', "-"));
+            }
+            Style::Pin => {
+                return Zeroizing::new(pwgen(Type::Numbers, length.unwrap_or(6).clamp(4, 64)));
+            }
+            Style::Symbols => {
+                let length = length.unwrap_or(20).clamp(8, 128);
+                let text = Zeroizing::new(pwgen(Type::AllChars, length));
+                if mixed(&text) && has(&text, char::is_ascii_punctuation) {
+                    return text;
+                }
+            }
+            Style::Groups => {
+                let text = Zeroizing::new(pwgen(Type::NoSymbols, 18));
+                if mixed(&text) {
+                    let (a, b, c) = (&text[..6], &text[6..12], &text[12..]);
+                    return Zeroizing::new(format!("{a}-{b}-{c}"));
+                }
+            }
         }
     }
 }
@@ -158,6 +212,17 @@ pub fn generate() -> Secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_passwords_have_their_style() {
+        assert_eq!(generate(Style::Groups, None).len(), 20);
+        let hard = generate(Style::Symbols, Some(24));
+        assert!(hard.len() == 24 && hard.chars().any(|c| c.is_ascii_punctuation()));
+        assert_eq!(generate(Style::Symbols, Some(1)).len(), 8);
+        assert!(generate(Style::Words, Some(4)).matches('-').count() >= 3);
+        let pin = generate(Style::Pin, None);
+        assert!(pin.len() == 6 && pin.chars().all(|c| c.is_ascii_digit()));
+    }
 
     fn draft(secret: Option<&str>) -> Draft {
         Draft {
@@ -208,11 +273,11 @@ mod tests {
 
     #[test]
     fn made_up_passwords_have_every_kind() {
-        let one = generate();
+        let one = generate(Style::Groups, None);
         assert_eq!(one.len(), 20);
         assert!(one.chars().any(|c| c.is_ascii_digit()));
         assert!(one.chars().any(|c| c.is_ascii_uppercase()));
-        assert_ne!(*one, *generate());
+        assert_ne!(*one, *generate(Style::Groups, None));
     }
 }
 

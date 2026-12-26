@@ -127,6 +127,11 @@ def main():
         ]
     )
 
+    own = lambda text: vault["seal"](text, account.keys)
+    card = {"cardholderName": own("C Rumb"), "brand": own("Visa"), "number": own("4111111111111234"),
+            "expMonth": own("4"), "expYear": own("2030"), "code": own("987")}
+    account.add([{"type": 3, "name": own("Bread card"), "notes": None, "favorite": False, "reprompt": 0, "card": card}])
+
     keys = Input()
     log = open(home + "/breadweb.log", "w")
     app = subprocess.Popen(
@@ -241,6 +246,13 @@ def main():
         keys.tap("enter")
         time.sleep(1.5)
 
+    def listed():
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(os.environ["XDG_RUNTIME_DIR"] + "/breadweb/vault.sock")
+            lines = s.makefile()
+            s.sendall(json.dumps({"do": "list"}).encode() + b"\n")
+            return json.loads(lines.readline())["logins"]
+
     def saved():
         with socket.socket(socket.AF_UNIX) as s:
             s.connect(os.environ["XDG_RUNTIME_DIR"] + "/breadweb/vault.sock")
@@ -278,6 +290,44 @@ def main():
     made = title().split("[miller] [")[1].split("]")[0]
     check("with a made-up password", len(made) == 20 and "gold" not in made, made)
 
+    def panel(search):
+        keys.tap("l", CTRL, SHIFT)
+        time.sleep(0.8)
+        keys.type(search)
+        time.sleep(0.4)
+
+    panel("bread card")
+    shot("vault-card-listed")
+    keys.tap("enter")
+    time.sleep(0.8)
+    shot("vault-card")
+    keys.tap("down")
+    keys.tap("enter")
+    time.sleep(1)
+    check("a card's number can be copied", pasted()[0] == "4111111111111234", pasted()[0])
+    panel("bread card")
+    keys.tap("enter")
+    time.sleep(0.6)
+    KEYS["delete"] = 111
+    keys.tap("delete")
+    time.sleep(0.6)
+    shot("vault-armed")
+    items = lambda: [l["name"] for l in listed()]
+    check("deleting takes a second press", "Bread card" in items())
+    keys.tap("delete")
+    time.sleep(2.5)
+    check("and then it is gone", "Bread card" not in items())
+    keys.tap("esc")
+    time.sleep(0.4)
+    panel("miller")
+    keys.tap("i", CTRL)
+    time.sleep(0.6)
+    shot("vault-login")
+    keys.tap("esc")
+    time.sleep(0.3)
+    keys.tap("esc")
+    time.sleep(0.3)
+
     smoke["visit_url"](f"http://127.0.0.1:{site.server_port}/")
     expect("the same page at another address", "form []")
     keys.tap("l", CTRL, SHIFT)
@@ -300,7 +350,7 @@ def main():
         "nothing secret is in the log",
         not any(
             s in open(home + "/breadweb.log").read()
-            for s in ("s3cret", vault["MASTER"], "gold", "pw77", "firstpass", "otherpass")
+            for s in ("s3cret", vault["MASTER"], "gold", "pw77", "firstpass", "otherpass", "4111111111111234")
         ),
     )
     smoke["stop"](app)

@@ -115,11 +115,115 @@ pub struct Login {
     pub id: String,
     pub name: String,
     pub user: String,
+    /// login, card, identity, note or ssh.
+    pub kind: &'static str,
+    pub folder: String,
     /// The first address, to show.
     pub site: String,
     pub has_code: bool,
     /// The master password is asked for each time.
     pub guarded: bool,
+}
+
+/// One part of an item. What is secret is only named, and copied on its own.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Part {
+    pub id: String,
+    pub label: String,
+    pub value: Option<String>,
+}
+
+/// The parts of an item as they are saved: what to call them, whether they are
+/// secret, and their encrypted text.
+fn parts(entry: &Entry) -> Vec<(String, String, bool, &str)> {
+    let mut all: Vec<(&str, &str, bool, &Option<String>)> = Vec::new();
+    match &entry.data {
+        EntryData::Login {
+            username,
+            password,
+            totp,
+            ..
+        } => all.extend([
+            ("user", "Username", false, username),
+            ("password", "Password", true, password),
+            ("code", "One-time code", true, totp),
+        ]),
+        EntryData::Card {
+            cardholder_name,
+            number,
+            brand,
+            exp_month,
+            exp_year,
+            code,
+        } => all.extend([
+            ("holder", "Name on card", false, cardholder_name),
+            ("number", "Number", true, number),
+            ("brand", "Brand", false, brand),
+            ("month", "Expiry month", false, exp_month),
+            ("year", "Expiry year", false, exp_year),
+            ("cvv", "Security code", true, code),
+        ]),
+        EntryData::Identity {
+            title,
+            first_name,
+            middle_name,
+            last_name,
+            address1,
+            address2,
+            address3,
+            city,
+            state,
+            postal_code,
+            country,
+            phone,
+            email,
+            ssn,
+            license_number,
+            passport_number,
+            username,
+        } => all.extend([
+            ("title", "Title", false, title),
+            ("first", "First name", false, first_name),
+            ("middle", "Middle name", false, middle_name),
+            ("last", "Last name", false, last_name),
+            ("user", "Username", false, username),
+            ("email", "Email", false, email),
+            ("phone", "Phone", false, phone),
+            ("address1", "Address", false, address1),
+            ("address2", "Address, line 2", false, address2),
+            ("address3", "Address, line 3", false, address3),
+            ("city", "City", false, city),
+            ("state", "State", false, state),
+            ("postcode", "Postcode", false, postal_code),
+            ("country", "Country", false, country),
+            ("ssn", "Social security number", true, ssn),
+            ("license", "Licence number", true, license_number),
+            ("passport", "Passport number", true, passport_number),
+        ]),
+        EntryData::SecureNote => {}
+        EntryData::SshKey {
+            private_key,
+            public_key,
+            fingerprint,
+        } => all.extend([
+            ("fingerprint", "Fingerprint", false, fingerprint),
+            ("public", "Public key", false, public_key),
+            ("private", "Private key", true, private_key),
+        ]),
+    }
+    all.push(("notes", "Notes", false, &entry.notes));
+    let all = all.into_iter().filter_map(|(id, label, secret, text)| {
+        let text = text.as_deref().filter(|t| !t.is_empty())?;
+        Some((id.to_owned(), label.to_owned(), secret, text))
+    });
+    // The label of a field is encrypted as well, and is read later.
+    let fields = entry.fields.iter().enumerate().filter_map(|(i, field)| {
+        let hidden = field.ty == Some(rbw::api::FieldType::Hidden);
+        let text = field.value.as_deref().filter(|t| !t.is_empty())?;
+        let label = field.name.clone().unwrap_or_default();
+        Some((format!("field.{i}"), label, hidden, text))
+    });
+    all.chain(fields).collect()
 }
 
 struct Known {
@@ -208,19 +312,48 @@ impl Open {
         decrypt(text, keys, own.as_ref())
     }
 
-    fn known(&self, entry: &Entry) -> Option<Result<Known>> {
-        let EntryData::Login {
-            username,
-            totp,
-            uris,
-            ..
-        } = &entry.data
-        else {
-            return None;
+    fn known(&self, entry: &Entry) -> Result<Known> {
+        let (keys, own) = self.keys(entry)?;
+        let read = |text: &str| decrypt(text, keys, own.as_ref()).map(|t| t.to_string());
+        let maybe = |text: &Option<String>| match text {
+            Some(text) => read(text),
+            None => Ok(String::new()),
         };
-        Some((|| {
-            let (keys, own) = self.keys(entry)?;
-            let read = |text: &str| decrypt(text, keys, own.as_ref()).map(|t| t.to_string());
+        let none = (&Vec::new(), &None);
+        let (kind, user, (uris, totp)) = match &entry.data {
+            EntryData::Login {
+                username,
+                totp,
+                uris,
+                ..
+            } => ("login", maybe(username)?, (uris, totp)),
+            EntryData::Card { brand, number, .. } => {
+                let number = Zeroizing::new(maybe(number)?);
+                let digits: Vec<char> = number.chars().filter(char::is_ascii_digit).collect();
+                let end: String = digits[digits.len().saturating_sub(4)..].iter().collect();
+                let brand = maybe(brand)?;
+                let user = match (brand.is_empty(), digits.len() > 4) {
+                    (false, true) => format!("{brand}, ends in {end}"),
+                    (true, true) => format!("Ends in {end}"),
+                    _ => brand,
+                };
+                ("card", user, none)
+            }
+            EntryData::Identity {
+                first_name,
+                last_name,
+                ..
+            } => {
+                let user = format!("{} {}", maybe(first_name)?, maybe(last_name)?);
+                ("identity", user.trim().to_owned(), none)
+            }
+            EntryData::SecureNote => ("note", String::new(), none),
+            EntryData::SshKey { fingerprint, .. } => ("ssh", maybe(fingerprint)?, none),
+        };
+        // Folders belong to the user, also for what an organisation shares.
+        let folder = entry.folder.as_deref().map(|f| decrypt(f, &self.own, None));
+        let folder = folder.and_then(|f| f.ok()).map(|f| f.to_string());
+        {
             let uris: Vec<Uri> = uris
                 .iter()
                 .filter_map(|u| {
@@ -234,17 +367,16 @@ impl Open {
                 login: Login {
                     id: entry.id.clone(),
                     name: read(&entry.name)?,
-                    user: match username {
-                        Some(name) => read(name)?,
-                        None => String::new(),
-                    },
+                    user,
+                    kind,
+                    folder: folder.unwrap_or_default(),
                     site: uris.first().map(|u| u.uri.clone()).unwrap_or_default(),
                     has_code: totp.as_ref().is_some_and(|t| !t.is_empty()),
                     guarded: entry.master_password_reprompt(),
                 },
                 uris,
             })
-        })())
+        }
     }
 
     fn learn(&mut self, db: &Db) {
@@ -252,12 +384,12 @@ impl Open {
         let mut known: Vec<Known> = db
             .entries
             .iter()
-            .filter_map(|e| self.known(e))
+            .map(|e| self.known(e))
             .filter_map(|k| k.inspect_err(|_| unreadable += 1).ok())
             .collect();
         known.sort_by_key(|k| k.login.name.to_lowercase());
         if unreadable > 0 {
-            eprintln!("breadweb-vault: {unreadable} logins could not be read");
+            eprintln!("breadweb-vault: {unreadable} items could not be read");
         }
         self.known = known;
     }
@@ -784,15 +916,44 @@ impl Vault {
     /// One part of a login, for the user to copy.
     pub fn copy(&self, id: &str, part: &str, password: Option<&str>) -> Result<Secret> {
         let (entry, known, open) = self.entry(id, password)?;
-        let EntryData::Login { password, totp, .. } = &entry.data else {
-            bail!("that is not a login");
-        };
-        match part {
-            "user" => Ok(Zeroizing::new(known.login.user.clone())),
-            "password" => open.read(entry, password.as_ref().context("it has no password")?),
-            "code" => code(&open.read(entry, totp.as_ref().context("it has no code")?)?),
-            _ => bail!("there is no part called {part}"),
+        if part == "user" && known.login.kind == "login" {
+            return Ok(Zeroizing::new(known.login.user.clone()));
         }
+        let all = parts(entry);
+        let found = all.iter().find(|(id, ..)| id == part);
+        let (.., text) = found.with_context(|| format!("it has no {part}"))?;
+        let text = open.read(entry, text)?;
+        if part == "code" {
+            code(&text)
+        } else {
+            Ok(text)
+        }
+    }
+
+    /// Everything about an item, without its secrets.
+    pub fn view(&self, id: &str, password: Option<&str>) -> Result<Vec<Part>> {
+        let (entry, _, open) = self.entry(id, password)?;
+        let mut all = Vec::new();
+        for (id, label, secret, text) in parts(entry) {
+            let label = if id.starts_with("field.") && !label.is_empty() {
+                open.read(entry, &label)?.to_string()
+            } else {
+                label
+            };
+            let value = (!secret).then(|| open.read(entry, text)).transpose()?;
+            all.push(Part {
+                id,
+                label,
+                value: value.map(|v| v.to_string()),
+            });
+        }
+        Ok(all)
+    }
+
+    /// Where an item is on the server, once it may be changed.
+    pub fn place(&self, id: &str, password: Option<&str>) -> Result<String> {
+        self.entry(id, password)?;
+        Ok(format!("{}/ciphers/{id}", self.config.base_url()))
     }
 }
 

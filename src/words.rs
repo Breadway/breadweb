@@ -34,6 +34,7 @@ pub enum Action {
     Bookmarks,
     BookmarkPage,
     PrivateSpace,
+    AdsHere,
     Downloads,
     Settings,
     Print,
@@ -65,6 +66,7 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
         (true, false, true) if c == 'l' => Some(Action::Passwords),
         (true, false, true) if c == 't' => Some(Action::ReopenTab),
         (true, false, true) if c == 'n' => Some(Action::PrivateSpace),
+        (true, false, true) if c == 'b' => Some(Action::AdsHere),
         (true, false, true) if c == 'd' => Some(Action::BookmarkPage),
         (true, false, true) if c == 'o' => Some(Action::Bookmarks),
         (true, false, false) => match c {

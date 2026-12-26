@@ -246,6 +246,34 @@ def main():
         ]
     )
 
+    own = lambda text: seal(text, account.keys)
+    item = lambda kind, name, **more: {
+        "type": kind, "name": own(name), "notes": None, "favorite": False, "reprompt": 0, **more
+    }
+    card = {
+        "cardholderName": own("C Rumb"), "brand": own("Visa"), "number": own("4111 1111 1111 1234"),
+        "expMonth": own("4"), "expYear": own("2030"), "code": own("987"),
+    }
+    person = {"firstName": own("Crumb"), "lastName": own("Loaf"), "email": own("crumb@loaf.com"), "ssn": own("s3cret-ssn")}
+    account.send(
+        "/api/ciphers/import",
+        {
+            "ciphers": [
+                item(3, "Bread card", card=card),
+                item(4, "Me", identity=person),
+                item(
+                    2, "Recipe", secureNote={"type": 0}, notes=own("flour\nwater"),
+                    fields=[
+                        {"type": 0, "name": own("Oven"), "value": own("hot")},
+                        {"type": 1, "name": own("Trick"), "value": own("s3cret-salt")},
+                    ],
+                ),
+            ],
+            "folders": [{"name": own("Kitchen")}],
+            "folderRelationships": [{"key": 2, "value": 0}],
+        },
+    )
+
     os.mkdir(os.environ["XDG_RUNTIME_DIR"] + "/bread")
     breadd = socket.socket(socket.AF_UNIX)
     breadd.bind(os.environ["XDG_RUNTIME_DIR"] + "/bread/breadd.sock")
@@ -307,6 +335,48 @@ def main():
         "copying a guarded one needs it too",
         "text" not in vault.ask("copy", id=ids["Guarded"], part="password"),
     )
+    kinds = {l["name"]: (l["kind"], l["user"], l["folder"]) for l in got["logins"]}
+    check(
+        "cards, identities and notes are listed",
+        kinds["Bread card"] == ("card", "Visa, ends in 1234", "")
+        and kinds["Me"] == ("identity", "Crumb Loaf", "")
+        and kinds["Recipe"] == ("note", "", "Kitchen"),
+        kinds,
+    )
+    seen = vault.ask("view", id=ids["Bread card"])["parts"]
+    check(
+        "a card is shown without its secrets",
+        {p["id"]: p["value"] for p in seen}
+        == {"holder": "C Rumb", "number": None, "brand": "Visa", "month": "4", "year": "2030", "cvv": None},
+        seen,
+    )
+    check(
+        "which can be copied one at a time",
+        vault.ask("copy", id=ids["Bread card"], part="cvv") == {"text": "987"},
+    )
+    seen = {p["label"]: p for p in vault.ask("view", id=ids["Recipe"])["parts"]}
+    check(
+        "a note has its text and fields",
+        seen["Notes"]["value"] == "flour\nwater" and seen["Oven"]["value"] == "hot" and seen["Trick"]["value"] is None,
+        seen,
+    )
+    check(
+        "hidden fields can be copied",
+        vault.ask("copy", id=ids["Recipe"], part=seen["Trick"]["id"]) == {"text": "s3cret-salt"},
+    )
+    check(
+        "a guarded item is not shown or deleted without the master password",
+        vault.ask("view", id=ids["Guarded"]) == {"error": "guarded"}
+        and vault.ask("delete", id=ids["Guarded"]) == {"error": "guarded"},
+    )
+    check("a card is not filled", "password" not in vault.ask("fill", id=ids["Bread card"], page="https://bakery.com"))
+    check("deleting", vault.ask("delete", id=ids["Me"]) == {})
+    left = [l["name"] for l in vault.ask("list")["logins"]]
+    trash = [c for c in account.get("/api/sync?excludeDomains=true")["ciphers"] if c.get("deletedDate")]
+    check("puts it in the trash", "Me" not in left and [c["id"] for c in trash] == [ids["Me"]], left)
+    words = vault.ask("generate", style="words", length=4)["text"]
+    pin = vault.ask("generate", style="pin", length=8)["text"]
+    check("passwords come in other styles", words.count("-") >= 3 and len(pin) == 8 and pin.isdigit(), (words, pin))
     code = vault.ask("copy", id=ids["Bakery"], part="code").get("text", "")
     check("a one-time code", len(code) == 6 and code.isdigit(), code)
 
@@ -359,7 +429,7 @@ def main():
     took = (time.perf_counter() - started_at) * 1000
     check(
         "it finds one of a thousand",
-        got["logins"][0]["name"] == "Site 500" and len(got["logins"]) == 1003,
+        got["logins"][0]["name"] == "Site 500" and len(got["logins"]) == 1005,
     )
     check("listing a thousand takes under 16 ms", took < 16, f"{took:.1f} ms")
     started_at = time.perf_counter()

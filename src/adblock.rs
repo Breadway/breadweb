@@ -5,7 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
@@ -225,6 +225,66 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Sites where nothing is blocked, by host.
+static ALLOWED: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+pub fn set_allowed(sites: Vec<String>) {
+    if let Ok(mut allowed) = ALLOWED.write() {
+        *allowed = sites;
+    }
+}
+
+pub fn allowed() -> Vec<String> {
+    ALLOWED.read().map(|a| a.clone()).unwrap_or_default()
+}
+
+/// Whether ads are blocked on the page at this address.
+pub fn active(page: &str) -> bool {
+    let host = host(page);
+    let allowed = ALLOWED
+        .read()
+        .is_ok_and(|a| a.iter().any(|site| site == host));
+    enabled() && !allowed
+}
+
+/// The host of an address, without a `www.` before it.
+pub fn host(address: &str) -> &str {
+    let rest = address.split_once("://").map_or("", |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = host.split(':').next().unwrap_or(host);
+    host.strip_prefix("www.").unwrap_or(host)
+}
+
+/// A stylesheet that hides the ads of a page, from the names of its classes
+/// (`.name`) and ids (`#name`). The rules of the site itself come once.
+pub fn hiding(page: &str, names: &[String], first: bool) -> String {
+    if !active(page) {
+        return String::new();
+    }
+    let Some(slot) = ENGINE.get() else {
+        return String::new();
+    };
+    let slot = slot.lock().unwrap_or_else(|broken| broken.into_inner());
+    let site = slot.engine.url_cosmetic_resources(page);
+    let mut all = Vec::new();
+    if !site.generichide {
+        let classes = names.iter().filter_map(|n| n.strip_prefix('.'));
+        let ids = names.iter().filter_map(|n| n.strip_prefix('#'));
+        all = slot
+            .engine
+            .hidden_class_id_selectors(classes, ids, &site.exceptions);
+    }
+    if first {
+        all.extend(site.hide_selectors);
+    }
+    // One at a time, as a browser drops a whole rule for one odd selector.
+    let rules = all.iter().filter(|s| !s.contains(['{', '}']));
+    rules
+        .map(|s| format!("{s}{{display:none!important}}\n"))
+        .collect()
+}
+
 pub fn set_dnt(on: bool) {
     DNT.store(on, Ordering::Relaxed);
 }
@@ -260,8 +320,9 @@ pub fn kind(resource: ResourceType) -> &'static str {
     }
 }
 
-pub fn should_block(url: &str, source: &str, method: &str, resource: &str) -> bool {
-    if !enabled() {
+/// `page` is the one in the tab, and `source` the frame that asks.
+pub fn should_block(page: &str, url: &str, source: &str, method: &str, resource: &str) -> bool {
+    if !active(page) {
         return false;
     }
     let Some(slot) = ENGINE.get() else {
@@ -278,10 +339,8 @@ pub fn should_block(url: &str, source: &str, method: &str, resource: &str) -> bo
             .check_network_request(&request)
             .should_block(),
     };
-    if blocked {
-        if std::env::var_os("BREADWEB_ADBLOCK_LOG").is_some() {
-            eprintln!("breadweb: adblock [{resource}] {url}");
-        }
+    if blocked && std::env::var_os("BREADWEB_ADBLOCK_LOG").is_some() {
+        eprintln!("breadweb: adblock [{resource}] {url}");
     }
     blocked
 }
@@ -289,6 +348,10 @@ pub fn should_block(url: &str, source: &str, method: &str, resource: &str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAGE: &str = "https://www.example.com/a";
+    /// The engine is shared, so its tests take turns.
+    static TURN: Mutex<()> = Mutex::new(());
 
     fn temp(name: &str) -> PathBuf {
         let dir =
@@ -300,22 +363,26 @@ mod tests {
 
     #[test]
     fn bundled_rules_block_ads_and_allow_content() {
+        let _turn = TURN.lock();
         let dir = temp("rules");
-        init(&dir);
+        store(make_engine(&dir));
         set_enabled(true);
         assert!(should_block(
+            PAGE,
             "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
             "https://example.com/",
             "GET",
             "script"
         ));
         assert!(should_block(
+            PAGE,
             "https://www.google-analytics.com/analytics.js",
             "https://example.com/",
             "GET",
             "script"
         ));
         assert!(!should_block(
+            PAGE,
             "https://example.com/main.js",
             "https://example.com/",
             "GET",
@@ -323,6 +390,7 @@ mod tests {
         ));
         set_enabled(false);
         assert!(!should_block(
+            PAGE,
             "https://www.google-analytics.com/analytics.js",
             "https://example.com/",
             "GET",
@@ -334,27 +402,58 @@ mod tests {
 
     #[test]
     fn cached_lists_are_loaded() {
+        let _turn = TURN.lock();
         let dir = temp("cache");
         fs::write(
             dir.join("adblock/test.txt"),
             "! Title: test\n||example.com/blocked.js$script\n",
         )
         .unwrap();
-        init(&dir);
+        store(make_engine(&dir));
         set_enabled(true);
         assert!(should_block(
+            PAGE,
             "https://example.com/blocked.js",
             "https://news.test/",
             "GET",
             "script"
         ));
         assert!(!should_block(
+            PAGE,
             "https://example.com/blocked.js",
             "https://news.test/",
             "GET",
             "image"
         ));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_boxes_are_hidden_but_not_on_allowed_sites() {
+        let _turn = TURN.lock();
+        let dir = temp("hide");
+        let list = "##.ad-box\n##.odd{}\nexample.com##.promo\nother.com##.else\n||ads.test^\n";
+        fs::write(dir.join("adblock/test.txt"), list).unwrap();
+        store(make_engine(&dir));
+        set_enabled(true);
+        let names = [".ad-box".to_owned(), "#main".to_owned()];
+        let css = hiding(PAGE, &names, true);
+        assert!(css.contains(".ad-box{") && css.contains(".promo{"), "{css}");
+        assert!(!css.contains(".else") && !css.contains("main"), "{css}");
+        assert!(!hiding(PAGE, &names, false).contains(".promo"));
+        let ad = |page| should_block(page, "https://ads.test/a.js", page, "GET", "script");
+        assert!(ad(PAGE));
+        set_allowed(vec!["example.com".into()]);
+        assert!(!ad(PAGE) && hiding(PAGE, &names, true).is_empty());
+        assert!(ad("https://other.com/"));
+        set_allowed(Vec::new());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hosts_are_found() {
+        assert_eq!(host("https://me:x@www.a.test:80/b?c"), "a.test");
+        assert_eq!(host("about:blank"), "");
     }
 
     #[test]

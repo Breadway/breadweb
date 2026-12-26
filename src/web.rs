@@ -68,6 +68,7 @@ pub fn resume_saving(path: &std::path::Path) {
 /// Apply browser settings that affect pages.
 pub fn apply_settings(settings: &crate::settings::Settings) {
     adblock::set_enabled(settings.block_ads);
+    adblock::set_allowed(settings.ads_allowed.clone());
     adblock::set_dnt(settings.do_not_track);
     sponsor::set_enabled(settings.sponsorblock);
     saves::set_folder(settings.downloads.clone());
@@ -1061,6 +1062,19 @@ wrap_client! {
                 }
                 return 1;
             }
+            if let Some((first, names)) = message.as_deref().and_then(fields::hide) {
+                let page = self.page.address().unwrap_or_default();
+                let css = adblock::hiding(&page, &names, first);
+                if let Some(frame) = frame.filter(|_| !css.is_empty()) {
+                    let css = serde_json::Value::from(css);
+                    let script = format!(
+                        "(()=>{{const s=new CSSStyleSheet();s.replaceSync({css});\
+                         document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}})()"
+                    );
+                    frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+                }
+                return 1;
+            }
             if let Some(on) = message.as_deref().and_then(fields::audio) {
                 self.page.tell(Event::Audio(on));
                 return 1;
@@ -1367,8 +1381,8 @@ wrap_resource_request_handler! {
     impl ResourceRequestHandler {
         fn on_before_resource_load(
             &self,
-            _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             callback: Option<&mut Callback>,
         ) -> ReturnValue {
@@ -1376,7 +1390,7 @@ wrap_resource_request_handler! {
                 return ReturnValue::CONTINUE;
             };
             let mut url = CefString::from(&request.url()).to_string();
-            let main = _frame.as_ref().is_some_and(|f| f.is_main() != 0);
+            let main = frame.as_ref().is_some_and(|f| f.is_main() != 0);
             if main
                 && crate::settings::https_only()
                 && url.starts_with("http://")
@@ -1400,7 +1414,14 @@ wrap_resource_request_handler! {
             } else {
                 self.source.clone()
             };
-            if adblock::should_block(&url, &source, &method, kind) {
+            // A page on its way in is not the one in the tab yet.
+            let page = if kind == "document" {
+                url.clone()
+            } else {
+                let top = browser.and_then(|b| b.main_frame());
+                top.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default()
+            };
+            if adblock::should_block(&page, &url, &source, &method, kind) {
                 if let Some(callback) = callback {
                     callback.cancel();
                 }

@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     pub https_only: bool,
     pub block_ads: bool,
+    /// Sites where ads are not blocked, by host.
+    pub ads_allowed: Vec<String>,
     pub do_not_track: bool,
     pub sponsorblock: bool,
     /// The name of a search engine in `words`.
@@ -47,6 +49,7 @@ impl Default for Settings {
         Self {
             https_only: false,
             block_ads: true,
+            ads_allowed: Vec::new(),
             do_not_track: true,
             sponsorblock: true,
             engine: "Google".into(),

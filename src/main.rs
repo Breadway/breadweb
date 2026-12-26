@@ -46,7 +46,7 @@ mod ui {
     slint::include_modules!();
 }
 pub use ui::{
-    BrowserItem, Hit, Icons, Library, LoginItem, MainWindow, MenuItem, Passkey, SaveItem,
+    BrowserItem, Hit, Icons, Library, LoginItem, MainWindow, MenuItem, PartItem, Passkey, SaveItem,
     SettingItem, SpaceItem, TabItem, Theme, Vault,
 };
 

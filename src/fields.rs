@@ -13,6 +13,8 @@ const SPONSOR: &str = "breadweb.sponsor";
 const AUDIO: &str = "breadweb.audio";
 const LONGEST: usize = 1024;
 const ADS: &str = "breadweb.ads";
+const ALLOWED: &str = "breadweb.allowed";
+const HIDE: &str = "breadweb.hide";
 
 /// Whether ads are blocked, as this page's process was told.
 static BLOCK_ADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -21,6 +23,8 @@ static BLOCK_ADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 pub fn told() -> Option<DictionaryValue> {
     let told = dictionary_value_create()?;
     told.set_bool(Some(&ADS.into()), crate::adblock::enabled().into());
+    let sites = crate::adblock::allowed().join(" ");
+    told.set_string(Some(&ALLOWED.into()), Some(&sites.as_str().into()));
     Some(told)
 }
 
@@ -49,6 +53,17 @@ pub fn icons(message: &ProcessMessage) -> Option<IconMsg> {
             .filter_map(|u| u.as_str().map(str::to_owned))
             .collect(),
     })
+}
+
+/// New names of classes and ids in a frame, and whether they are its first.
+pub fn hide(message: &ProcessMessage) -> Option<(bool, Vec<String>)> {
+    if CefString::from(&message.name()).to_string() != HIDE {
+        return None;
+    }
+    let list = message.argument_list()?;
+    let first = CefString::from(&list.string(0)).to_string() == "first";
+    let names = CefString::from(&list.string(1)).to_string();
+    Some((first, serde_json::from_str(&names).ok()?))
 }
 
 /// A YouTube video id for SponsorBlock.
@@ -174,6 +189,38 @@ wrap_v8_handler! {
         ) -> i32 {
             let frame = v8_context_get_current_context().and_then(|c| c.frame());
             let message = process_message_create(Some(&ICONS.into()));
+            let (Some(frame), Some(mut message), Some(arguments)) = (frame, message, arguments)
+            else {
+                return 1;
+            };
+            let Some(list) = message.argument_list() else {
+                return 1;
+            };
+            for (i, value) in arguments.iter().take(2).enumerate() {
+                if let Some(value) = value {
+                    list.set_string(i, Some(&CefString::from(&value.string_value())));
+                }
+            }
+            frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct HideSend;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> i32 {
+            let frame = v8_context_get_current_context().and_then(|c| c.frame());
+            let message = process_message_create(Some(&HIDE.into()));
             let (Some(frame), Some(mut message), Some(arguments)) = (frame, message, arguments)
             else {
                 return 1;
@@ -387,6 +434,9 @@ wrap_render_process_handler! {
             {
                 let on = extra.bool(Some(&ADS.into())) != 0;
                 BLOCK_ADS.store(on, std::sync::atomic::Ordering::Relaxed);
+                let sites = CefString::from(&extra.string(Some(&ALLOWED.into()))).to_string();
+                let sites = sites.split_whitespace().map(str::to_owned).collect();
+                crate::adblock::set_allowed(sites);
             }
         }
 
@@ -410,6 +460,17 @@ wrap_render_process_handler! {
                 );
                 // Every frame, as the keyboard may be in one from another site.
                 frame.execute_java_script(Some(&include_str!("clip.js").into()), None, 0);
+            }
+            if let (Some(global), Some(mut send)) = (
+                context.global(),
+                v8_value_create_function(Some(&"send".into()), Some(&mut HideSend::new())),
+            ) {
+                global.set_value_bykey(
+                    Some(&"breadwebHide".into()),
+                    Some(&mut send),
+                    V8Propertyattribute::default(),
+                );
+                frame.execute_java_script(Some(&include_str!("hide.js").into()), None, 0);
             }
             if frame.is_main() == 0 {
                 return;
@@ -457,7 +518,9 @@ wrap_render_process_handler! {
                     Some(&mut send),
                     V8Propertyattribute::default(),
                 );
-                let ads = BLOCK_ADS.load(std::sync::atomic::Ordering::Relaxed);
+                let page = CefString::from(&frame.url()).to_string();
+                let ads = BLOCK_ADS.load(std::sync::atomic::Ordering::Relaxed)
+                    && crate::adblock::active(&page);
                 let script = include_str!("youtube.js").replace("__BREADWEB_ADS__", &ads.to_string());
                 frame.execute_java_script(Some(&script.as_str().into()), None, 0);
             }
