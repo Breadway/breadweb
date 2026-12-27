@@ -410,6 +410,9 @@ export component MainWindow inherits Window {
 
     // Files that pages save
     in property <[SaveItem]> saves;
+    // Something to tell for a moment.
+    in property <string> said;
+    in property <bool> saying;
     callback save-opened(index: int);
     callback save-folder(index: int);
     callback save-dismissed(index: int);
@@ -736,6 +739,25 @@ export component MainWindow inherits Window {
                         IconButton { icon: "up"; label: "Previous match"; clicked => { root.find-next(false); } }
                         IconButton { icon: "down"; label: "Next match"; clicked => { root.find-next(true); } }
                         IconButton { icon: "x"; label: "Close"; clicked => { root.find-closed(); } }
+                    }
+                }
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - Theme.space-section + (root.saying ? 0px : 12px);
+                    width: min(told.preferred-width, parent.width - 48px);
+                    height: 40px;
+                    visible: self.opacity > 0;
+                    opacity: root.saying ? 1 : 0;
+                    animate opacity, y { duration: Theme.fade; easing: ease-out; }
+                    border-radius: self.height / 2;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.line-rest;
+                    told := HorizontalLayout {
+                        padding-left: Theme.space-section;
+                        padding-right: Theme.space-section;
+                        Words { text: root.said; overflow: elide; }
                     }
                 }
 

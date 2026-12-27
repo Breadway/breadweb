@@ -112,6 +112,13 @@ pub enum Choice {
         show: bool,
     },
     CopyText(String),
+    /// Keep this as a note, with where it is from.
+    Note {
+        text: String,
+        /// A link, and not the page itself.
+        link: bool,
+        url: String,
+    },
     Save(String),
     Back,
     Forward,
@@ -823,7 +830,8 @@ impl Page {
             Choice::Spell(word) => host.replace_misspelling(Some(&word.as_str().into())),
             Choice::Learn(word) => host.add_word_to_dictionary(Some(&word.as_str().into())),
             // The window does these.
-            Choice::Open { .. } | Choice::CopyText(_) | Choice::Passwords => {}
+            Choice::Open { .. } | Choice::CopyText(_) | Choice::Note { .. } | Choice::Passwords => {
+            }
         }
     }
 
@@ -845,6 +853,28 @@ impl Page {
     /// Whether it can go back, and forward.
     pub fn ways(&self) -> (bool, bool) {
         self.ways.get()
+    }
+
+    /// What is selected on the page, or nothing.
+    pub fn selected(&self, done: impl FnOnce(String) + 'static) {
+        self.read("String(getSelection())", done);
+    }
+
+    /// The words of a link to this address, or nothing.
+    pub fn link_words(&self, url: &str, done: impl FnOnce(String) + 'static) {
+        let url = serde_json::Value::from(url);
+        let ask = format!("[...document.links].find(a => a.href === {url})?.innerText ?? ''");
+        self.read(&ask, done);
+    }
+
+    /// What this script says, if it is text.
+    fn read(&self, script: &str, done: impl FnOnce(String) + 'static) {
+        let ask = serde_json::json!({ "expression": script });
+        self.devtools_call("Runtime.evaluate", ask, move |reply| {
+            let text = reply.ok();
+            let text = text.and_then(|r| r["result"]["value"].as_str().map(str::to_owned));
+            done(text.unwrap_or_default());
+        });
     }
 
     /// Ask Chromium's debugging protocol something, and hear the answer.
@@ -1772,6 +1802,12 @@ fn menu(page: &Page, params: &ContextMenuParams) -> Vec<Line> {
         add("Open link behind this tab", open(false), true, false);
         add("Copy link", Choice::CopyText(link.clone()), true, false);
         add("Save link", Choice::Save(link.clone()), true, false);
+        let note = Choice::Note {
+            text: String::new(),
+            link: true,
+            url: link,
+        };
+        add("Save link as a note", note, true, false);
     }
     let source = text(params.source_url());
     if !source.is_empty() {
@@ -1827,6 +1863,14 @@ fn menu(page: &Page, params: &ContextMenuParams) -> Vec<Line> {
             let open = Choice::Open { url, show: true };
             add(&format!("Search for “{short}{more}”"), open, true, false);
         }
+        if params.is_editable() == 0 {
+            let note = Choice::Note {
+                text: selected.into(),
+                link: false,
+                url: text(params.page_url()),
+            };
+            add("Save as a note", note, true, false);
+        }
     }
     if lines.is_empty() {
         let (back, forward) = page.ways();
@@ -1843,7 +1887,13 @@ fn menu(page: &Page, params: &ContextMenuParams) -> Vec<Line> {
         add("Forward", Choice::Forward, forward, false);
         add("Reload", Choice::Reload, true, false);
         add("Copy address", Choice::CopyText(url.clone()), true, true);
-        add("Save page", Choice::Save(url), true, false);
+        add("Save page", Choice::Save(url.clone()), true, false);
+        let note = Choice::Note {
+            text: String::new(),
+            link: false,
+            url,
+        };
+        add("Save page as a note", note, true, false);
         add("Select all", Choice::SelectAll, true, false);
     }
     lines

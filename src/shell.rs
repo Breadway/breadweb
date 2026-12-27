@@ -129,6 +129,7 @@ pub struct Shell {
     /// The ones from private spaces, which the desktop is not told about.
     private_saves: RefCell<HashSet<PathBuf>>,
     save_rows: Rc<VecModel<SaveItem>>,
+    said: Timer,
 }
 
 impl Shell {
@@ -219,6 +220,7 @@ impl Shell {
             saves: RefCell::default(),
             private_saves: RefCell::default(),
             save_rows: Rc::default(),
+            said: Timer::default(),
             find_first: Cell::default(),
         });
         window.set_menu_items(shell.menu_rows.clone().into());
@@ -1114,6 +1116,20 @@ impl Shell {
                 let window = self.window.upgrade();
                 crate::clipboard::write(&text, window.as_ref());
             }
+            Some(web::Choice::Note { text, link, url }) => {
+                let page = self.pages.borrow().get(&tab).cloned();
+                if let Some(page) = page.filter(|_| link) {
+                    let shell = Rc::downgrade(self);
+                    page.link_words(&url.clone(), move |words| {
+                        if let Some(shell) = shell.upgrade() {
+                            shell.keep_note(&text, &words, &url);
+                        }
+                    });
+                } else {
+                    let title = self.state.borrow().tab(tab).map(|t| t.title.clone());
+                    self.keep_note(&text, &title.unwrap_or_default(), &url);
+                }
+            }
             Some(choice) => {
                 let page = self.pages.borrow().get(&tab).cloned();
                 if let Some(page) = page {
@@ -1121,6 +1137,28 @@ impl Shell {
                 }
             }
         }
+    }
+
+    fn keep_note(&self, text: &str, title: &str, url: &str) {
+        match crate::notes::keep(&crate::notes::body(text, title, url)) {
+            Ok(()) => self.say("Saved to your notes"),
+            Err(error) => self.say(&format!("The note was not saved: {error}")),
+        }
+    }
+
+    /// Tell the user something for a moment.
+    fn say(&self, text: &str) {
+        if let Some(window) = self.window.upgrade() {
+            window.set_said(text.into());
+            window.set_saying(true);
+        }
+        let window = self.window.clone();
+        self.said
+            .start(TimerMode::SingleShot, Duration::from_secs(3), move || {
+                if let Some(window) = window.upgrade() {
+                    window.set_saying(false);
+                }
+            });
     }
 
     /// The next line that can be chosen, this way.
@@ -1620,6 +1658,19 @@ impl Shell {
             Action::SavePage => {
                 if let Some(page) = page {
                     page.save_page();
+                }
+            }
+            Action::Note => {
+                let shown = self.state.borrow().space().active;
+                let tab = shown.and_then(|id| self.state.borrow().tab(id).cloned());
+                let tab = tab.filter(|t| web::origin(&t.url).is_some());
+                if let (Some(page), Some(tab)) = (page, tab) {
+                    let shell = Rc::downgrade(self);
+                    page.selected(move |text| {
+                        if let Some(shell) = shell.upgrade() {
+                            shell.keep_note(&text, &tab.title, &tab.url);
+                        }
+                    });
                 }
             }
             Action::Stop => {
