@@ -474,8 +474,9 @@ impl Shell {
         }
         let pages: Vec<_> = self.pages.borrow_mut().drain().collect();
         for (_, page) in pages {
-            page.close();
+            page.close_now();
         }
+        web::close_leftovers();
         self.logins.borrow_mut().clear();
     }
 
@@ -657,6 +658,7 @@ impl Shell {
                     .borrow_mut()
                     .add_tab("about:blank", Some(id), show);
                 self.pages.borrow_mut().insert(tab, page.clone());
+                page.set_private(self.private(tab));
                 page.listen(self.listener(tab));
                 return self.show();
             }
@@ -1341,7 +1343,12 @@ impl Shell {
         let page = self.pages.borrow_mut().remove(&id);
         if let Some(page) = page {
             page.hide();
-            page.close();
+            // Nothing private goes on out of sight.
+            if page.is_private() {
+                page.close_now();
+            } else {
+                page.close();
+            }
         }
         if self.shown.get() == Some(id) {
             self.shown.set(None);

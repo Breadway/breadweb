@@ -54,7 +54,12 @@ try:
     check("it can be paused", last[0]["paused"] and len(told) == count, (last, count, len(told)))
     ask(type="pause", on=False); time.sleep(1.5)
     check("and go on", not told[-1][0]["paused"] and told[-1][0]["received"] > last[0]["received"], told[-1])
-    pointer.tap("w",CTRL); time.sleep(.8)
+    pointer.tap("w",CTRL); time.sleep(1); at = told[-1][0]["received"]; time.sleep(2)
+    check("a download goes on when its tab is closed", told[-1] and told[-1][0]["received"] > at, (at, told[-1]))
+    end = time.monotonic()+30
+    while told[-1] and time.monotonic() < end: time.sleep(.2)
+    whole = os.environ["HOME"]+"/Downloads/open.bin"
+    check("and is whole at the end", os.path.exists(whole) and os.path.getsize(whole) == 20000000 and told[-1] == [], told[-1])
     pointer.tap("n",CTRL,SHIFT); time.sleep(.8); shot("private-new")
     pointer.type(here+"/set-secretpage"); pointer.tap("enter")
     expect("a private space does not share logins", r"^stranger /set-secretpage", 8)
@@ -65,6 +70,8 @@ try:
     check("nor is a private download told of", not any("secretpage" in d["name"] for all in told for d in all))
     pointer.tap("n",CTRL,SHIFT); time.sleep(.8); pointer.type(here+"/other-secretpage.bin"); pointer.tap("enter"); time.sleep(2)
     pointer.tap("w",CTRL); time.sleep(3); shot("private-closed")
+    left = os.listdir(os.environ["HOME"]+"/Downloads")
+    check("a private download stops with its tab", not any("other" in name for name in left), left)
     check("also not once its tab is closed", not any("secretpage" in d["name"] for all in told for d in all), told[-1])
     hits = ask(type="query", query="secretpage")["hits"]
     check("the desktop's search is not told about it", hits == [], hits)
@@ -75,7 +82,8 @@ try:
     expect("closing its last tab goes back", r"from-outside", 5)
     pointer.tap("n",CTRL,SHIFT); time.sleep(.5); pointer.type(here+"/again-secretpage"); pointer.tap("enter")
     expect("a new private space knows nothing", r"^stranger /again-secretpage", 8)
-    time.sleep(2)
+    time.sleep(1); ask(type="open", url=here+"/late.bin"); time.sleep(2); pointer.tap("w",CTRL); time.sleep(1)
+    check("one is going on without a tab", any(d["name"] == "late.bin" for d in told[-1]), told[-1])
 finally: scope["stop"](app)
 found=[]
 for f in glob.glob(profile+"/**/*",recursive=True):
