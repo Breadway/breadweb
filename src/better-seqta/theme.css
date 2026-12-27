@@ -1,0 +1,43 @@
+/* Adapted from BetterSEQTA+ 3.7.7: src/css/injected/theme.scss and
+   the soft sidebar preset in src/css/injected/sidebar-styles.scss.
+   https://github.com/BetterSEQTA/BetterSEQTA-Plus/tree/f01081d565dd6aeae9440e56bcb10b71c39aa943
+   See LICENSE in this directory. */
+
+html[breadweb-better-seqta] {
+  --background-primary: #ffffff;
+  --background-secondary: #e5e7eb;
+  --theme-primary: var(--background-primary);
+  --theme-secondary: var(--background-secondary);
+  --text-primary: black;
+}
+
+@media (prefers-color-scheme: dark) {
+  html[breadweb-better-seqta] {
+    color-scheme: dark;
+    --background-primary: #232323;
+    --background-secondary: #1a1a1a;
+    --text-primary: white;
+  }
+}
+
+html[breadweb-better-seqta] :is(body, #container, #content, #main) {
+  background-color: var(--theme-primary);
+  color: var(--text-primary);
+}
+
+html[breadweb-better-seqta] #menu {
+  background-color: var(--theme-secondary);
+  color: var(--text-primary);
+}
+
+html[breadweb-better-seqta] #menu > ul > li.item,
+html[breadweb-better-seqta] #menu .sub li.item {
+  margin: 0 8px 10px !important;
+  border-radius: 12px !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+}
+
+html[breadweb-better-seqta] #menu li.item.active:not(.hasChildren) {
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+  background-color: color-mix(in srgb, var(--text-primary) 15%, transparent) !important;
+}

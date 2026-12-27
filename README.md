@@ -62,6 +62,11 @@ breadweb has no ad blocker and stores no passwords. Add-ons do that, and each
 can be left out. CEF cannot run Chrome extensions in pages drawn inside Slint,
 so these are our own, and extensions from the Chrome store do not work.
 
+**BetterSEQTA+** is an optional port of the upstream theme and soft sidebar
+for SEQTA Learn. Enable it in Settings under Privacy. This first version follows
+the browser's light or dark preference and does not include upstream plugins,
+cloud sync, or the extension's settings popup.
+
 - **Ad blocker**: uses Brave's `adblock` library, with the filter lists that
   uBlock Origin uses
 - **Bitwarden**: a panel in Slint that opens at once and searches as you type,

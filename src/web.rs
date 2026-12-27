@@ -25,6 +25,7 @@ thread_local! {
     /// Pages by number, for calls that come from other threads.
     static PAGES: RefCell<HashMap<u64, std::rc::Weak<Page>>> = RefCell::default();
     static DARK: Cell<bool> = const { Cell::new(true) };
+    static BETTER_SEQTA: Cell<bool> = const { Cell::new(false) };
     static FRAMES: Cell<u64> = const { Cell::new(0) };
     /// Since when a frame has been waiting for the window to be drawn.
     static WAITING: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
@@ -71,6 +72,7 @@ pub fn apply_settings(settings: &crate::settings::Settings) {
     adblock::set_allowed(settings.ads_allowed.clone());
     adblock::set_dnt(settings.do_not_track);
     sponsor::set_enabled(settings.sponsorblock);
+    BETTER_SEQTA.set(settings.better_seqta);
     saves::set_folder(settings.downloads.clone());
     DARK.set(settings.dark_sites);
 }
@@ -765,6 +767,29 @@ impl Page {
         frame.execute_java_script(Some(&script.as_str().into()), None, 0);
     }
 
+    /// Apply the optional BetterSEQTA+ visual port to the main document.
+    pub fn better_seqta(&self) {
+        let Some(frame) = self.browser().and_then(|browser| browser.main_frame()) else {
+            return;
+        };
+        let address = CefString::from(&frame.url()).to_string();
+        if origin(&address).is_none() {
+            return;
+        }
+        let on = BETTER_SEQTA.get();
+        let css = if on {
+            include_str!("better-seqta/theme.css")
+        } else {
+            ""
+        };
+        let css = serde_json::Value::from(css);
+        let script = format!(
+            "{}({on}, {css})",
+            include_str!("better-seqta/apply.js").trim()
+        );
+        frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+    }
+
     /// Put a card or identity in the page, if it is still the same site.
     pub fn fill_item(&self, address: &str, kind: &str, parts: &serde_json::Value) {
         let frame = self.browser().and_then(|b| b.main_frame());
@@ -1362,6 +1387,17 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        fn on_load_end(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _http_status_code: i32,
+        ) {
+            if BETTER_SEQTA.get() && frame.is_some_and(|frame| frame.is_main() != 0) {
+                self.page.better_seqta();
+            }
+        }
+
         fn on_loading_state_change(
             &self,
             _browser: Option<&mut Browser>,
