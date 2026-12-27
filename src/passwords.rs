@@ -2,6 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -14,7 +15,7 @@ use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 use zeroize::Zeroizing;
 
 use crate::{
-    LoginItem, MainWindow, PartItem, Vault,
+    Keyboard, LoginItem, MainWindow, PartItem, Vault,
     fields::{Field, Used},
     vault::{self, Reply},
     web::{Page, origin},
@@ -49,6 +50,54 @@ enum Want {
     Fill,
     Copy(&'static str),
     View,
+    Edit,
+    FillItem,
+}
+
+/// What an item of a kind can have: its name in the vault, what to call it, and
+/// whether it is secret.
+fn form(kind: &str) -> Vec<(&'static str, &'static str, bool)> {
+    let mut all = match kind {
+        "card" => vec![
+            ("holder", "Name on card", false),
+            ("number", "Number", true),
+            ("brand", "Brand", false),
+            ("month", "Expiry month", false),
+            ("year", "Expiry year", false),
+            ("cvv", "Security code", true),
+        ],
+        "identity" => vec![
+            ("title", "Title", false),
+            ("first", "First name", false),
+            ("middle", "Middle name", false),
+            ("last", "Last name", false),
+            ("email", "Email", false),
+            ("phone", "Phone", false),
+            ("address1", "Address", false),
+            ("address2", "Address, line 2", false),
+            ("address3", "Address, line 3", false),
+            ("city", "City", false),
+            ("state", "State", false),
+            ("postcode", "Postcode", false),
+            ("country", "Country", false),
+            ("user", "Username", false),
+            ("ssn", "Social security number", true),
+            ("license", "Licence number", true),
+            ("passport", "Passport number", true),
+        ],
+        _ => Vec::new(),
+    };
+    all.push(("notes", "Notes", false));
+    all
+}
+
+/// An item that is being made or changed.
+struct Editing {
+    id: Option<String>,
+    kind: String,
+    /// What was typed, by the name of the part.
+    typed: HashMap<&'static str, Zeroizing<String>>,
+    password: Option<Zeroizing<String>>,
 }
 
 /// What new passwords can be made of, by the name that the vault knows.
@@ -73,6 +122,8 @@ pub struct Passwords {
     /// The master password that it needed, while it is looked at.
     view_password: RefCell<Option<Zeroizing<String>>>,
     parts: Rc<VecModel<PartItem>>,
+    editing: RefCell<Option<Editing>>,
+    form: Rc<VecModel<PartItem>>,
     style: Cell<usize>,
     /// What needs the master password first.
     guarded: RefCell<Option<(String, Want)>>,
@@ -117,6 +168,8 @@ impl Passwords {
             viewed: RefCell::default(),
             view_password: RefCell::default(),
             parts: Rc::default(),
+            editing: RefCell::default(),
+            form: Rc::default(),
             style: Cell::default(),
             guarded: RefCell::default(),
             changing: RefCell::default(),
@@ -141,6 +194,7 @@ impl Passwords {
         ui.set_logins(all.rows.clone().into());
         ui.set_hints(all.hint_rows.clone().into());
         ui.set_parts(all.parts.clone().into());
+        ui.set_form(all.form.clone().into());
         ui.set_style(STYLES[0].1.into());
         macro_rules! on {
             ($event:ident, |$me:ident $(, $arg:ident)*| $do:expr) => {{
@@ -159,9 +213,12 @@ impl Passwords {
         on!(on_viewed, |me, i| me.want(i as usize, Want::View));
         on!(on_part_chosen, |me, i| me.copy_part(i as usize));
         on!(on_deleted, |me| me.delete());
+        on!(on_form_edited, |me, i, text| me.typed(i as usize, &text));
+        on!(on_kind_chosen, |me, kind| me
+            .later(move |me| me.compose_item(&kind)));
         on!(on_back, |me| me.leave_view());
         on!(on_style_changed, |me| me.next_style());
-        on!(on_compose, |me| me.compose(None));
+        on!(on_compose, |me| me.later(|me| me.compose(None)));
         on!(on_generate, |me| me.generate());
         on!(on_hint_chosen, |me, i| me.take_hint(i as usize));
         on!(on_offer_accepted, |me| me.accept_offer());
@@ -232,6 +289,7 @@ impl Passwords {
         self.page.borrow_mut().take();
         self.guarded.borrow_mut().take();
         self.forget_view();
+        self.forget_form();
         self.changing.borrow_mut().take();
         self.saving.borrow_mut().take();
         self.code_kind.set(None);
@@ -261,7 +319,26 @@ impl Passwords {
         });
     }
 
+    /// Fields that appear during a key press do not get the keyboard.
+    fn later(self: &Rc<Self>, act: impl FnOnce(&Rc<Self>) + 'static) {
+        let me = Rc::downgrade(self);
+        Timer::single_shot(Duration::ZERO, move || {
+            if let Some(me) = me.upgrade().filter(|me| me.is_open()) {
+                act(&me);
+            }
+        });
+    }
+
+    /// Whether Enter is for a button. One that went away cannot say so itself.
+    fn on_button(&self) -> bool {
+        let window = self.window.upgrade();
+        window.is_some_and(|w| w.global::<Keyboard>().get_on_button())
+    }
+
     fn state(&self, state: &str) {
+        if let Some(window) = self.window.upgrade() {
+            window.global::<Keyboard>().set_on_button(false);
+        }
         self.ui(|ui| {
             ui.set_state(state.into());
             ui.set_turn(ui.get_turn().wrapping_add(1));
@@ -386,6 +463,7 @@ impl Passwords {
                 });
             }
             "edit" => self.save(),
+            "item" => self.save_item(),
             "guarded" if self.saving.borrow().is_some() => {
                 self.send(Some(password.to_string()));
             }
@@ -461,6 +539,98 @@ impl Passwords {
     fn pick(self: &Rc<Self>, row: usize) {
         let login = self.kind(row).is_some_and(|k| k == "login");
         self.want(row, if login { Want::Fill } else { Want::View });
+    }
+
+    fn forget_form(&self) {
+        self.editing.borrow_mut().take();
+        self.form.set_vec(Vec::new());
+    }
+
+    /// The form for a new card, identity or note.
+    fn compose_item(&self, kind: &str) {
+        self.ui(|ui| ui.set_edit_name("".into()));
+        self.show_form(None, kind, &Value::Null, None);
+    }
+
+    fn show_form(
+        &self,
+        id: Option<String>,
+        kind: &str,
+        reply: &Value,
+        password: Option<Zeroizing<String>>,
+    ) {
+        let now = |name: &str| {
+            let mut parts = reply["parts"].as_array().into_iter().flatten();
+            parts.find(|p| p["id"] == name)
+        };
+        let rows = form(kind).into_iter().map(|(name, label, secret)| {
+            let there = now(name);
+            PartItem {
+                label: match there {
+                    Some(_) if secret => format!("{label}, empty keeps it").into(),
+                    _ => label.into(),
+                },
+                value: there
+                    .and_then(|p| p["value"].as_str())
+                    .unwrap_or_default()
+                    .into(),
+                secret,
+            }
+        });
+        self.form.set_vec(rows.collect::<Vec<_>>());
+        self.ui(|ui| {
+            ui.set_error("".into());
+            ui.set_edit_new(id.is_none());
+            ui.set_edit_kind(kind.into());
+            ui.set_in_notes(false);
+        });
+        *self.editing.borrow_mut() = Some(Editing {
+            id,
+            kind: kind.into(),
+            typed: HashMap::new(),
+            password,
+        });
+        self.state("item");
+    }
+
+    fn typed(&self, i: usize, text: &str) {
+        if let Some(editing) = &mut *self.editing.borrow_mut()
+            && let Some((name, ..)) = form(&editing.kind).get(i)
+        {
+            editing.typed.insert(name, Zeroizing::new(text.to_owned()));
+        }
+    }
+
+    fn save_item(self: &Rc<Self>) {
+        let name = self.ui(|ui| ui.get_edit_name()).unwrap_or_default();
+        let request = self.editing.borrow().as_ref().map(|editing| {
+            let secrets: Vec<_> = form(&editing.kind).into_iter().filter(|f| f.2).collect();
+            // A secret that was typed and taken away again stays as it was.
+            let kept = |name: &str, text: &str| {
+                text.is_empty() && secrets.iter().any(|(secret, ..)| *secret == name)
+            };
+            let typed = editing
+                .typed
+                .iter()
+                .filter(|(name, text)| !kept(name, text));
+            let parts: serde_json::Map<String, Value> = typed
+                .map(|(name, text)| ((*name).to_owned(), text.as_str().into()))
+                .collect();
+            let mut request = json!({
+                "do": "save_item",
+                "id": editing.id,
+                "kind": editing.kind,
+                "name": name.as_str(),
+                "parts": parts,
+            });
+            if let Some(password) = &editing.password {
+                request["password"] = password.as_str().into();
+            }
+            request
+        });
+        *self.saving.borrow_mut() = request;
+        self.made.set(false);
+        self.send(None);
     }
 
     fn forget_view(&self) {
@@ -645,7 +815,13 @@ impl Passwords {
                 json!({ "do": "fill", "id": id, "page": address })
             }
             Want::Copy(part) => json!({ "do": "copy", "id": id, "part": part }),
-            Want::View => json!({ "do": "view", "id": id }),
+            Want::View | Want::Edit => json!({ "do": "view", "id": id }),
+            Want::FillItem => {
+                let Some(address) = self.address() else {
+                    return self.error("There is no page to fill");
+                };
+                json!({ "do": "fill_item", "id": id, "page": address })
+            }
         };
         let asked_on = request["page"].as_str().map(str::to_owned);
         let password = password.map(Zeroizing::new);
@@ -679,6 +855,24 @@ impl Passwords {
                         me.filled.set(Some(Instant::now()));
                         if let (Some(page), Some(address)) = (page, asked_on) {
                             page.fill(&address, text("user"), text("password"), false);
+                        }
+                    }
+                    Want::Edit => {
+                        me.ui(|ui| ui.set_password("".into()));
+                        let logins = me.logins.borrow();
+                        let item = logins.iter().find(|l| l.id == id).cloned();
+                        drop(logins);
+                        if let Some(item) = item {
+                            me.ui(|ui| ui.set_edit_name(item.name.as_str().into()));
+                            me.show_form(Some(id), &item.kind, &reply, password);
+                        }
+                    }
+                    Want::FillItem => {
+                        let page = me.page.borrow().clone();
+                        me.close();
+                        me.filled.set(Some(Instant::now()));
+                        if let (Some(page), Some(address)) = (page, asked_on) {
+                            page.fill_item(&address, text("kind"), &reply["parts"]);
                         }
                     }
                     Want::View => {
@@ -993,7 +1187,11 @@ impl Passwords {
         let is = |key: Key| text.starts_with(char::from(key));
         let state = self.ui(|ui| ui.get_state()).unwrap_or_default();
         if is(Key::Escape) {
-            if state == "edit" {
+            if state == "item" {
+                self.forget_form();
+                self.ui(|ui| ui.set_error("".into()));
+                self.state("open");
+            } else if state == "edit" {
                 self.ui(|ui| {
                     ui.set_error("".into());
                     ui.set_edit_secret("".into());
@@ -1005,6 +1203,9 @@ impl Passwords {
                 self.close();
             }
             return true;
+        }
+        if state == "view" && is(Key::Return) && self.on_button() {
+            return false;
         }
         if state == "view" {
             let part = self.ui(|ui| ui.get_part()).unwrap_or(0).max(0) as usize;
@@ -1028,6 +1229,14 @@ impl Passwords {
             self.generate();
             return true;
         }
+        if is(Key::Return) && !control && self.on_button() {
+            return false;
+        }
+        // Notes have lines, so there Enter makes one.
+        let in_notes = state == "item" && self.ui(|ui| ui.get_in_notes()).unwrap_or(false);
+        if is(Key::Return) && in_notes && !control {
+            return false;
+        }
         if is(Key::Return) && state != "open" {
             self.submit();
             return true;
@@ -1037,6 +1246,13 @@ impl Passwords {
         }
         let hit = self.ui(|ui| ui.get_hit()).unwrap_or(0).max(0) as usize;
         let count = self.found.borrow().len();
+        if is(Key::Return) && control {
+            let kind = self.kind(hit).unwrap_or_default();
+            if matches!(kind.as_str(), "card" | "identity") {
+                self.want(hit, Want::FillItem);
+            }
+            return true;
+        }
         if is(Key::Return) {
             self.pick(hit);
             return true;
@@ -1053,18 +1269,12 @@ impl Passwords {
                     return true;
                 }
                 "e" if self.kind(hit).is_some_and(|k| k != "login") => {
-                    self.error("Only logins can be changed here so far");
+                    self.later(move |me| me.want(hit, Want::Edit));
                     return true;
                 }
                 key @ ("n" | "e") => {
-                    // Fields that appear during a key press do not get the keyboard.
                     let row = (key == "e").then_some(hit);
-                    let me = Rc::downgrade(self);
-                    Timer::single_shot(Duration::ZERO, move || {
-                        if let Some(me) = me.upgrade().filter(|me| me.is_open()) {
-                            me.compose(row);
-                        }
-                    });
+                    self.later(move |me| me.compose(row));
                     return true;
                 }
                 _ => {}

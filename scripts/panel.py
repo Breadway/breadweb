@@ -41,6 +41,10 @@ FORM = """<!doctype html><title>form</title><body style="margin:0">
 <script>let inner = "";
 onmessage = e => inner = e.data;
 setInterval(() => document.title = `form [${document.forms[0].email.value}] [${p.value}] trap[${trap.value}] frame[${inner}]`, 100)</script>"""
+SHOP = """<!doctype html><title>shop</title><body style="margin:0"><form>
+<input autocomplete=cc-name id=who><input name=cardnumber id=num><select id=mm name=exp_month><option value="">Month<option value=1>01<option value=4>04</select>
+<select id=yy name=exp_year><option>Year<option>2029<option>2030</select><input name=cvc id=cvc><input name=coupon id=other></form>
+<script>setInterval(() => document.title = `shop [${who.value}] [${num.value}] [${mm.value}/${yy.value}] [${cvc.value}] other[${other.value}]`, 100)</script>"""
 FRAME = """<form><input name=user><input type=password id=p></form>
 <script>setInterval(() => parent.postMessage(document.forms[0].user.value + p.value, "*"), 100)</script>"""
 
@@ -50,7 +54,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
-        page = FRAME if self.path == "/frame" else FORM
+        page = {"/frame": FRAME, "/shop": SHOP}.get(self.path, FORM)
         self.wfile.write(page.replace("PORT", str(self.server.server_port)).encode())
 
     def log_message(self, *_):
@@ -319,6 +323,48 @@ def main():
     check("and then it is gone", "Bread card" not in items())
     keys.tap("esc")
     time.sleep(0.4)
+    panel("")
+    keys.tap("n", CTRL)
+    time.sleep(0.7)
+    before = len(items())
+    for _ in range(4):
+        keys.tap("tab")
+    shot("vault-new-kinds")
+    keys.tap("enter")
+    time.sleep(0.5)
+    shot("vault-new-card")
+    check("Enter on a button presses it, and saves nothing", len(items()) == before)
+    keys.type("shopping")
+    for text in ("ann baker", "5555444433331111", "", "4", "2030", "321"):
+        keys.tap("tab")
+        keys.type(text)
+    keys.tap("tab")
+    keys.type("one")
+    keys.tap("enter")
+    keys.type("two")
+    time.sleep(0.4)
+    shot("vault-card-form")
+    keys.tap("enter", CTRL)
+    time.sleep(2.5)
+    check("a card can be added", "shopping" in items(), items()[:3])
+    smoke["visit_url"](f"{here}/shop")
+    expect("a shop", "shop []")
+    panel("shopping")
+    keys.tap("enter", CTRL)
+    expect("Ctrl+Enter fills the card", "[ann baker]", "[5555444433331111]", "[4/2030]", "[321]", "other[]")
+    panel("shopping")
+    keys.tap("e", CTRL)
+    time.sleep(0.8)
+    shot("vault-card-edit")
+    keys.tap("tab")
+    keys.tap("a", CTRL)
+    keys.type("bob")
+    keys.tap("enter")
+    time.sleep(2.5)
+    panel("shopping")
+    keys.tap("enter", CTRL)
+    expect("a change is saved, and the rest is kept", "[bob]", "[5555444433331111]", "[321]")
+    time.sleep(0.5)
     panel("miller")
     keys.tap("i", CTRL)
     time.sleep(0.6)
@@ -350,7 +396,7 @@ def main():
         "nothing secret is in the log",
         not any(
             s in open(home + "/breadweb.log").read()
-            for s in ("s3cret", vault["MASTER"], "gold", "pw77", "firstpass", "otherpass", "4111111111111234")
+            for s in ("s3cret", vault["MASTER"], "gold", "pw77", "firstpass", "otherpass", "4111111111111234", "5555444433331111")
         ),
     )
     smoke["stop"](app)

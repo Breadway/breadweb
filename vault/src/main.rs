@@ -8,6 +8,7 @@ mod site;
 mod vault;
 
 use std::{
+    collections::HashMap,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
     sync::Arc,
@@ -65,6 +66,19 @@ enum Request {
     },
     View {
         id: String,
+        password: Option<Secret>,
+    },
+    /// Without an id, it is a new item. Parts that are not given stay.
+    SaveItem {
+        id: Option<String>,
+        kind: String,
+        name: String,
+        parts: HashMap<String, Secret>,
+        password: Option<Secret>,
+    },
+    FillItem {
+        id: String,
+        page: Url,
         password: Option<Secret>,
     },
     /// Puts it in the trash.
@@ -301,6 +315,26 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
         Request::Generate { style, length } => {
             return Ok(json!({ "text": *save::generate(style, length) }));
         }
+        Request::SaveItem {
+            id,
+            kind,
+            name,
+            parts,
+            password,
+        } => {
+            sync(all).await.context("the server did not answer")?;
+            let (draft, tokens) = {
+                let vault = all.vault.lock().await;
+                let password = password.as_ref().map(|p| p.as_str());
+                let draft = tokio::task::block_in_place(|| {
+                    vault.item_draft(id.as_deref(), &kind, &name, &parts, password)
+                })?;
+                (draft, vault.tokens().context("log in first")?)
+            };
+            draft.send(&tokens.0).await?;
+            let _ = sync(all).await;
+            return Ok(json!({}));
+        }
         Request::Delete { id, password } => {
             let (place, tokens) = {
                 let vault = all.vault.lock().await;
@@ -364,6 +398,13 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
             let (user, secret) = tokio::task::block_in_place(|| vault.fill(&id, &page, password))?;
             json!({ "user": *user, "password": *secret })
         }
+        Request::FillItem { id, page, password } => {
+            let password = text(&password);
+            let password = password.as_ref().map(|p| p.as_str());
+            let (kind, parts) =
+                tokio::task::block_in_place(|| vault.fill_item(&id, &page, password))?;
+            json!({ "kind": kind, "parts": parts })
+        }
         Request::View { id, password } => {
             let password = text(&password);
             let password = password.as_ref().map(|p| p.as_str());
@@ -380,6 +421,7 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
         | Request::Save { .. }
         | Request::Generate { .. }
         | Request::Delete { .. }
+        | Request::SaveItem { .. }
         | Request::PasskeyList { .. }
         | Request::PasskeyGet { .. }
         | Request::PasskeyCounter { .. }

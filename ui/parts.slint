@@ -84,6 +84,11 @@ export component IconButton inherits Rectangle {
     }
 }
 
+export global Keyboard {
+    // Enter is for the button that has the keyboard, and not for the panel.
+    in-out property <bool> on-button;
+}
+
 export component Button inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
@@ -109,6 +114,10 @@ export component Button inherits Rectangle {
     border-color: Theme.fg;
     keys := FocusScope {
         focus-on-click: false;
+        // In this order, unlike changes of has-focus, when it goes from one
+        // button to the next.
+        focus-lost => { Keyboard.on-button = false; }
+        focus-gained => { Keyboard.on-button = true; }
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
                 root.clicked();
@@ -168,6 +177,7 @@ export component Field inherits Rectangle {
     in property <string> hint;
     in property <length> font-size: Theme.text-body;
     in property <bool> secret;
+    out property <bool> focused: input.has-focus;
     callback edited(string);
     callback accepted;
     height: Theme.size-button;

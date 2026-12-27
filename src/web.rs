@@ -765,6 +765,22 @@ impl Page {
         frame.execute_java_script(Some(&script.as_str().into()), None, 0);
     }
 
+    /// Put a card or identity in the page, if it is still the same site.
+    pub fn fill_item(&self, address: &str, kind: &str, parts: &serde_json::Value) {
+        let frame = self.browser().and_then(|b| b.main_frame());
+        let (Some(frame), Some(origin)) = (frame, origin(address)) else {
+            return;
+        };
+        let text = |t: &str| serde_json::Value::from(t).to_string();
+        let script = format!(
+            "{}({}, {}, {parts})",
+            include_str!("fill-item.js").trim_end(),
+            text(&origin),
+            text(kind),
+        );
+        frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+    }
+
     pub fn choose(&self, choice: Choice) {
         let Some(browser) = self.browser() else {
             return;

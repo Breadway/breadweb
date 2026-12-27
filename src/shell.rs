@@ -15,8 +15,8 @@ use cef::{RequestContext, RequestContextSettings, request_context_create_context
 use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 
 use crate::{
-    BrowserItem, Hit, Icons, Library, MainWindow, MenuItem, SaveItem, SettingItem, SpaceItem,
-    TabItem, Theme,
+    BrowserItem, Hit, Icons, Keyboard, Library, MainWindow, MenuItem, SaveItem, SettingItem,
+    SpaceItem, TabItem, Theme,
     browse::{Bookmarks, History},
     downloads::Downloads,
     gpu::Gpu,
@@ -1377,6 +1377,9 @@ impl Shell {
                 self.choose(self.choice.get());
                 return true;
             }
+            if is(Key::Return) && window.global::<Keyboard>().get_on_button() {
+                return false;
+            }
             if is(Key::Return) {
                 self.save_space();
                 return true;
@@ -1695,6 +1698,7 @@ impl Shell {
         if let Some(window) = self.window.upgrade() {
             self.passwords.close();
             window.global::<Library>().set_open(false);
+            window.global::<Keyboard>().set_on_button(false);
             window.set_ask_open(false);
             window.set_editor_open(false);
             window.invoke_focus_page();

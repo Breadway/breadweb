@@ -137,6 +137,92 @@ async fn ask(request: RequestBuilder, token: &str) -> Result<Value> {
     }
 }
 
+/// A card, identity, note or key on its way to the server, already encrypted.
+pub struct ItemDraft {
+    /// Where all items are.
+    pub all: String,
+    pub id: Option<String>,
+    pub key: Option<String>,
+    pub kind: &'static str,
+    pub name: String,
+    /// What changes, by the name that the server has for it. `notes` belongs to
+    /// the item itself.
+    pub parts: Vec<(&'static str, Option<String>)>,
+}
+
+impl ItemDraft {
+    pub async fn send(self, token: &str) -> Result<()> {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        match &self.id {
+            None => ask(client.post(&self.all).json(&self.fresh()?), token).await?,
+            Some(id) => {
+                let one = format!("{}/{id}", self.all);
+                let now = ask(client.get(&one), token).await?;
+                ask(client.put(one).json(&self.change(now)?), token).await?
+            }
+        };
+        Ok(())
+    }
+
+    /// Its number, and the name of its own part of an item.
+    fn place(&self) -> Result<(u8, &'static str)> {
+        Ok(match self.kind {
+            "note" => (2, "secureNote"),
+            "card" => (3, "card"),
+            "identity" => (4, "identity"),
+            "ssh" => (5, "sshKey"),
+            _ => bail!("that kind of item is saved in another way"),
+        })
+    }
+
+    fn put(&self, item: &mut Value, place: &str) {
+        item["name"] = self.name.as_str().into();
+        for (name, text) in &self.parts {
+            let text = Value::from(text.clone());
+            if *name == "notes" {
+                item["notes"] = text;
+            } else {
+                item[place][*name] = text;
+            }
+        }
+    }
+
+    fn fresh(&self) -> Result<Value> {
+        let (number, place) = self.place()?;
+        ensure!(self.kind != "ssh", "SSH keys cannot be made here");
+        let mut item = json!({ "type": number, "notes": null, "favorite": false, "reprompt": 0 });
+        item[place] = if self.kind == "note" {
+            json!({ "type": 0 })
+        } else {
+            json!({})
+        };
+        self.put(&mut item, place);
+        Ok(item)
+    }
+
+    fn change(&self, mut now: Value) -> Result<Value> {
+        let (_, place) = self.place()?;
+        ensure!(
+            now["key"].as_str() == self.key.as_deref(),
+            "it was changed somewhere else, so try again"
+        );
+        ensure!(now[place].is_object(), "it is another kind of item");
+        let mut item = Map::new();
+        for name in KEPT.into_iter().filter(|n| *n != "login").chain([place]) {
+            if let Some(value) = now.get_mut(name) {
+                item.insert(name.into(), value.take());
+            }
+        }
+        item.insert("lastKnownRevisionDate".into(), now["revisionDate"].take());
+        let mut item = Value::Object(item);
+        self.put(&mut item, place);
+        Ok(item)
+    }
+}
+
 /// Put an item in the trash, where Bitwarden keeps it for 30 days.
 pub async fn trash(place: &str, token: &str) -> Result<()> {
     let client = Client::builder()
@@ -212,6 +298,31 @@ pub fn generate(style: Style, length: Option<usize>) -> Secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_a_card_keeps_the_rest_of_it() {
+        let draft = ItemDraft {
+            all: String::new(),
+            id: Some("1".into()),
+            key: None,
+            kind: "card",
+            name: "n".into(),
+            parts: vec![("brand", None), ("notes", Some("x".into()))],
+        };
+        let now = json!({
+            "type": 3, "key": null, "name": "old", "notes": null, "fields": [1],
+            "card": { "brand": "b", "number": "c", "new": "d" }, "revisionDate": "r",
+        });
+        let item = draft.change(now).unwrap();
+        assert_eq!(
+            item["card"],
+            json!({ "brand": null, "number": "c", "new": "d" })
+        );
+        assert_eq!(item["fields"], json!([1]));
+        assert_eq!((&item["name"], &item["notes"]), (&json!("n"), &json!("x")));
+        assert!(draft.change(json!({ "key": null, "card": null })).is_err());
+        assert!(draft.change(json!({ "key": "k", "card": {} })).is_err());
+    }
 
     #[test]
     fn new_passwords_have_their_style() {

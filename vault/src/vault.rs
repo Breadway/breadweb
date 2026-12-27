@@ -17,7 +17,10 @@ use serde_json::{Value, json};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::{save::Draft, site};
+use crate::{
+    save::{Draft, ItemDraft},
+    site,
+};
 
 pub type Secret = Zeroizing<String>;
 
@@ -224,6 +227,40 @@ fn parts(entry: &Entry) -> Vec<(String, String, bool, &str)> {
         Some((format!("field.{i}"), label, hidden, text))
     });
     all.chain(fields).collect()
+}
+
+/// What the server calls a part that can be changed.
+fn server_name(kind: &str, part: &str) -> Option<&'static str> {
+    Some(match (kind, part) {
+        (_, "notes") => "notes",
+        ("card", "holder") => "cardholderName",
+        ("card", "number") => "number",
+        ("card", "brand") => "brand",
+        ("card", "month") => "expMonth",
+        ("card", "year") => "expYear",
+        ("card", "cvv") => "code",
+        ("identity", part) => match part {
+            "title" => "title",
+            "first" => "firstName",
+            "middle" => "middleName",
+            "last" => "lastName",
+            "user" => "username",
+            "email" => "email",
+            "phone" => "phone",
+            "address1" => "address1",
+            "address2" => "address2",
+            "address3" => "address3",
+            "city" => "city",
+            "state" => "state",
+            "postcode" => "postalCode",
+            "country" => "country",
+            "ssn" => "ssn",
+            "license" => "licenseNumber",
+            "passport" => "passportNumber",
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 struct Known {
@@ -911,6 +948,71 @@ impl Vault {
                 .map(|p| seal(&p.origin().ascii_serialization()))
                 .transpose()?,
         })
+    }
+
+    /// An item that is not a login, to save. An empty part is taken away.
+    pub fn item_draft(
+        &self,
+        id: Option<&str>,
+        kind: &str,
+        name: &str,
+        parts: &HashMap<String, Secret>,
+        password: Option<&str>,
+    ) -> Result<ItemDraft> {
+        ensure!(!name.trim().is_empty(), "it needs a name");
+        let open = self.opened()?;
+        let found = id.map(|id| self.entry(id, password)).transpose()?;
+        let kinds = ["card", "identity", "note", "ssh"];
+        let kind = kinds.into_iter().find(|k| *k == kind);
+        let kind = kind.context("there is no such kind of item")?;
+        if let Some((_, known, _)) = found {
+            ensure!(known.login.kind == kind, "it is another kind of item");
+        }
+        let entry = found.map(|(entry, ..)| entry);
+        let (keys, own) = match entry {
+            Some(entry) => open.keys(entry)?,
+            None => (&open.own, None),
+        };
+        let keys = own.as_ref().unwrap_or(keys);
+        let seal = |text: &str| {
+            let sealed = CipherString::encrypt_symmetric(keys, text.as_bytes())?;
+            anyhow::Ok(sealed.to_string())
+        };
+        let parts = parts.iter().map(|(part, text)| {
+            let name = server_name(kind, part);
+            let name = name.with_context(|| format!("{part} cannot be changed"))?;
+            let text = (!text.is_empty()).then(|| seal(text)).transpose()?;
+            anyhow::Ok((name, text))
+        });
+        Ok(ItemDraft {
+            all: format!("{}/ciphers", self.config.base_url()),
+            id: id.map(str::to_owned),
+            key: entry.and_then(|e| e.key.clone()),
+            kind,
+            name: seal(name.trim())?,
+            parts: parts.collect::<Result<_>>()?,
+        })
+    }
+
+    /// A whole card or identity, for a page that the user chose it for.
+    pub fn fill_item(
+        &self,
+        id: &str,
+        page: &Url,
+        password: Option<&str>,
+    ) -> Result<(&'static str, HashMap<String, Secret>)> {
+        let here = matches!(page.host_str(), Some("localhost" | "127.0.0.1"));
+        ensure!(page.scheme() == "https" || here, "this page is not secure");
+        let (entry, known, open) = self.entry(id, password)?;
+        let kind = known.login.kind;
+        ensure!(
+            matches!(kind, "card" | "identity"),
+            "only cards and identities are filled this way"
+        );
+        let all = parts(entry).into_iter();
+        let all = all.filter(|(id, ..)| server_name(kind, id).is_some() && id != "notes");
+        let all = all.map(|(id, _, _, text)| Ok((id, open.read(entry, text)?)));
+        Ok((kind, all.collect::<Result<_>>()?))
     }
 
     /// One part of a login, for the user to copy.

@@ -370,10 +370,34 @@ def main():
         and vault.ask("delete", id=ids["Guarded"]) == {"error": "guarded"},
     )
     check("a card is not filled", "password" not in vault.ask("fill", id=ids["Bread card"], page="https://bakery.com"))
+    made = vault.ask("save_item", kind="card", name="New card", parts={"number": "5555 4444", "holder": "Me"})
+    check("adding a card", made == {}, made)
+    find = lambda name: next(l for l in vault.ask("list")["logins"] if l["name"] == name)
+    new = find("New card")
+    vault.ask("save_item", id=new["id"], kind="card", name="Better card", parts={"holder": "", "notes": "a\nb"})
+    seen = {p["id"]: p["value"] for p in vault.ask("view", id=new["id"])["parts"]}
+    check(
+        "changing it leaves the rest",
+        seen == {"number": None, "notes": "a\nb"} and vault.ask("copy", id=new["id"], part="number")["text"] == "5555 4444",
+        seen,
+    )
+    vault.ask("save_item", id=ids["Recipe"], kind="note", name="Recipe", parts={"notes": "rye"})
+    seen = {p["label"]: p["value"] for p in vault.ask("view", id=ids["Recipe"])["parts"]}
+    check("a note keeps its fields and folder", seen["Notes"] == "rye" and seen["Oven"] == "hot" and find("Recipe")["folder"] == "Kitchen", seen)
+    check(
+        "an item cannot become another kind",
+        "error" in vault.ask("save_item", id=ids["Recipe"], kind="card", name="x", parts={})
+        and "error" in vault.ask("save_item", id=ids["Guarded"], kind="card", name="x", parts={}),
+    )
+    whole = vault.ask("fill_item", id=new["id"], page="https://shop.com/")
+    check("a card can be filled", whole == {"kind": "card", "parts": {"number": "5555 4444"}}, whole)
+    check("but not over an insecure connection", "parts" not in vault.ask("fill_item", id=new["id"], page="http://shop.com/"))
+    check("and a login is never filled that way", "parts" not in vault.ask("fill_item", id=ids["Bakery"], page="https://shop.com/"))
+    vault.ask("delete", id=new["id"])
     check("deleting", vault.ask("delete", id=ids["Me"]) == {})
     left = [l["name"] for l in vault.ask("list")["logins"]]
     trash = [c for c in account.get("/api/sync?excludeDomains=true")["ciphers"] if c.get("deletedDate")]
-    check("puts it in the trash", "Me" not in left and [c["id"] for c in trash] == [ids["Me"]], left)
+    check("puts it in the trash", "Me" not in left and ids["Me"] in [c["id"] for c in trash], left)
     words = vault.ask("generate", style="words", length=4)["text"]
     pin = vault.ask("generate", style="pin", length=8)["text"]
     check("passwords come in other styles", words.count("-") >= 3 and len(pin) == 8 and pin.isdigit(), (words, pin))

@@ -46,8 +46,8 @@ mod ui {
     slint::include_modules!();
 }
 pub use ui::{
-    BrowserItem, Hit, Icons, Library, LoginItem, MainWindow, MenuItem, PartItem, Passkey, SaveItem,
-    SettingItem, SpaceItem, TabItem, Theme, Vault,
+    BrowserItem, Hit, Icons, Keyboard, Library, LoginItem, MainWindow, MenuItem, PartItem, Passkey,
+    SaveItem, SettingItem, SpaceItem, TabItem, Theme, Vault,
 };
 
 /// CEF may have work that it does not ask for, so it is never left for longer.
