@@ -40,6 +40,7 @@ struct Login {
     user: String,
     site: String,
     has_code: bool,
+    favourite: bool,
     kind: String,
     /// What a search looks through.
     words: String,
@@ -52,6 +53,22 @@ enum Want {
     View,
     Edit,
     FillItem,
+    /// Delete it for good.
+    Purge,
+}
+
+impl Login {
+    fn row(&self, here: bool) -> LoginItem {
+        LoginItem {
+            name: self.name.as_str().into(),
+            user: self.user.as_str().into(),
+            site: self.site.as_str().into(),
+            here,
+            has_code: self.has_code,
+            favourite: self.favourite,
+            kind: self.kind.as_str().into(),
+        }
+    }
 }
 
 /// What an item of a kind can have: its name in the vault, what to call it, and
@@ -123,6 +140,9 @@ pub struct Passwords {
     view_password: RefCell<Option<Zeroizing<String>>>,
     parts: Rc<VecModel<PartItem>>,
     editing: RefCell<Option<Editing>>,
+    /// The names of the items in the trash, as the vault knows them.
+    trashed: RefCell<Vec<String>>,
+    trash: Rc<VecModel<LoginItem>>,
     form: Rc<VecModel<PartItem>>,
     style: Cell<usize>,
     /// What needs the master password first.
@@ -169,6 +189,8 @@ impl Passwords {
             view_password: RefCell::default(),
             parts: Rc::default(),
             editing: RefCell::default(),
+            trashed: RefCell::default(),
+            trash: Rc::default(),
             form: Rc::default(),
             style: Cell::default(),
             guarded: RefCell::default(),
@@ -195,6 +217,7 @@ impl Passwords {
         ui.set_hints(all.hint_rows.clone().into());
         ui.set_parts(all.parts.clone().into());
         ui.set_form(all.form.clone().into());
+        ui.set_trash(all.trash.clone().into());
         ui.set_style(STYLES[0].1.into());
         macro_rules! on {
             ($event:ident, |$me:ident $(, $arg:ident)*| $do:expr) => {{
@@ -213,6 +236,11 @@ impl Passwords {
         on!(on_viewed, |me, i| me.want(i as usize, Want::View));
         on!(on_part_chosen, |me, i| me.copy_part(i as usize));
         on!(on_deleted, |me| me.delete());
+        on!(on_favoured, |me| me.favour_viewed());
+        on!(on_trash_opened, |me| me.later(|me| me.show_trash()));
+        on!(on_restored, |me| me.restore());
+        on!(on_purged, |me| me.purge());
+        on!(on_trash_left, |me| me.later(|me| me.leave_trash()));
         on!(on_form_edited, |me, i, text| me.typed(i as usize, &text));
         on!(on_kind_chosen, |me, kind| me
             .later(move |me| me.compose_item(&kind)));
@@ -290,6 +318,7 @@ impl Passwords {
         self.guarded.borrow_mut().take();
         self.forget_view();
         self.forget_form();
+        self.forget_trash();
         self.changing.borrow_mut().take();
         self.saving.borrow_mut().take();
         self.code_kind.set(None);
@@ -405,14 +434,7 @@ impl Passwords {
         let typed = wanted.join(" ");
         found.sort_by_key(|i| (*i >= self.here.get(), distance(&logins[*i].name, &typed)));
         found.truncate(ROWS);
-        let rows = found.iter().map(|i| LoginItem {
-            name: logins[*i].name.as_str().into(),
-            user: logins[*i].user.as_str().into(),
-            site: logins[*i].site.as_str().into(),
-            here: *i < self.here.get(),
-            has_code: logins[*i].has_code,
-            kind: logins[*i].kind.as_str().into(),
-        });
+        let rows = found.iter().map(|i| logins[*i].row(*i < self.here.get()));
         self.rows.set_vec(rows.collect::<Vec<_>>());
         *self.found.borrow_mut() = found;
         self.ui(|ui| ui.set_hit(0));
@@ -660,6 +682,7 @@ impl Passwords {
         let names = parts.iter().map(|part| text(part, "id")).collect();
         self.ui(|ui| {
             ui.set_view_name(login.name.as_str().into());
+            ui.set_view_favourite(login.favourite);
             ui.set_part(0);
             ui.set_armed(false);
         });
@@ -716,6 +739,107 @@ impl Passwords {
             }
             Err(error) => me.error(&error),
         });
+    }
+
+    /// Make an item a favourite, or no longer. It moves when the panel opens
+    /// again, and not under the user's hands.
+    fn favour(self: &Rc<Self>, id: String) {
+        let now = self
+            .logins
+            .borrow()
+            .iter()
+            .any(|l| l.id == id && l.favourite);
+        let request = json!({ "do": "favourite", "id": id, "on": !now });
+        self.ask(request, move |me, reply| {
+            if let Err(error) = reply {
+                return me.error(&error);
+            }
+            let mut logins = me.logins.borrow_mut();
+            let Some(i) = logins.iter().position(|l| l.id == id) else {
+                return;
+            };
+            logins[i].favourite = !now;
+            if let Some(row) = me.found.borrow().iter().position(|f| *f == i) {
+                me.rows.set_row_data(row, logins[i].row(i < me.here.get()));
+            }
+            if me.viewed.borrow().as_ref().is_some_and(|v| v.0.id == id) {
+                me.ui(|ui| ui.set_view_favourite(!now));
+            }
+        });
+    }
+
+    fn favour_viewed(self: &Rc<Self>) {
+        let id = self.viewed.borrow().as_ref().map(|v| v.0.id.clone());
+        if let Some(id) = id {
+            self.favour(id);
+        }
+    }
+
+    fn forget_trash(&self) {
+        self.trashed.borrow_mut().clear();
+        self.trash.set_vec(Vec::new());
+        self.ui(|ui| ui.set_armed(false));
+    }
+
+    fn show_trash(self: &Rc<Self>) {
+        self.ask(json!({ "do": "trash" }), |me, reply| {
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(error) => return me.error(&error),
+            };
+            let items: Vec<&Value> = reply["items"].as_array().into_iter().flatten().collect();
+            let text = |i: &Value, name: &str| i[name].as_str().unwrap_or_default().to_owned();
+            let rows = items.iter().map(|i| LoginItem {
+                name: text(i, "name").into(),
+                user: format!("Deleted on {}", text(i, "deleted")).into(),
+                kind: text(i, "kind").into(),
+                ..Default::default()
+            });
+            me.trash.set_vec(rows.collect::<Vec<_>>());
+            *me.trashed.borrow_mut() = items.iter().map(|i| text(i, "id")).collect();
+            me.ui(|ui| {
+                ui.set_error("".into());
+                ui.set_password("".into());
+                let last = items.len().saturating_sub(1) as i32;
+                ui.set_trash_hit(ui.get_trash_hit().clamp(0, last));
+                ui.set_armed(false);
+            });
+            me.state("trash");
+        });
+    }
+
+    fn leave_trash(self: &Rc<Self>) {
+        self.forget_trash();
+        self.ui(|ui| {
+            ui.set_error("".into());
+            ui.set_trash_hit(0);
+        });
+        self.list();
+    }
+
+    fn trash_hit(&self) -> Option<String> {
+        let hit = self.ui(|ui| ui.get_trash_hit())?.max(0) as usize;
+        self.trashed.borrow().get(hit).cloned()
+    }
+
+    fn restore(self: &Rc<Self>) {
+        let Some(id) = self.trash_hit() else { return };
+        self.ask(
+            json!({ "do": "restore", "id": id }),
+            |me, reply| match reply {
+                Ok(_) => me.show_trash(),
+                Err(error) => me.error(&error),
+            },
+        );
+    }
+
+    fn purge(self: &Rc<Self>) {
+        let Some(id) = self.trash_hit() else { return };
+        if self.ui(|ui| ui.get_armed()).unwrap_or(false) {
+            self.get(id, Want::Purge, None);
+        } else {
+            self.ui(|ui| ui.set_armed(true));
+        }
     }
 
     fn save(self: &Rc<Self>) {
@@ -822,6 +946,7 @@ impl Passwords {
                 };
                 json!({ "do": "fill_item", "id": id, "page": address })
             }
+            Want::Purge => json!({ "do": "purge", "id": id }),
         };
         let asked_on = request["page"].as_str().map(str::to_owned);
         let password = password.map(Zeroizing::new);
@@ -879,6 +1004,7 @@ impl Passwords {
                         me.ui(|ui| ui.set_password("".into()));
                         me.show_view(&id, &reply, password);
                     }
+                    Want::Purge => me.show_trash(),
                     Want::Copy(_) => match me.copy(text("text")) {
                         Ok(()) => me.close(),
                         Err(error) => me.error(&format!("It was not copied: {error}")),
@@ -933,14 +1059,7 @@ impl Passwords {
         if logins.is_empty() && !locked {
             return;
         }
-        let rows = logins.iter().map(|l| LoginItem {
-            name: l.name.as_str().into(),
-            user: l.user.as_str().into(),
-            site: l.site.as_str().into(),
-            here: true,
-            has_code: l.has_code,
-            kind: l.kind.as_str().into(),
-        });
+        let rows = logins.iter().map(|l| l.row(true));
         let mut rows: Vec<_> = rows.collect();
         if locked {
             rows.push(LoginItem {
@@ -1199,13 +1318,33 @@ impl Passwords {
                 self.state("open");
             } else if state == "view" {
                 self.leave_view();
+            } else if state == "trash" {
+                self.leave_trash();
             } else {
                 self.close();
             }
             return true;
         }
-        if state == "view" && is(Key::Return) && self.on_button() {
+        if matches!(state.as_str(), "view" | "trash") && is(Key::Return) && self.on_button() {
             return false;
+        }
+        if state == "trash" {
+            let hit = self.ui(|ui| ui.get_trash_hit()).unwrap_or(0).max(0) as usize;
+            let count = self.trash.row_count();
+            if is(Key::Return) {
+                self.restore();
+            } else if count > 0 && (is(Key::UpArrow) || is(Key::DownArrow)) {
+                let step = if is(Key::UpArrow) { count - 1 } else { 1 };
+                self.ui(|ui| {
+                    ui.set_trash_hit(((hit + step) % count) as i32);
+                    ui.set_armed(false);
+                });
+            } else if is(Key::Delete) {
+                self.purge();
+            } else {
+                return control;
+            }
+            return true;
         }
         if state == "view" {
             let part = self.ui(|ui| ui.get_part()).unwrap_or(0).max(0) as usize;
@@ -1220,6 +1359,8 @@ impl Passwords {
                 });
             } else if is(Key::Delete) {
                 self.delete();
+            } else if control && !shift && text.eq_ignore_ascii_case("d") {
+                self.favour_viewed();
             } else {
                 return control;
             }
@@ -1266,6 +1407,14 @@ impl Passwords {
             match text.to_ascii_lowercase().as_str() {
                 "i" => {
                     self.want(hit, Want::View);
+                    return true;
+                }
+                "d" => {
+                    let found = self.found.borrow().get(hit).copied();
+                    let id = found.map(|i| self.logins.borrow()[i].id.clone());
+                    if let Some(id) = id {
+                        self.favour(id);
+                    }
                     return true;
                 }
                 "e" if self.kind(hit).is_some_and(|k| k != "login") => {
@@ -1318,6 +1467,7 @@ fn logins(reply: &Value, most: usize) -> Vec<Login> {
             kind,
             id: text(l, "id"),
             has_code: l["has_code"] == true,
+            favourite: l["favourite"] == true,
             name,
             user,
             site,

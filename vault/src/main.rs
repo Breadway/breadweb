@@ -86,6 +86,20 @@ enum Request {
         id: String,
         password: Option<Secret>,
     },
+    /// What is in the trash.
+    Trash,
+    Restore {
+        id: String,
+    },
+    /// Deletes something in the trash for good.
+    Purge {
+        id: String,
+        password: Option<Secret>,
+    },
+    Favourite {
+        id: String,
+        on: bool,
+    },
     Generate {
         #[serde(default)]
         style: save::Style,
@@ -150,25 +164,40 @@ async fn sync(all: &Shared) -> Result<()> {
     all.vault.lock().await.take(&tokens, fresh)
 }
 
-async fn refresh_passkeys(all: &Shared) -> Result<()> {
-    let (server, access, refresh) = all.vault.lock().await.api()?;
-    let list = match save::fetch_passkeys(&server, &access).await? {
-        save::SyncedPasskeys::Done(list) => list,
-        save::SyncedPasskeys::Unauthorized => {
+/// Get what rbw leaves out of a sync.
+async fn refresh_extras(all: &Shared) -> Result<()> {
+    let (account, (server, access, refresh)) = {
+        let vault = all.vault.lock().await;
+        (vault.account(), vault.api()?)
+    };
+    let extras = match save::fetch_extras(&server, &access).await? {
+        save::Synced::Done(extras) => extras,
+        save::Synced::Unauthorized => {
             // The short-lived token may have run out; a sync gets a new one.
             let tokens = (access, refresh);
             let fresh = vault::ask(&tokens.0, &tokens.1).await?;
             all.vault.lock().await.take(&tokens, fresh)?;
             let access = all.vault.lock().await.access_token()?;
-            match save::fetch_passkeys(&server, &access).await? {
-                save::SyncedPasskeys::Done(list) => list,
-                save::SyncedPasskeys::Unauthorized => {
+            match save::fetch_extras(&server, &access).await? {
+                save::Synced::Done(extras) => extras,
+                save::Synced::Unauthorized => {
                     anyhow::bail!("the server refused the login, so log in again")
                 }
             }
         }
     };
-    all.vault.lock().await.set_raw_passkeys(list);
+    all.vault.lock().await.set_extras(&account, extras);
+    Ok(())
+}
+
+/// Do something with an item, with a new token if this one has run out.
+async fn act(all: &Shared, place: &str, act: save::Act) -> Result<()> {
+    let tokens = all.vault.lock().await.tokens().context("log in first")?;
+    if save::act(place, act, &tokens.0).await.is_err() {
+        sync(all).await.context("the server did not answer")?;
+        let tokens = all.vault.lock().await.tokens().context("log in first")?;
+        save::act(place, act, &tokens.0).await?;
+    }
     Ok(())
 }
 
@@ -180,7 +209,7 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
     let request = match request {
         Request::PasskeyList { rp_id } => {
             let loaded = all.vault.lock().await.raw_passkeys_loaded();
-            if !loaded && let Err(error) = refresh_passkeys(all).await {
+            if !loaded && let Err(error) = refresh_extras(all).await {
                 let still = all.vault.lock().await.raw_passkeys_loaded();
                 if !still {
                     return Err(error.context("the passkeys could not be loaded"));
@@ -286,6 +315,7 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
     let mut vault = match request {
         Request::Sync => {
             sync(all).await?;
+            refresh_extras(all).await?;
             return Ok(json!({}));
         }
         Request::Save {
@@ -336,19 +366,41 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
             return Ok(json!({}));
         }
         Request::Delete { id, password } => {
-            let (place, tokens) = {
+            let place = {
                 let vault = all.vault.lock().await;
                 let password = password.as_ref().map(|p| p.as_str());
-                let place = tokio::task::block_in_place(|| vault.place(&id, password))?;
-                (place, vault.tokens().context("log in first")?)
+                tokio::task::block_in_place(|| vault.place(&id, password))?
             };
-            // A sync gets a new token if this one has run out.
-            if save::trash(&place, &tokens.0).await.is_err() {
-                sync(all).await.context("the server did not answer")?;
-                let tokens = all.vault.lock().await.tokens().context("log in first")?;
-                save::trash(&place, &tokens.0).await?;
-            }
+            act(all, &place, save::Act::Trash).await?;
             let _ = sync(all).await;
+            return Ok(json!({}));
+        }
+        Request::Trash => {
+            refresh_extras(all).await?;
+            return Ok(json!({ "items": all.vault.lock().await.trash()? }));
+        }
+        Request::Restore { id } => {
+            let place = all.vault.lock().await.trashed_place(&id, false, None)?;
+            act(all, &place, save::Act::Restore).await?;
+            let _ = sync(all).await;
+            let _ = refresh_extras(all).await;
+            return Ok(json!({}));
+        }
+        Request::Purge { id, password } => {
+            // It may have been restored somewhere else since.
+            refresh_extras(all).await?;
+            let place = {
+                let vault = all.vault.lock().await;
+                let password = password.as_ref().map(|p| p.as_str());
+                tokio::task::block_in_place(|| vault.trashed_place(&id, true, password))?
+            };
+            act(all, &place, save::Act::Purge).await?;
+            return Ok(json!({}));
+        }
+        Request::Favourite { id, on } => {
+            let place = all.vault.lock().await.listed_place(&id)?;
+            act(all, &place, save::Act::Favourite(on)).await?;
+            all.vault.lock().await.set_favourite(&id, on);
             return Ok(json!({}));
         }
         _ => all.vault.lock().await,
@@ -366,8 +418,14 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
             kind,
         } => {
             let code = code.as_ref().map(|c| (kind.unwrap_or(0), c.as_str()));
-            match vault.login(&server, &email, &password, code).await? {
-                LoggedIn::Yes => json!({}),
+            let done = vault.login(&server, &email, &password, code).await?;
+            match done {
+                LoggedIn::Yes => {
+                    drop(vault);
+                    // Without it, only the favourites are missing.
+                    let _ = refresh_extras(all).await;
+                    json!({})
+                }
                 LoggedIn::Code(kind, from) => json!({ "code_from": from, "kind": kind }),
             }
         }
@@ -421,6 +479,10 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
         | Request::Save { .. }
         | Request::Generate { .. }
         | Request::Delete { .. }
+        | Request::Trash
+        | Request::Restore { .. }
+        | Request::Purge { .. }
+        | Request::Favourite { .. }
         | Request::SaveItem { .. }
         | Request::PasskeyList { .. }
         | Request::PasskeyGet { .. }
@@ -561,7 +623,9 @@ async fn run() -> Result<()> {
     tokio::spawn(async move {
         loop {
             // Not being online is normal, and so is having no account.
-            let _ = sync(&syncing).await;
+            if sync(&syncing).await.is_ok() {
+                let _ = refresh_extras(&syncing).await;
+            }
             tokio::time::sleep(SYNC_EVERY).await;
         }
     });

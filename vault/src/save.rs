@@ -223,14 +223,34 @@ impl ItemDraft {
     }
 }
 
-/// Put an item in the trash, where Bitwarden keeps it for 30 days.
-pub async fn trash(place: &str, token: &str) -> Result<()> {
+/// What can be done with a whole item.
+#[derive(Clone, Copy)]
+pub enum Act {
+    /// Bitwarden keeps it in the trash for 30 days.
+    Trash,
+    Restore,
+    /// Delete it for good.
+    Purge,
+    Favourite(bool),
+}
+
+pub async fn act(place: &str, act: Act, token: &str) -> Result<()> {
     let client = Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?;
-    let answer = client
-        .put(format!("{place}/delete"))
+    let request = match act {
+        Act::Trash => client.put(format!("{place}/delete")),
+        Act::Restore => client.put(format!("{place}/restore")),
+        Act::Purge => client.delete(place),
+        Act::Favourite(on) => {
+            // The folder is set along with it, so it has to be the newest one.
+            let now = ask(client.get(place), token).await?;
+            let body = json!({ "folderId": now["folderId"], "favorite": on });
+            client.put(format!("{place}/partial")).json(&body)
+        }
+    };
+    let answer = request
         .bearer_auth(token)
         .header("Bitwarden-Client-Name", "cli")
         .header("Bitwarden-Client-Version", "2026.10.0")
@@ -239,10 +259,7 @@ pub async fn trash(place: &str, token: &str) -> Result<()> {
         .await
         .context("the server did not answer")?;
     let status = answer.status();
-    ensure!(
-        status.is_success(),
-        "the server did not delete it ({status})"
-    );
+    ensure!(status.is_success(), "the server refused it ({status})");
     Ok(())
 }
 
@@ -325,6 +342,19 @@ mod tests {
     }
 
     #[test]
+    fn what_rbw_leaves_out_is_found() {
+        let all = extras(&[
+            json!({ "id": "a", "type": 1, "favorite": true, "deletedDate": null,
+                "login": { "fido2Credentials": [1] } }),
+            json!({ "id": "b", "type": 3, "favorite": true, "deletedDate": "then", "reprompt": 1 }),
+            json!({ "id": "c", "type": 1, "favorite": false, "login": { "fido2Credentials": [] } }),
+        ]);
+        assert_eq!(all.favourites, ["a"]);
+        assert!(all.passkeys.len() == 1 && all.passkeys[0].0 == "a");
+        assert!(all.trash.len() == 1 && all.trash[0].id == "b" && all.trash[0].guarded);
+    }
+
+    #[test]
     fn new_passwords_have_their_style() {
         assert_eq!(generate(Style::Groups, None).len(), 20);
         let hard = generate(Style::Symbols, Some(24));
@@ -392,13 +422,32 @@ mod tests {
     }
 }
 
-/// Encrypted passkeys for every login that has one, from the server.
-pub enum SyncedPasskeys {
-    Done(Vec<(String, Vec<Value>)>),
+/// An item in the trash, still encrypted.
+pub struct Trashed {
+    pub id: String,
+    pub name: String,
+    pub key: Option<String>,
+    pub org_id: Option<String>,
+    pub kind: &'static str,
+    pub deleted: String,
+    pub guarded: bool,
+}
+
+/// What rbw leaves out of a sync.
+#[derive(Default)]
+pub struct Extras {
+    /// Encrypted passkeys, for every login that has one.
+    pub passkeys: Vec<(String, Vec<Value>)>,
+    pub favourites: Vec<String>,
+    pub trash: Vec<Trashed>,
+}
+
+pub enum Synced {
+    Done(Extras),
     Unauthorized,
 }
 
-pub async fn fetch_passkeys(server: &str, token: &str) -> Result<SyncedPasskeys> {
+pub async fn fetch_extras(server: &str, token: &str) -> Result<Synced> {
     let client = Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(30))
@@ -414,29 +463,50 @@ pub async fn fetch_passkeys(server: &str, token: &str) -> Result<SyncedPasskeys>
         .context("the server did not answer")?;
     match res.status() {
         StatusCode::OK => {}
-        StatusCode::UNAUTHORIZED => return Ok(SyncedPasskeys::Unauthorized),
+        StatusCode::UNAUTHORIZED => return Ok(Synced::Unauthorized),
         status => bail!("the server did not sync ({status})"),
     }
     let body: Value = res.json().await?;
-    let mut list = Vec::new();
     let mut ciphers = body["ciphers"].as_array().cloned().unwrap_or_default();
     ciphers.append(&mut body["Ciphers"].as_array().cloned().unwrap_or_default());
+    Ok(Synced::Done(extras(&ciphers)))
+}
+
+fn extras(ciphers: &[Value]) -> Extras {
+    let mut all = Extras::default();
     for cipher in ciphers {
-        let Some(login) = find(&cipher, "login") else {
-            continue;
-        };
-        let Some(creds) = find(login, "fido2Credentials").and_then(Value::as_array) else {
-            continue;
-        };
-        if creds.is_empty() {
+        let text = |name| find(cipher, name).and_then(Value::as_str);
+        let Some(id) = text("id") else { continue };
+        if let Some(deleted) = text("deletedDate") {
+            let kind = match find(cipher, "type").and_then(Value::as_u64) {
+                Some(1) => "login",
+                Some(2) => "note",
+                Some(3) => "card",
+                Some(4) => "identity",
+                Some(5) => "ssh",
+                _ => continue,
+            };
+            all.trash.push(Trashed {
+                id: id.into(),
+                name: text("name").unwrap_or_default().into(),
+                key: text("key").map(str::to_owned),
+                org_id: text("organizationId").map(str::to_owned),
+                kind,
+                deleted: deleted.into(),
+                guarded: find(cipher, "reprompt").is_some_and(|r| r.as_u64() != Some(0)),
+            });
             continue;
         }
-        let Some(id) = find(&cipher, "id").and_then(Value::as_str) else {
-            continue;
-        };
-        list.push((id.to_owned(), creds.clone()));
+        if find(cipher, "favorite").is_some_and(|f| f == true) {
+            all.favourites.push(id.into());
+        }
+        let login = find(cipher, "login");
+        let creds = login.and_then(|l| find(l, "fido2Credentials"));
+        if let Some(creds) = creds.and_then(Value::as_array).filter(|c| !c.is_empty()) {
+            all.passkeys.push((id.into(), creds.clone()));
+        }
     }
-    Ok(SyncedPasskeys::Done(list))
+    all
 }
 
 fn find<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {

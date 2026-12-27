@@ -8,6 +8,7 @@ export struct LoginItem {
     // It is for the page that is shown.
     here: bool,
     has-code: bool,
+    favourite: bool,
     // login, card, identity, note or ssh.
     kind: string,
 }
@@ -20,7 +21,7 @@ export struct PartItem {
 
 export global Vault {
     in-out property <bool> open;
-    // wait, new, code, locked, guarded, open, view, edit, item or broken.
+    // wait, new, code, locked, guarded, open, view, edit, item, trash or broken.
     in-out property <string> state;
     in-out property <string> error;
     in-out property <bool> busy;
@@ -47,6 +48,15 @@ export global Vault {
     callback deleted();
     callback back();
     callback style-changed();
+    in property <bool> view-favourite;
+    callback favoured();
+    // What can still be brought back.
+    in property <[LoginItem]> trash;
+    in-out property <int> trash-hit;
+    callback trash-opened();
+    callback trash-left();
+    callback restored();
+    callback purged();
     // The form for an item that is not a login.
     in property <[PartItem]> form;
     in property <string> edit-kind;
@@ -183,7 +193,7 @@ export component VaultPanel inherits Rectangle {
     Rectangle {
         y: parent.height * 18% - (1 - root.amount) * 16px;
         transform-scale: 0.95 + root.amount * 0.05;
-        width: min(Vault.state == "open" || Vault.state == "view" ? 560px : 400px, parent.width - 48px);
+        width: min(Vault.state == "open" || Vault.state == "view" || Vault.state == "trash" ? 560px : 400px, parent.width - 48px);
         height: body.preferred-height;
         animate width, height { duration: Theme.fade; easing: ease-out; }
         border-radius: Theme.radius-panel;
@@ -212,6 +222,7 @@ export component VaultPanel inherits Rectangle {
                         : Vault.state == "edit" ? (Vault.edit-new ? "New login" : "Edit login")
                         : Vault.state == "item" ? (Vault.edit-new ? "New " : "Edit ") + (Vault.edit-kind == "ssh" ? "SSH key" : Vault.edit-kind)
                         : Vault.state == "view" ? Vault.view-name
+                        : Vault.state == "trash" ? "Trash"
                         : Vault.state == "guarded" ? "This item is protected"
                         : Vault.state == "locked" ? "Unlock your passwords" : "Passwords";
                 }
@@ -314,7 +325,10 @@ export component VaultPanel inherits Rectangle {
                         }
                     }
                 }
-                Hint { keys: "Ctrl+Enter"; does: "save"; }
+                HorizontalLayout {
+                    alignment: start;
+                    Hint { keys: "Ctrl+Enter"; does: "save"; }
+                }
             }
             if Vault.state == "locked" || Vault.state == "guarded": VerticalLayout {
                 property <int> turn: Vault.turn;
@@ -328,7 +342,9 @@ export component VaultPanel inherits Rectangle {
             if Vault.state == "view": VerticalLayout {
                 spacing: Theme.space-base;
                 FocusScope { height: 0px; init => { self.focus(); } }
-                Flickable {
+                seen := Flickable {
+                    property <int> hit: Vault.part;
+                    changed hit => { self.content-y = -clamp(hit * 52px - 180px, 0px, max(0px, self.content-height - self.height)); }
                     height: min(420px, parts.preferred-height);
                     content-height: parts.preferred-height;
                     parts := VerticalLayout {
@@ -353,8 +369,44 @@ export component VaultPanel inherits Rectangle {
                     Hint { keys: "Enter"; does: "copy"; }
                     Hint { keys: "Esc"; does: "back"; }
                     Rectangle { horizontal-stretch: 1; }
+                    Button { text: Vault.view-favourite ? "Not a favourite" : "Favourite"; clicked => { Vault.favoured(); } }
                     Button { text: Vault.armed ? "Press again to delete" : "Delete"; alarm: Vault.armed; clicked => { Vault.deleted(); } }
                     Button { text: "Back"; clicked => { Vault.back(); } }
+                }
+            }
+
+            if Vault.state == "trash": VerticalLayout {
+                spacing: Theme.space-base;
+                FocusScope { height: 0px; init => { self.focus(); } }
+                Flickable {
+                    property <int> hit: Vault.trash-hit;
+                    changed hit => { self.content-y = -clamp(hit * 52px - 180px, 0px, max(0px, self.content-height - self.height)); }
+                    height: min(420px, gone.preferred-height);
+                    content-height: gone.preferred-height;
+                    gone := VerticalLayout {
+                        alignment: start;
+                        spacing: 2px;
+                        for login[i] in Vault.trash: Rectangle {
+                            height: 50px;
+                            border-radius: Theme.radius-row;
+                            background: i == Vault.trash-hit ? Theme.raise2 : binned.has-hover ? Theme.raise : transparent;
+                            accessible-role: button;
+                            accessible-label: login.name + ", " + login.user;
+                            accessible-action-default => { Vault.armed = false; Vault.trash-hit = i; }
+                            binned := TouchArea { mouse-cursor: pointer; clicked => { Vault.armed = false; Vault.trash-hit = i; } }
+                            Glyph { x: 14px; name: login.kind == "card" ? "card" : login.kind == "identity" ? "person" : login.kind == "note" ? "note" : login.kind == "ssh" ? "term" : "globe"; tint: Theme.mute; }
+                            Words { x: 44px; y: 7px; width: parent.width - 58px; text: login.name; overflow: elide; }
+                            Words { x: 44px; y: 27px; width: parent.width - 58px; text: login.user; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
+                        }
+                    }
+                }
+                if Vault.trash.length == 0: Words { height: 40px; text: "The trash is empty"; color: Theme.mute; horizontal-alignment: center; }
+                HorizontalLayout {
+                    spacing: Theme.space-wider;
+                    Rectangle { horizontal-stretch: 1; }
+                    if Vault.trash.length > 0: Button { text: Vault.armed ? "Press again to delete for good" : "Delete for good"; alarm: Vault.armed; clicked => { Vault.purged(); } }
+                    if Vault.trash.length > 0: Button { text: "Restore"; primary: true; clicked => { Vault.restored(); } }
+                    Button { text: "Back"; clicked => { Vault.trash-left(); } }
                 }
             }
 
@@ -385,7 +437,8 @@ export component VaultPanel inherits Rectangle {
                             clicked => { Vault.chosen(i); }
                         }
                         Glyph { x: 14px; name: login.here ? "shield" : login.kind == "card" ? "card" : login.kind == "identity" ? "person" : login.kind == "note" ? "note" : login.kind == "ssh" ? "term" : "globe"; tint: login.here ? Theme.accent : Theme.mute; }
-                        Words { x: 44px; y: 7px; width: parent.width - 230px; text: login.name; overflow: elide; }
+                        called := Words { x: 44px; y: 7px; width: min(self.preferred-width, parent.width - 250px); text: login.name; overflow: elide; }
+                        if login.favourite: Glyph { x: called.x + called.width + 7px; y: 10px; name: "star"; size: 12px; tint: Theme.accent; }
                         Words { x: 44px; y: 27px; width: parent.width - 230px; text: login.user; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
                         Words {
                             x: parent.width - 180px;
@@ -407,15 +460,21 @@ export component VaultPanel inherits Rectangle {
                     Hint { keys: "Ctrl+U"; does: "name"; }
                     if Vault.hit >= 0 && Vault.hit < Vault.logins.length && Vault.logins[Vault.hit].has-code: Hint { keys: "Ctrl+O"; does: "code"; }
                     Hint { keys: "Ctrl+E"; does: "edit"; }
+                    Hint { keys: "Ctrl+D"; does: "favourite"; }
                     Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-base;
                     Button { text: "New"; clicked => { Vault.compose(); } }
+                    Button { text: "Trash"; clicked => { Vault.trash-opened(); } }
+                    Rectangle { horizontal-stretch: 1; }
                     Button { text: "Lock"; clicked => { Vault.lock(); } }
                 }
             }
 
             if Vault.error != "": Words { text: Vault.error; color: Theme.red; wrap: word-wrap; }
 
-            if Vault.state != "open" && Vault.state != "view" && Vault.state != "wait" && Vault.state != "broken": HorizontalLayout {
+            if Vault.state != "open" && Vault.state != "view" && Vault.state != "trash" && Vault.state != "wait" && Vault.state != "broken": HorizontalLayout {
                 spacing: Theme.space-base;
                 if Vault.state == "locked": Button { text: "Log out"; clicked => { Vault.logout(); } }
                 Rectangle { horizontal-stretch: 1; }

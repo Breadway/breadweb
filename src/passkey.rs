@@ -344,6 +344,7 @@ impl PasskeyFlow {
                                 site: c.site.as_str().into(),
                                 here: true,
                                 has_code: false,
+                                favourite: false,
                                 kind: "login".into(),
                             })
                             .collect();
