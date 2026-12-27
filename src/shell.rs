@@ -15,11 +15,12 @@ use cef::{RequestContext, RequestContextSettings, request_context_create_context
 use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 
 use crate::{
-    Hit, Icons, MainWindow, SpaceItem, TabItem, Theme,
+    Hit, Icons, MainWindow, MenuItem, SaveItem, SpaceItem, TabItem, Theme,
     gpu::Gpu,
     question::Typed,
+    saves::{self, How, Save},
     state::{Id, State},
-    web::{Event, Listener, Page},
+    web::{self, Event, Listener, Page},
     words::{self, Action},
 };
 
@@ -58,6 +59,18 @@ pub struct Shell {
     hits: Rc<VecModel<Hit>>,
     /// The question that is on screen.
     asked: Cell<Option<u64>>,
+    /// Whether the sidebar was there before fullscreen, while that lasts.
+    before_fullscreen: Cell<Option<bool>>,
+    /// A new search has not gone to its first match yet.
+    find_first: Cell<bool>,
+    /// The page asked for it, and not the user.
+    page_fullscreen: Cell<bool>,
+    /// The lines of the right-click menu, and the tab it is for.
+    menu: RefCell<(Id, Vec<web::Line>)>,
+    menu_rows: Rc<VecModel<MenuItem>>,
+    /// The newest is first.
+    saves: RefCell<Vec<Save>>,
+    save_rows: Rc<VecModel<SaveItem>>,
 }
 
 impl Shell {
@@ -104,7 +117,16 @@ impl Shell {
             sweeping: Timer::default(),
             hits: Rc::default(),
             asked: Cell::default(),
+            before_fullscreen: Cell::default(),
+            page_fullscreen: Cell::default(),
+            menu: RefCell::default(),
+            menu_rows: Rc::default(),
+            saves: RefCell::default(),
+            save_rows: Rc::default(),
+            find_first: Cell::default(),
         });
+        window.set_menu_items(shell.menu_rows.clone().into());
+        window.set_saves(shell.save_rows.clone().into());
         window.set_hits(shell.hits.clone().into());
         window.set_pinned(shell.pinned.clone().into());
         window.set_tabs(shell.tabs.clone().into());
@@ -142,6 +164,14 @@ impl Shell {
         on!(on_editor_icon_moved, |shell, by| shell.next_icon(by));
         on!(on_editor_saved, |shell| shell.save_space());
         on!(on_editor_deleted, |shell| shell.delete_space());
+        on!(on_find_edited, |shell, text| shell.find(&text, true, false));
+        on!(on_find_next, |shell, on| shell.act(Action::FindNext(on)));
+        on!(on_menu_chosen, |shell, i| shell.choose_line(i as usize));
+        on!(on_menu_closed, |shell| shell.close_menu());
+        on!(on_save_opened, |shell, i| shell.open_save(i as usize));
+        on!(on_save_folder, |shell, i| shell.show_save(i as usize));
+        on!(on_save_dismissed, |shell, i| shell.dismiss_save(i as usize));
+        on!(on_find_closed, |shell| shell.close_find());
         on!(on_editor_closed, |shell| shell.close_panels());
         let shell = Rc::downgrade(self);
         window.on_shortcut(move |text, m| {
@@ -200,6 +230,9 @@ impl Shell {
         };
         let id = tab.as_ref().map(|t| t.id);
         if self.shown.get() != id || self.page().is_none() {
+            self.close_menu();
+            self.close_find();
+            self.end_page_fullscreen();
             let before = self.page();
             self.shown.set(id);
             let window = self.window.upgrade();
@@ -286,6 +319,33 @@ impl Shell {
                 page.listen(self.listener(tab));
                 return self.show();
             }
+            Event::Menu { x, y, lines } => {
+                if self.shown.get() == Some(id) {
+                    self.open_menu(id, x, y, lines);
+                }
+                return;
+            }
+            Event::Saving(save) => return self.saving(save),
+            Event::Found(which, count) => {
+                if self.shown.get() == Some(id)
+                    && let Some(window) = self.window.upgrade()
+                {
+                    window.set_find_which(which);
+                    window.set_find_count(count);
+                    // Chromium only marks the matches until it is asked to go on.
+                    if count > 0 && which == 0 && self.find_first.replace(false) {
+                        self.find(&window.get_find_text(), true, true);
+                    }
+                }
+                return;
+            }
+            Event::Fullscreen(on) => {
+                if self.shown.get() == Some(id) || !on {
+                    self.page_fullscreen.set(on);
+                    self.fullscreen(on);
+                }
+                return;
+            }
             Event::Asks => {
                 // One that was closed from the sidebar has to be seen to answer.
                 let page = self.pages.borrow().get(&id).cloned();
@@ -323,6 +383,176 @@ impl Shell {
         }
         self.close_page(id);
         self.show();
+    }
+
+    fn find(&self, text: &str, forward: bool, again: bool) {
+        self.find_first.set(!again && !text.is_empty());
+        if let Some(page) = self.page() {
+            page.find(text, forward, again);
+        }
+    }
+
+    fn open_menu(&self, tab: Id, x: i32, y: i32, lines: Vec<web::Line>) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let rows = lines.iter().map(|l| MenuItem {
+            label: l.label.as_str().into(),
+            enabled: l.enabled,
+            apart: l.apart,
+        });
+        self.menu_rows.set_vec(rows.collect::<Vec<_>>());
+        *self.menu.borrow_mut() = (tab, lines);
+        window.set_menu_x(x as f32);
+        window.set_menu_y(y as f32);
+        window.set_menu_hit(-1);
+        window.set_menu_open(true);
+    }
+
+    fn close_menu(&self) {
+        if let Some(window) = self.window.upgrade() {
+            window.set_menu_open(false);
+        }
+    }
+
+    fn choose_line(self: &Rc<Self>, i: usize) {
+        self.close_menu();
+        let (tab, choice) = {
+            let menu = self.menu.borrow();
+            let line = menu.1.get(i).filter(|l| l.enabled);
+            (menu.0, line.map(|l| l.choice.clone()))
+        };
+        match choice {
+            None => {}
+            Some(web::Choice::Open { url, show }) => {
+                self.state.borrow_mut().add_tab(&url, Some(tab), show);
+                self.show();
+            }
+            Some(web::Choice::CopyText(text)) => {
+                if let Some(window) = self.window.upgrade() {
+                    window.invoke_copy_text(text.into());
+                }
+            }
+            Some(choice) => {
+                let page = self.pages.borrow().get(&tab).cloned();
+                if let Some(page) = page {
+                    page.choose(choice);
+                }
+            }
+        }
+    }
+
+    /// The next line that can be chosen, this way.
+    fn step_menu(&self, window: &MainWindow, down: bool) {
+        let menu = self.menu.borrow();
+        let count = menu.1.len() as i32;
+        let by = if down { 1 } else { -1 };
+        let from = match window.get_menu_hit() {
+            -1 if !down => count,
+            hit => hit,
+        };
+        let to = (1..=count)
+            .map(|n| (from + n * by).rem_euclid(count))
+            .find(|i| menu.1[*i as usize].enabled);
+        window.set_menu_hit(to.unwrap_or(-1));
+    }
+
+    fn saving(&self, save: Save) {
+        let mut saves = self.saves.borrow_mut();
+        match saves.iter_mut().find(|s| s.path == save.path) {
+            Some(old) => *old = save,
+            // One that was dismissed is still told about once, as it stops.
+            None if save.how == How::Failed => return,
+            None => saves.insert(0, save),
+        }
+        drop(saves);
+        self.draw_saves();
+    }
+
+    fn draw_saves(&self) {
+        let saves = self.saves.borrow();
+        let items = saves.iter().take(4).map(|s| SaveItem {
+            name: s.name().into(),
+            note: s.note().into(),
+            progress: s.progress(),
+            running: s.how == How::Running,
+            done: s.how == How::Done,
+        });
+        let items: Vec<_> = items.collect();
+        while self.save_rows.row_count() > items.len() {
+            self.save_rows.remove(self.save_rows.row_count() - 1);
+        }
+        for (i, item) in items.into_iter().enumerate() {
+            match self.save_rows.row_data(i) {
+                None => self.save_rows.push(item),
+                Some(old) if old != item => self.save_rows.set_row_data(i, item),
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn open_save(&self, i: usize) {
+        if let Some(save) = self.saves.borrow().get(i).filter(|s| s.how == How::Done) {
+            saves::show(&save.path);
+        }
+    }
+
+    fn show_save(&self, i: usize) {
+        if let Some(folder) = self.saves.borrow().get(i).and_then(|s| s.path.parent()) {
+            saves::show(folder);
+        }
+    }
+
+    /// Take a file off the list, and stop it if it is not finished.
+    fn dismiss_save(&self, i: usize) {
+        if i >= self.saves.borrow().len() {
+            return;
+        }
+        let save = self.saves.borrow_mut().remove(i);
+        if save.how == How::Running {
+            web::stop_saving(&save.path);
+        }
+        self.draw_saves();
+    }
+
+    fn close_find(&self) {
+        if let Some(window) = self.window.upgrade()
+            && window.get_find_open()
+        {
+            window.set_find_open(false);
+            if let Some(page) = self.page() {
+                page.stop_finding();
+            }
+            window.invoke_focus_page();
+        }
+    }
+
+    fn fullscreen(&self, on: bool) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        match (on, self.before_fullscreen.get()) {
+            (true, None) => {
+                self.before_fullscreen.set(Some(window.get_sidebar()));
+                window.set_sidebar(false);
+            }
+            (false, Some(sidebar)) => {
+                self.before_fullscreen.set(None);
+                window.set_sidebar(sidebar);
+            }
+            _ => return,
+        }
+        window.window().set_fullscreen(on);
+    }
+
+    /// The page has to know when its fullscreen ends.
+    fn end_page_fullscreen(&self) {
+        if self.page_fullscreen.replace(false) {
+            if let Some(page) = self.page() {
+                page.leave_fullscreen();
+            }
+            self.fullscreen(false);
+        }
     }
 
     /// Close a tab, if its page lets it.
@@ -394,6 +624,26 @@ impl Shell {
         if window.get_question_open() && !asking && !window.get_editor_open() && is(Key::Escape) {
             self.answer(false);
             return true;
+        }
+        if window.get_menu_open() {
+            if is(Key::Escape) {
+                self.close_menu();
+            } else if is(Key::Return) {
+                self.choose_line(window.get_menu_hit().max(0) as usize);
+            } else if is(Key::UpArrow) || is(Key::DownArrow) {
+                self.step_menu(&window, is(Key::DownArrow));
+            }
+            return true;
+        }
+        if is(Key::Escape) && !asking && !window.get_editor_open() {
+            if window.get_find_open() {
+                self.close_find();
+                return true;
+            }
+            if self.page_fullscreen.get() {
+                self.end_page_fullscreen();
+                return true;
+            }
         }
         if asking || window.get_editor_open() {
             if is(Key::Escape) {
@@ -505,6 +755,35 @@ impl Shell {
             Action::EditSpace => {
                 let id = self.state.borrow().space().id;
                 self.edit(Some(id));
+            }
+            Action::Find => {
+                if let (Some(window), Some(_)) = (self.window.upgrade(), page) {
+                    self.close_panels();
+                    window.set_find_open(true);
+                    window.set_find_turn(window.get_find_turn().wrapping_add(1));
+                    self.find(&window.get_find_text(), true, false);
+                }
+            }
+            Action::FindNext(forward) => {
+                if let Some(window) = self.window.upgrade() {
+                    if window.get_find_open() {
+                        self.find(&window.get_find_text(), forward, true);
+                    } else {
+                        self.act(Action::Find);
+                    }
+                }
+            }
+            Action::Zoom(by) => {
+                if let Some(page) = page {
+                    page.zoom(by);
+                }
+            }
+            Action::Fullscreen => {
+                if self.page_fullscreen.get() {
+                    self.end_page_fullscreen();
+                } else {
+                    self.fullscreen(self.before_fullscreen.get().is_none());
+                }
             }
             Action::Sidebar => {
                 if let Some(window) = self.window.upgrade() {

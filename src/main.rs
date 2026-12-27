@@ -1,6 +1,8 @@
+mod files;
 mod gpu;
 mod keys;
 mod question;
+mod saves;
 mod shell;
 mod state;
 mod theme;
@@ -27,7 +29,7 @@ use shell::Shell;
 mod ui {
     slint::include_modules!();
 }
-pub use ui::{Hit, Icons, MainWindow, SpaceItem, TabItem, Theme};
+pub use ui::{Hit, Icons, MainWindow, MenuItem, SaveItem, SpaceItem, TabItem, Theme};
 
 /// CEF may have work that it does not ask for, so it is never left for longer.
 const LONGEST_WAIT: Duration = Duration::from_millis(33);
@@ -86,6 +88,16 @@ wrap_app! {
                 line.append_switch(Some(&"no-startup-window".into()));
                 // Chromium's own prompt cannot be seen, so the page asks.
                 line.append_switch(Some(&"disable-chrome-login-prompt".into()));
+                // It cancels the file chooser when the page gets narrow, which the
+                // chooser itself causes when windows are tiled. It is there for
+                // tiny popup windows, and here those are tabs.
+                let name = "disable-features".into();
+                let others = CefString::from(&line.switch_value(Some(&name))).to_string();
+                let all = format!("FileChooserMinWindowSize,{others}");
+                line.append_switch_with_value(
+                    Some(&name),
+                    Some(&all.trim_end_matches(',').into()),
+                );
                 if line.has_switch(Some(&"ozone-platform".into())) == 0 {
                     line.append_switch_with_value(
                         Some(&"ozone-platform".into()),

@@ -25,6 +25,21 @@ export struct SpaceItem {
     fresh: bool,
 }
 
+export struct MenuItem {
+    label: string,
+    enabled: bool,
+    // It starts a new group.
+    apart: bool,
+}
+
+export struct SaveItem {
+    name: string,
+    note: string,
+    progress: float,
+    running: bool,
+    done: bool,
+}
+
 export struct Hit {
     icon: string,
     title: string,
@@ -223,6 +238,38 @@ export component MainWindow inherits Window {
     callback ask-chosen(index: int);
     callback ask-closed();
 
+    // The right-click menu
+    in property <bool> menu-open;
+    in property <length> menu-x;
+    in property <length> menu-y;
+    in property <int> menu-hit;
+    in property <[MenuItem]> menu-items;
+    callback menu-chosen(index: int);
+    callback menu-closed();
+
+    // Files that pages save
+    in property <[SaveItem]> saves;
+    callback save-opened(index: int);
+    callback save-folder(index: int);
+    callback save-dismissed(index: int);
+
+    public function copy-text(text: string) {
+        copier.text = text;
+        copier.select-all();
+        copier.copy();
+        copier.text = "";
+    }
+
+    // Find in page
+    in property <bool> find-open;
+    in-out property <string> find-text;
+    in property <int> find-which;
+    in property <int> find-count;
+    in property <int> find-turn;
+    callback find-edited(text: string);
+    callback find-next(forward: bool);
+    callback find-closed();
+
     // What the page asks
     in property <bool> question-open;
     in property <string> question-title;
@@ -267,6 +314,8 @@ export component MainWindow inherits Window {
     animate popup-amount { duration: Theme.fade; easing: ease-out; }
     property <float> ask-amount: ask-open ? 1 : 0;
     animate ask-amount { duration: Theme.fade; easing: ease-out; }
+    property <float> find-amount: find-open ? 1 : 0;
+    animate find-amount { duration: Theme.fade; easing: ease-out; }
     property <float> question-amount: question-open ? 1 : 0;
     animate question-amount { duration: Theme.fade; easing: ease-out; }
     property <float> editor-amount: editor-open ? 1 : 0;
@@ -318,6 +367,8 @@ export component MainWindow inherits Window {
         }
 
         Rectangle {
+            // Only there to reach the clipboard.
+            copier := TextInput { visible: false; }
             if root.sidebar || root.side > 0: Rectangle {
                 x: (root.side - 1) * 240px;
                 width: 240px;
@@ -440,6 +491,41 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    for save[i] in root.saves: Rectangle {
+                        height: 50px;
+                        border-radius: Theme.radius-control;
+                        background: open.has-hover ? Theme.raise2 : Theme.raise;
+                        clip: true;
+                        animate background { duration: Theme.fade; }
+                        accessible-role: button;
+                        accessible-label: save.name + ", " + save.note;
+                        accessible-action-default => { root.save-opened(i); }
+                        open := TouchArea {
+                            mouse-cursor: save.done ? MouseCursor.pointer : MouseCursor.default;
+                            clicked => { root.save-opened(i); }
+                        }
+                        Words { x: 10px; y: 7px; width: parent.width - 82px; text: save.name; overflow: elide; }
+                        Words {
+                            x: 10px;
+                            y: 27px;
+                            width: parent.width - 82px;
+                            text: save.note;
+                            overflow: elide;
+                            color: save.running || save.done ? Theme.mute : Theme.red;
+                            font-size: Theme.text-note;
+                        }
+                        IconButton { x: parent.width - 70px; icon: "folder"; label: "Show in folder"; clicked => { root.save-folder(i); } }
+                        IconButton { x: parent.width - 36px; icon: "x"; label: save.running ? "Stop" : "Dismiss"; clicked => { root.save-dismissed(i); } }
+                        if save.running: Rectangle {
+                            x: 0;
+                            y: parent.height - 3px;
+                            width: parent.width * save.progress;
+                            height: 3px;
+                            background: Theme.accent;
+                            animate width { duration: Theme.motion; easing: ease-out; }
                         }
                     }
 
@@ -568,6 +654,98 @@ export component MainWindow inherits Window {
                             scroll-event(event) => {
                                 root.scrolled(self.mouse-x, self.mouse-y, event.delta-x, event.delta-y, event.modifiers);
                                 accept
+                            }
+                        }
+                    }
+                }
+
+                if root.find-open || root.find-amount > 0: Rectangle {
+                    property <int> turn: root.find-turn;
+                    x: parent.width - self.width - Theme.space-wider;
+                    y: Theme.space-wider - (1 - root.find-amount) * 16px;
+                    width: min(380px, parent.width - 2 * Theme.space-wider);
+                    height: 46px;
+                    opacity: root.find-amount;
+                    border-radius: Theme.radius-card;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.line-rest;
+                    init => { find.take-focus(); }
+                    changed turn => { find.take-focus(); }
+                    TouchArea { }
+                    HorizontalLayout {
+                        padding: 6px;
+                        spacing: Theme.space-tight;
+                        find := Field {
+                            horizontal-stretch: 1;
+                            hint: "Find in page";
+                            text <=> root.find-text;
+                            edited(text) => { root.find-edited(text); }
+                            accepted => { root.find-next(true); }
+                        }
+                        Words {
+                            text: root.find-text == "" ? "" : root.find-count == 0 ? "None" : root.find-which + " of " + root.find-count;
+                            color: root.find-count == 0 ? Theme.red : Theme.mute;
+                            font-size: Theme.text-note;
+                        }
+                        IconButton { icon: "up"; label: "Previous match"; clicked => { root.find-next(false); } }
+                        IconButton { icon: "down"; label: "Next match"; clicked => { root.find-next(true); } }
+                        IconButton { icon: "x"; label: "Close"; clicked => { root.find-closed(); } }
+                    }
+                }
+
+                if root.menu-open: TouchArea {
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down) {
+                            root.menu-closed();
+                        }
+                    }
+                    Rectangle {
+                        property <bool> here;
+                        property <float> amount: here ? 1 : 0;
+                        animate amount { duration: Theme.fade; easing: ease-out; }
+                        init => {
+                            if (self.amount < 1) {
+                                self.here = true;
+                            }
+                        }
+                        x: max(0px, min(root.menu-x, parent.width - self.width - Theme.space-base));
+                        y: max(0px, min(root.menu-y, parent.height - self.height - Theme.space-base));
+                        width: 250px;
+                        height: entries.preferred-height;
+                        opacity: amount;
+                        border-radius: Theme.radius-card;
+                        background: Theme.bg;
+                        border-width: 1px;
+                        border-color: Theme.line-rest;
+                        TouchArea { }
+                        entries := VerticalLayout {
+                            padding: 6px;
+                            for item[i] in root.menu-items: Rectangle {
+                                height: item.apart ? 41px : 32px;
+                                accessible-role: button;
+                                accessible-label: item.label;
+                                accessible-enabled: item.enabled;
+                                accessible-action-default => { root.menu-chosen(i); }
+                                if item.apart: Rectangle { y: 4px; height: 1px; background: Theme.line-rest; }
+                                Rectangle {
+                                    y: parent.height - 32px;
+                                    height: 32px;
+                                    border-radius: Theme.radius-chip;
+                                    background: item.enabled && (line.has-hover || root.menu-hit == i) ? Theme.raise2 : transparent;
+                                    Words {
+                                        x: 10px;
+                                        width: parent.width - 20px;
+                                        text: item.label;
+                                        overflow: elide;
+                                        color: item.enabled ? Theme.fg : Theme.mute.with-alpha(50%);
+                                    }
+                                    line := TouchArea {
+                                        enabled: item.enabled;
+                                        mouse-cursor: MouseCursor.pointer;
+                                        clicked => { root.menu-chosen(i); }
+                                    }
+                                }
                             }
                         }
                     }
