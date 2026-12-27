@@ -25,7 +25,7 @@ thread_local! {
     /// Pages by number, for calls that come from other threads.
     static PAGES: RefCell<HashMap<u64, std::rc::Weak<Page>>> = RefCell::default();
     static DARK: Cell<bool> = const { Cell::new(true) };
-    static BETTER_SEQTA: Cell<bool> = const { Cell::new(false) };
+    static SEQTA_DARK: Cell<bool> = const { Cell::new(false) };
     static FRAMES: Cell<u64> = const { Cell::new(0) };
     /// Since when a frame has been waiting for the window to be drawn.
     static WAITING: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
@@ -72,7 +72,7 @@ pub fn apply_settings(settings: &crate::settings::Settings) {
     adblock::set_allowed(settings.ads_allowed.clone());
     adblock::set_dnt(settings.do_not_track);
     sponsor::set_enabled(settings.sponsorblock);
-    BETTER_SEQTA.set(settings.better_seqta);
+    SEQTA_DARK.set(settings.seqta_dark);
     saves::set_folder(settings.downloads.clone());
     DARK.set(settings.dark_sites);
 }
@@ -767,8 +767,8 @@ impl Page {
         frame.execute_java_script(Some(&script.as_str().into()), None, 0);
     }
 
-    /// Apply the optional BetterSEQTA+ visual port to the main document.
-    pub fn better_seqta(&self) {
+    /// Apply or remove the optional SEQTA dark theme on the main document.
+    pub fn seqta_dark(&self) {
         let Some(frame) = self.browser().and_then(|browser| browser.main_frame()) else {
             return;
         };
@@ -776,16 +776,16 @@ impl Page {
         if origin(&address).is_none() {
             return;
         }
-        let on = BETTER_SEQTA.get();
+        let on = SEQTA_DARK.get();
         let css = if on {
-            include_str!("better-seqta/theme.css")
+            include_str!("seqta-dark/theme.css")
         } else {
             ""
         };
         let css = serde_json::Value::from(css);
         let script = format!(
             "{}({on}, {css})",
-            include_str!("better-seqta/apply.js").trim()
+            include_str!("seqta-dark/apply.js").trim(),
         );
         frame.execute_java_script(Some(&script.as_str().into()), None, 0);
     }
@@ -1393,8 +1393,8 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _http_status_code: i32,
         ) {
-            if BETTER_SEQTA.get() && frame.is_some_and(|frame| frame.is_main() != 0) {
-                self.page.better_seqta();
+            if SEQTA_DARK.get() && frame.is_some_and(|frame| frame.is_main() != 0) {
+                self.page.seqta_dark();
             }
         }
 
