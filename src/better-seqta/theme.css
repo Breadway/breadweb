@@ -41,3 +41,59 @@ html[breadweb-better-seqta] #menu li.item.active:not(.hasChildren) {
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
   background-color: color-mix(in srgb, var(--text-primary) 15%, transparent) !important;
 }
+
+/* Timetable controls and copied rubrics, adapted from BetterSEQTA+ 3.7.7. */
+html[breadweb-better-seqta].bsplus-dim-entries .entry:not(.assessment) {
+  opacity: 0.3 !important;
+}
+
+.bsplus-timetable-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+}
+
+.bsplus-timetable-control {
+  box-sizing: border-box;
+  width: 32px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--theme-secondary, #64748b);
+  border-radius: 7px;
+  background: var(--theme-primary, #fff);
+  color: var(--text-primary, currentColor);
+  cursor: pointer;
+}
+
+.bsplus-timetable-control[aria-label="Dim everything that is not an assessment"] {
+  width: 72px;
+}
+
+.bsplus-timetable-control[aria-pressed="true"] {
+  background: var(--theme-secondary, #e5e7eb);
+}
+
+.bsplus-rubric-copy-host {
+  position: relative;
+}
+
+.bsplus-rubric-copy {
+  box-sizing: border-box;
+  width: 100px;
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 5;
+  padding: 5px 10px;
+  border: 1px solid rgba(15, 23, 42, 0.18);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.96);
+  color: #0f172a;
+  font: 600 13px Rubik, sans-serif;
+  cursor: pointer;
+}
+
+.bsplus-rubric-copy:hover {
+  background: #f1f5f9;
+}

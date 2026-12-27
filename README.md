@@ -63,9 +63,10 @@ can be left out. CEF cannot run Chrome extensions in pages drawn inside Slint,
 so these are our own, and extensions from the Chrome store do not work.
 
 **BetterSEQTA+** is an optional port of the upstream theme and soft sidebar
-for SEQTA Learn. Enable it in Settings under Privacy. This first version follows
-the browser's light or dark preference and does not include upstream plugins,
-cloud sync, or the extension's settings popup.
+for SEQTA Learn. Enable it in Settings under Privacy. It follows the browser's
+light or dark preference and adds timetable zoom and dim controls plus a button
+that copies a rubric as a table. It does not include upstream plugins, cloud
+sync, or the extension's settings popup yet.
 
 - **Ad blocker**: uses Brave's `adblock` library, with the filter lists that
   uBlock Origin uses
