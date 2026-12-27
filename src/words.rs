@@ -1,5 +1,7 @@
 //! What the user types: shortcuts, and addresses or searches.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use slint::platform::Key;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,6 +29,18 @@ pub enum Action {
     /// Bigger, smaller, or back to normal at 0.
     Zoom(i32),
     Fullscreen,
+    Passwords,
+    History,
+    Bookmarks,
+    BookmarkPage,
+    PrivateSpace,
+    AdsHere,
+    Downloads,
+    Settings,
+    Print,
+    Reader,
+    SavePage,
+    Stop,
 }
 
 pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Action> {
@@ -43,11 +57,18 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
     }
     match (control, alt, shift) {
         (true, false, _) if is(Key::Backtab) => Some(Action::Along(-1)),
+        (false, false, false) if is(Key::F9) => Some(Action::Reader),
+        (false, false, false) if is(Key::Escape) => Some(Action::Stop),
         (true, false, _) if is(Key::Tab) => Some(Action::Along(if shift { -1 } else { 1 })),
         (true, false, _) if matches!(c, '=' | '+') => Some(Action::Zoom(1)),
         (true, false, _) if matches!(c, '-' | '_') => Some(Action::Zoom(-1)),
         (true, false, _) if c == 'g' => Some(Action::FindNext(!shift)),
+        (true, false, true) if c == 'l' => Some(Action::Passwords),
         (true, false, true) if c == 't' => Some(Action::ReopenTab),
+        (true, false, true) if c == 'n' => Some(Action::PrivateSpace),
+        (true, false, true) if c == 'b' => Some(Action::AdsHere),
+        (true, false, true) if c == 'd' => Some(Action::BookmarkPage),
+        (true, false, true) if c == 'o' => Some(Action::Bookmarks),
         (true, false, false) => match c {
             't' => Some(Action::NewTab),
             'w' => Some(Action::CloseTab),
@@ -55,6 +76,11 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
             'l' => Some(Action::Address),
             'r' => Some(Action::Reload),
             'f' => Some(Action::Find),
+            'h' => Some(Action::History),
+            'j' => Some(Action::Downloads),
+            'p' => Some(Action::Print),
+            's' => Some(Action::SavePage),
+            ',' => Some(Action::Settings),
             '0' => Some(Action::Zoom(0)),
             '1'..='8' => Some(Action::Tab(c as usize - '1' as usize)),
             '9' => Some(Action::LastTab),
@@ -107,7 +133,11 @@ pub fn target(text: &str) -> Option<(String, bool)> {
     if let Some(url) = address(text) {
         return Some((url, false));
     }
-    let query: String = text
+    Some((search_url(&text), true))
+}
+
+fn query_part(text: &str) -> String {
+    text.trim()
         .bytes()
         .map(|b| match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -115,8 +145,88 @@ pub fn target(text: &str) -> Option<(String, bool)> {
             }
             b => format!("%{b:02X}"),
         })
-        .collect();
-    Some((format!("https://duckduckgo.com/?q={query}"), true))
+        .collect()
+}
+
+pub struct Engine {
+    pub name: &'static str,
+    page: &'static str,
+    /// Where suggestions come from.
+    pub suggest: &'static str,
+}
+
+pub const ENGINES: [Engine; 4] = [
+    Engine {
+        name: "Google",
+        page: "https://www.google.com/search?q=",
+        suggest: "https://suggestqueries.google.com/complete/search?client=firefox&hl=en&q=",
+    },
+    Engine {
+        name: "DuckDuckGo",
+        page: "https://duckduckgo.com/?q=",
+        suggest: "https://duckduckgo.com/ac/?type=list&q=",
+    },
+    Engine {
+        name: "Brave",
+        page: "https://search.brave.com/search?q=",
+        suggest: "https://search.brave.com/api/suggest?q=",
+    },
+    Engine {
+        name: "Ecosia",
+        page: "https://www.ecosia.org/search?q=",
+        suggest: "https://ac.ecosia.org/autocomplete?type=list&q=",
+    },
+];
+
+static ENGINE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn engine() -> &'static Engine {
+    &ENGINES[ENGINE.load(Ordering::Relaxed)]
+}
+
+pub fn set_engine(name: &str) {
+    let at = ENGINES.iter().position(|e| e.name == name);
+    ENGINE.store(at.unwrap_or(0), Ordering::Relaxed);
+}
+
+/// The search page for a query.
+pub fn search_url(query: &str) -> String {
+    format!("{}{}", engine().page, query_part(query))
+}
+
+pub fn suggest_url(query: &str) -> String {
+    format!("{}{}", engine().suggest, query_part(query))
+}
+
+/// The query searched for, if this is the address of a search.
+pub fn searched(url: &str) -> Option<String> {
+    let (page, query) = url.split_once('?')?;
+    let known = |e: &Engine| e.page.split('?').next() == Some(page);
+    if !ENGINES.iter().any(known) {
+        return None;
+    }
+    let raw = query.split('&').find_map(|part| part.strip_prefix("q="))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok().filter(|s| !s.trim().is_empty())
 }
 
 /// An address without the parts that nobody reads.
@@ -149,6 +259,20 @@ mod tests {
     }
 
     #[test]
+    fn a_search_can_be_read_back() {
+        let url = search_url("bread & butter 1.5");
+        assert_eq!(
+            url,
+            "https://www.google.com/search?q=bread%20%26%20butter%201.5"
+        );
+        assert_eq!(searched(&url).as_deref(), Some("bread & butter 1.5"));
+        let other = searched("https://duckduckgo.com/?q=rye+loaf");
+        assert_eq!(other.as_deref(), Some("rye loaf"));
+        assert_eq!(searched("https://example.com/?q=x"), None);
+        assert_eq!(searched("https://example.com/"), None);
+    }
+
+    #[test]
     fn everything_else_is_searched_for() {
         for (typed, query) in [
             ("bread", "bread"),
@@ -157,7 +281,7 @@ mod tests {
             ("c++ & é", "c%2B%2B%20%26%20%C3%A9"),
             ("javascript:alert(1)", "javascript%3Aalert%281%29"),
         ] {
-            let url = format!("https://duckduckgo.com/?q={query}");
+            let url = format!("https://www.google.com/search?q={query}");
             assert_eq!(target(typed), Some((url, true)), "{typed}");
         }
         assert_eq!(target("  "), None);

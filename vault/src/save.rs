@@ -1,0 +1,567 @@
+//! Saves logins on the server. rbw can do this too, but it drops what it does
+//! not know about, such as passkeys.
+
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail, ensure};
+use rbw::pwgen::{Type, pwgen};
+use reqwest::{Client, RequestBuilder, StatusCode, redirect::Policy};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use zeroize::Zeroizing;
+
+use crate::vault::Secret;
+
+/// What a change sends back. The rest of an answer is only for reading.
+const KEPT: [&str; 12] = [
+    "type",
+    "organizationId",
+    "folderId",
+    "favorite",
+    "reprompt",
+    "key",
+    "name",
+    "notes",
+    "fields",
+    "passwordHistory",
+    "login",
+    "archivedDate",
+];
+/// How many old passwords Bitwarden keeps.
+const HISTORY: usize = 5;
+
+/// A login on its way to the server. All of its texts are encrypted.
+pub struct Draft {
+    pub server: String,
+    pub id: Option<String>,
+    /// The login's own key, if it has one.
+    pub key: Option<String>,
+    pub name: String,
+    pub user: String,
+    pub secret: Option<String>,
+    pub site: Option<String>,
+}
+
+impl Draft {
+    pub async fn send(self, token: &str) -> Result<()> {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let all = format!("{}/ciphers", self.server);
+        let Some(id) = &self.id else {
+            ask(client.post(all).json(&self.fresh()), token).await?;
+            return Ok(());
+        };
+        let one = format!("{all}/{id}");
+        let now = ask(client.get(&one), token).await?;
+        let changed = self.change(now)?;
+        ask(client.put(one).json(&changed), token).await?;
+        Ok(())
+    }
+
+    fn fresh(&self) -> Value {
+        let sites: Vec<Value> = self
+            .site
+            .iter()
+            .map(|site| json!({ "uri": site, "match": null }))
+            .collect();
+        json!({
+            "type": 1,
+            "name": self.name,
+            "notes": null,
+            "favorite": false,
+            "reprompt": 0,
+            "login": {
+                "username": self.user,
+                "password": self.secret,
+                "totp": null,
+                "uris": sites,
+            },
+        })
+    }
+
+    fn change(&self, mut now: Value) -> Result<Value> {
+        // Otherwise nothing could read the new texts.
+        ensure!(
+            now["key"].as_str() == self.key.as_deref(),
+            "it was changed somewhere else, so try again"
+        );
+        ensure!(now["login"].is_object(), "that is not a login");
+        let mut all = Map::new();
+        for name in KEPT {
+            if let Some(value) = now.get_mut(name) {
+                all.insert(name.into(), value.take());
+            }
+        }
+        all.insert("lastKnownRevisionDate".into(), now["revisionDate"].take());
+        all.insert("name".into(), self.name.as_str().into());
+        let mut all = Value::Object(all);
+        let login = &mut all["login"];
+        if let Some(login) = login.as_object_mut() {
+            // An old copy of the first address.
+            login.remove("uri");
+        }
+        login["username"] = self.user.as_str().into();
+        if let Some(secret) = &self.secret {
+            let time = humantime::format_rfc3339_millis(SystemTime::now()).to_string();
+            let old = login["password"].take();
+            login["password"] = secret.as_str().into();
+            login["passwordRevisionDate"] = time.as_str().into();
+            if old.is_string() {
+                let mut history = vec![json!({ "password": old, "lastUsedDate": time })];
+                if let Some(older) = all["passwordHistory"].as_array_mut() {
+                    history.append(older);
+                }
+                history.truncate(HISTORY);
+                all["passwordHistory"] = history.into();
+            }
+        }
+        Ok(all)
+    }
+}
+
+async fn ask(request: RequestBuilder, token: &str) -> Result<Value> {
+    let answer = request
+        .bearer_auth(token)
+        .header("Bitwarden-Client-Name", "cli")
+        .header("Bitwarden-Client-Version", "2026.10.0")
+        .header("Device-Type", "8")
+        .send()
+        .await
+        .context("the server did not answer")?;
+    match answer.status() {
+        status if status.is_success() => Ok(answer.json().await?),
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => bail!("you may not change this login"),
+        status => bail!("the server did not save it ({status})"),
+    }
+}
+
+/// A card, identity, note or key on its way to the server, already encrypted.
+pub struct ItemDraft {
+    /// Where all items are.
+    pub all: String,
+    pub id: Option<String>,
+    pub key: Option<String>,
+    pub kind: &'static str,
+    pub name: String,
+    /// What changes, by the name that the server has for it. `notes` belongs to
+    /// the item itself.
+    pub parts: Vec<(&'static str, Option<String>)>,
+}
+
+impl ItemDraft {
+    pub async fn send(self, token: &str) -> Result<()> {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        match &self.id {
+            None => ask(client.post(&self.all).json(&self.fresh()?), token).await?,
+            Some(id) => {
+                let one = format!("{}/{id}", self.all);
+                let now = ask(client.get(&one), token).await?;
+                ask(client.put(one).json(&self.change(now)?), token).await?
+            }
+        };
+        Ok(())
+    }
+
+    /// Its number, and the name of its own part of an item.
+    fn place(&self) -> Result<(u8, &'static str)> {
+        Ok(match self.kind {
+            "note" => (2, "secureNote"),
+            "card" => (3, "card"),
+            "identity" => (4, "identity"),
+            "ssh" => (5, "sshKey"),
+            _ => bail!("that kind of item is saved in another way"),
+        })
+    }
+
+    fn put(&self, item: &mut Value, place: &str) {
+        item["name"] = self.name.as_str().into();
+        for (name, text) in &self.parts {
+            let text = Value::from(text.clone());
+            if *name == "notes" {
+                item["notes"] = text;
+            } else {
+                item[place][*name] = text;
+            }
+        }
+    }
+
+    fn fresh(&self) -> Result<Value> {
+        let (number, place) = self.place()?;
+        ensure!(self.kind != "ssh", "SSH keys cannot be made here");
+        let mut item = json!({ "type": number, "notes": null, "favorite": false, "reprompt": 0 });
+        item[place] = if self.kind == "note" {
+            json!({ "type": 0 })
+        } else {
+            json!({})
+        };
+        self.put(&mut item, place);
+        Ok(item)
+    }
+
+    fn change(&self, mut now: Value) -> Result<Value> {
+        let (_, place) = self.place()?;
+        ensure!(
+            now["key"].as_str() == self.key.as_deref(),
+            "it was changed somewhere else, so try again"
+        );
+        ensure!(now[place].is_object(), "it is another kind of item");
+        let mut item = Map::new();
+        for name in KEPT.into_iter().filter(|n| *n != "login").chain([place]) {
+            if let Some(value) = now.get_mut(name) {
+                item.insert(name.into(), value.take());
+            }
+        }
+        item.insert("lastKnownRevisionDate".into(), now["revisionDate"].take());
+        let mut item = Value::Object(item);
+        self.put(&mut item, place);
+        Ok(item)
+    }
+}
+
+/// Put an item in the trash, where Bitwarden keeps it for 30 days.
+pub async fn trash(place: &str, token: &str) -> Result<()> {
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let answer = client
+        .put(format!("{place}/delete"))
+        .bearer_auth(token)
+        .header("Bitwarden-Client-Name", "cli")
+        .header("Bitwarden-Client-Version", "2026.10.0")
+        .header("Device-Type", "8")
+        .send()
+        .await
+        .context("the server did not answer")?;
+    let status = answer.status();
+    ensure!(
+        status.is_success(),
+        "the server did not delete it ({status})"
+    );
+    Ok(())
+}
+
+/// What a new password is made of.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Style {
+    /// Three groups, which most sites take and which can be typed over.
+    #[default]
+    Groups,
+    /// Letters, digits and symbols.
+    Symbols,
+    /// Words, which can be remembered.
+    Words,
+    /// Only digits.
+    Pin,
+}
+
+pub fn generate(style: Style, length: Option<usize>) -> Secret {
+    let has = |text: &str, kind: fn(&char) -> bool| text.chars().any(|c| kind(&c));
+    let mixed = |text: &str| {
+        has(text, char::is_ascii_digit)
+            && has(text, char::is_ascii_lowercase)
+            && has(text, char::is_ascii_uppercase)
+    };
+    loop {
+        match style {
+            Style::Words => {
+                let words = Zeroizing::new(pwgen(Type::Diceware, length.unwrap_or(5).clamp(3, 12)));
+                return Zeroizing::new(words.replace(' ', "-"));
+            }
+            Style::Pin => {
+                return Zeroizing::new(pwgen(Type::Numbers, length.unwrap_or(6).clamp(4, 64)));
+            }
+            Style::Symbols => {
+                let length = length.unwrap_or(20).clamp(8, 128);
+                let text = Zeroizing::new(pwgen(Type::AllChars, length));
+                if mixed(&text) && has(&text, char::is_ascii_punctuation) {
+                    return text;
+                }
+            }
+            Style::Groups => {
+                let text = Zeroizing::new(pwgen(Type::NoSymbols, 18));
+                if mixed(&text) {
+                    let (a, b, c) = (&text[..6], &text[6..12], &text[12..]);
+                    return Zeroizing::new(format!("{a}-{b}-{c}"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_a_card_keeps_the_rest_of_it() {
+        let draft = ItemDraft {
+            all: String::new(),
+            id: Some("1".into()),
+            key: None,
+            kind: "card",
+            name: "n".into(),
+            parts: vec![("brand", None), ("notes", Some("x".into()))],
+        };
+        let now = json!({
+            "type": 3, "key": null, "name": "old", "notes": null, "fields": [1],
+            "card": { "brand": "b", "number": "c", "new": "d" }, "revisionDate": "r",
+        });
+        let item = draft.change(now).unwrap();
+        assert_eq!(
+            item["card"],
+            json!({ "brand": null, "number": "c", "new": "d" })
+        );
+        assert_eq!(item["fields"], json!([1]));
+        assert_eq!((&item["name"], &item["notes"]), (&json!("n"), &json!("x")));
+        assert!(draft.change(json!({ "key": null, "card": null })).is_err());
+        assert!(draft.change(json!({ "key": "k", "card": {} })).is_err());
+    }
+
+    #[test]
+    fn new_passwords_have_their_style() {
+        assert_eq!(generate(Style::Groups, None).len(), 20);
+        let hard = generate(Style::Symbols, Some(24));
+        assert!(hard.len() == 24 && hard.chars().any(|c| c.is_ascii_punctuation()));
+        assert_eq!(generate(Style::Symbols, Some(1)).len(), 8);
+        assert!(generate(Style::Words, Some(4)).matches('-').count() >= 3);
+        let pin = generate(Style::Pin, None);
+        assert!(pin.len() == 6 && pin.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    fn draft(secret: Option<&str>) -> Draft {
+        Draft {
+            server: String::new(),
+            id: Some("1".into()),
+            key: Some("k".into()),
+            name: "new name".into(),
+            user: "new user".into(),
+            secret: secret.map(str::to_owned),
+            site: None,
+        }
+    }
+
+    fn saved() -> Value {
+        json!({
+            "type": 1, "key": "k", "name": "n", "reprompt": 1, "revisionDate": "then",
+            "attachments": [], "passwordHistory": null, "fields": [{ "name": "f" }],
+            "login": {
+                "username": "u", "password": "old", "totp": "t", "uri": "a",
+                "uris": [{ "uri": "a" }], "fido2Credentials": [{ "keyValue": "pass" }],
+            },
+        })
+    }
+
+    #[test]
+    fn a_change_keeps_the_rest() {
+        let all = draft(Some("new")).change(saved()).unwrap();
+        assert_eq!(all["login"]["password"], "new");
+        assert_eq!(all["login"]["username"], "new user");
+        assert_eq!(all["login"]["totp"], "t");
+        assert_eq!(all["login"]["fido2Credentials"][0]["keyValue"], "pass");
+        assert_eq!(all["passwordHistory"][0]["password"], "old");
+        assert_eq!(all["lastKnownRevisionDate"], "then");
+        assert_eq!(
+            (&all["reprompt"], &all["fields"][0]["name"]),
+            (&json!(1), &json!("f"))
+        );
+        assert!(all.get("attachments").is_none());
+
+        let all = draft(None).change(saved()).unwrap();
+        assert_eq!(all["login"]["password"], "old");
+        assert!(all["passwordHistory"].is_null());
+
+        let mut other = saved();
+        other["key"] = "another".into();
+        assert!(draft(None).change(other).is_err());
+    }
+
+    #[test]
+    fn made_up_passwords_have_every_kind() {
+        let one = generate(Style::Groups, None);
+        assert_eq!(one.len(), 20);
+        assert!(one.chars().any(|c| c.is_ascii_digit()));
+        assert!(one.chars().any(|c| c.is_ascii_uppercase()));
+        assert_ne!(*one, *generate(Style::Groups, None));
+    }
+}
+
+/// Encrypted passkeys for every login that has one, from the server.
+pub enum SyncedPasskeys {
+    Done(Vec<(String, Vec<Value>)>),
+    Unauthorized,
+}
+
+pub async fn fetch_passkeys(server: &str, token: &str) -> Result<SyncedPasskeys> {
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let res = client
+        .get(format!("{server}/sync"))
+        .bearer_auth(token)
+        .header("Bitwarden-Client-Name", "cli")
+        .header("Bitwarden-Client-Version", "2026.10.0")
+        .header("Device-Type", "8")
+        .send()
+        .await
+        .context("the server did not answer")?;
+    match res.status() {
+        StatusCode::OK => {}
+        StatusCode::UNAUTHORIZED => return Ok(SyncedPasskeys::Unauthorized),
+        status => bail!("the server did not sync ({status})"),
+    }
+    let body: Value = res.json().await?;
+    let mut list = Vec::new();
+    let mut ciphers = body["ciphers"].as_array().cloned().unwrap_or_default();
+    ciphers.append(&mut body["Ciphers"].as_array().cloned().unwrap_or_default());
+    for cipher in ciphers {
+        let Some(login) = find(&cipher, "login") else {
+            continue;
+        };
+        let Some(creds) = find(login, "fido2Credentials").and_then(Value::as_array) else {
+            continue;
+        };
+        if creds.is_empty() {
+            continue;
+        }
+        let Some(id) = find(&cipher, "id").and_then(Value::as_str) else {
+            continue;
+        };
+        list.push((id.to_owned(), creds.clone()));
+    }
+    Ok(SyncedPasskeys::Done(list))
+}
+
+fn find<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    value
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+impl Draft {
+    /// Adds an encrypted passkey to a login, or makes a login that is only
+    /// a passkey.
+    pub async fn send_passkey(
+        server: &str,
+        id: Option<&str>,
+        key_check: Option<&str>,
+        fido: &Value,
+        new_name: &str,
+        new_user: &str,
+        new_uri: &str,
+        token: &str,
+    ) -> Result<()> {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let all = format!("{server}/ciphers");
+        if let Some(id) = id {
+            let one = format!("{all}/{id}");
+            let mut now = ask(client.get(&one), token).await?;
+            ensure!(
+                now["key"].as_str() == key_check,
+                "it was changed somewhere else, so try again"
+            );
+            ensure!(now["login"].is_object(), "that is not a login");
+            let mut changed = Map::new();
+            for name in KEPT {
+                if let Some(value) = now.get_mut(name) {
+                    changed.insert(name.into(), value.take());
+                }
+            }
+            changed.insert("lastKnownRevisionDate".into(), now["revisionDate"].take());
+            let mut login = changed["login"].clone();
+            let Some(login) = login.as_object_mut() else {
+                bail!("that is not a login");
+            };
+            login.remove("uri");
+            let mut creds = login
+                .get("fido2Credentials")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            creds.push(fido.clone());
+            login.insert("fido2Credentials".into(), creds.into());
+            changed.insert("login".into(), login.clone().into());
+            ask(client.put(one).json(&Value::Object(changed)), token).await?;
+        } else {
+            let body = json!({
+                "type": 1,
+                "folderId": null,
+                "organizationId": null,
+                "name": new_name,
+                "notes": null,
+                "favorite": false,
+                "reprompt": 0,
+                "login": {
+                    "username": new_user,
+                    "password": null,
+                    "totp": null,
+                    "uris": [{ "uri": new_uri, "match": null }],
+                    "fido2Credentials": [fido],
+                },
+            });
+            ask(client.post(all).json(&body), token).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Draft {
+    pub async fn send_counter(
+        server: &str,
+        id: &str,
+        key_check: Option<&str>,
+        index: usize,
+        sealed: &str,
+        token: &str,
+    ) -> Result<()> {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let one = format!("{server}/ciphers/{id}");
+        let mut now = ask(client.get(&one), token).await?;
+        ensure!(
+            now["key"].as_str() == key_check,
+            "it was changed somewhere else, so try again"
+        );
+        let mut changed = Map::new();
+        for name in KEPT {
+            if let Some(value) = now.get_mut(name) {
+                changed.insert(name.into(), value.take());
+            }
+        }
+        changed.insert("lastKnownRevisionDate".into(), now["revisionDate"].take());
+        let Some(login) = changed.get_mut("login").and_then(Value::as_object_mut) else {
+            bail!("that is not a login");
+        };
+        let Some(creds) = login
+            .get_mut("fido2Credentials")
+            .and_then(Value::as_array_mut)
+        else {
+            bail!("that login has no passkey");
+        };
+        let Some(cred) = creds.get_mut(index).and_then(Value::as_object_mut) else {
+            bail!("that passkey is gone");
+        };
+        let key = cred
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("counter"))
+            .cloned()
+            .unwrap_or_else(|| "counter".into());
+        cred.insert(key, Value::String(sealed.to_owned()));
+        ask(client.put(one).json(&Value::Object(changed)), token).await?;
+        Ok(())
+    }
+}

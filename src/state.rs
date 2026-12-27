@@ -15,6 +15,8 @@ pub struct Tab {
     pub title: String,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -25,6 +27,9 @@ pub struct Space {
     /// Its cookies and logins are not shared with the other spaces.
     #[serde(default)]
     pub own_logins: bool,
+    /// Nothing about it is written down, and it is gone once it is closed.
+    #[serde(skip)]
+    pub private: bool,
     #[serde(default)]
     pub tabs: Vec<Tab>,
     #[serde(default)]
@@ -48,6 +53,18 @@ pub struct State {
     pub active: Id,
     /// Never used twice, because a space's logins are kept under its id.
     next: Id,
+    #[serde(default = "sidebar_width_default")]
+    pub sidebar_width: f32,
+    #[serde(default = "sidebar_open_default")]
+    pub sidebar_open: bool,
+}
+
+fn sidebar_width_default() -> f32 {
+    240.0
+}
+
+fn sidebar_open_default() -> bool {
+    true
 }
 
 impl Default for State {
@@ -56,6 +73,8 @@ impl Default for State {
             spaces: Vec::new(),
             active: 0,
             next: 1,
+            sidebar_width: sidebar_width_default(),
+            sidebar_open: sidebar_open_default(),
         };
         state.add_space("Personal", "globe", false);
         state
@@ -74,7 +93,7 @@ impl State {
         shown.unwrap_or(&self.spaces[0])
     }
 
-    fn space_mut(&mut self) -> &mut Space {
+    pub fn space_mut(&mut self) -> &mut Space {
         let shown = self.spaces.iter().position(|s| s.id == self.active);
         &mut self.spaces[shown.unwrap_or(0)]
     }
@@ -111,6 +130,7 @@ impl State {
             name: name.into(),
             icon: icon.into(),
             own_logins,
+            private: false,
             tabs: Vec::new(),
             active: None,
         });
@@ -118,12 +138,50 @@ impl State {
         id
     }
 
+    /// Shows the private space, which is made if there is none.
+    pub fn show_private(&mut self) -> Id {
+        if let Some(space) = self.spaces.iter().find(|s| s.private) {
+            self.active = space.id;
+            return space.id;
+        }
+        let id = self.add_space("Private", "mask", true);
+        self.space_mut().private = true;
+        id
+    }
+
+    /// Closes every tab that is not an Essential.
+    pub fn keep_essentials(&mut self) {
+        for space in &mut self.spaces {
+            space.tabs.retain(|t| t.pinned);
+            let here = |id: &Id| space.tabs.iter().any(|t| t.id == *id);
+            space.active = space.active.filter(here);
+        }
+    }
+
+    /// Leaves the private space, for what comes from outside it.
+    pub fn show_public(&mut self) {
+        if self.space().private
+            && let Some(space) = self.spaces.iter().find(|s| !s.private)
+        {
+            self.active = space.id;
+        }
+    }
+
+    pub fn is_private(&self, tab: Id) -> bool {
+        self.home_of(tab).is_some_and(|s| s.private)
+    }
+
+    /// One that is not private always stays, as there has to be one to keep.
+    pub fn can_remove(&self, id: Id) -> bool {
+        self.spaces.iter().any(|s| s.id != id && !s.private)
+    }
+
     /// Removes a space, unless it is the last one, and returns its tabs.
     pub fn remove_space(&mut self, id: Id) -> Vec<Id> {
         let Some(at) = self.spaces.iter().position(|s| s.id == id) else {
             return Vec::new();
         };
-        if self.spaces.len() == 1 {
+        if !self.can_remove(id) {
             return Vec::new();
         }
         let gone = self.spaces.remove(at);
@@ -156,6 +214,7 @@ impl State {
                 url: url.into(),
                 title: String::new(),
                 pinned: false,
+                muted: false,
             },
         );
         if show || space.active.is_none() {
@@ -209,6 +268,13 @@ impl State {
     }
 
     pub fn save(&self, file: &Path) -> Result<()> {
+        let mut kept = self.clone();
+        kept.spaces.retain(|s| !s.private);
+        if !kept.spaces.iter().any(|s| s.id == kept.active)
+            && let Some(first) = kept.spaces.first()
+        {
+            kept.active = first.id;
+        }
         let new = file.with_extension("new");
         let mut out = fs::OpenOptions::new()
             .write(true)
@@ -216,7 +282,7 @@ impl State {
             .truncate(true)
             .mode(0o600)
             .open(&new)?;
-        out.write_all(&serde_json::to_vec_pretty(self)?)?;
+        out.write_all(&serde_json::to_vec_pretty(&kept)?)?;
         out.sync_all()?;
         fs::rename(new, file)?;
         Ok(())
@@ -282,6 +348,32 @@ mod tests {
         let second = state.add_space("Work", "note", false);
         assert_eq!(state.remove_space(first), ids);
         assert_eq!(state.active, second);
+    }
+
+    #[test]
+    fn only_essentials_can_be_kept() {
+        let (mut state, ids) = with_tabs(2);
+        state.tab_mut(ids[0]).unwrap().pinned = true;
+        state.keep_essentials();
+        assert_eq!(state.space().tabs.len(), 1);
+        assert_eq!(state.space().active, None);
+    }
+
+    #[test]
+    fn a_private_space_is_not_written_down() {
+        let file = std::env::temp_dir().join(format!("breadweb-private-{}", std::process::id()));
+        let (mut state, ids) = with_tabs(1);
+        let first = state.active;
+        let private = state.show_private();
+        let tab = state.add_tab("https://secret.test", None, true);
+        assert!(state.is_private(tab) && !state.is_private(ids[0]));
+        assert_eq!(state.show_private(), private);
+        assert!(!state.can_remove(first) && state.can_remove(private));
+        state.save(&file).unwrap();
+        assert!(!fs::read_to_string(&file).unwrap().contains("secret"));
+        let back = State::load(&file).unwrap().unwrap();
+        assert_eq!((back.active, back.spaces.len()), (first, 1));
+        fs::remove_file(file).unwrap();
     }
 
     #[test]

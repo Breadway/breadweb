@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
@@ -24,7 +25,7 @@ SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
 LEFT_EDGE, TOP_EDGE = 248, 8
 CTRL, SHIFT, ALT = 29, 42, 56
 MASKS = {CTRL: 4, SHIFT: 1, ALT: 8}
-KEYS = {"down": 108, "enter": 28, "backspace": 14, "end": 107, "tab": 15, "esc": 1, " ": 57, "/": 53, "=": 13, "f11": 87, ".": 52}
+KEYS = {"down": 108, "enter": 28, "backspace": 14, "end": 107, "tab": 15, "esc": 1, " ": 57, "/": 53, "=": 13, "f11": 87, ",": 51, ".": 52}
 for row, first in (("1234567890", 2), ("qwertyuiop", 16), ("asdfghjkl;", 30), ("zxcvbnm", 44)):
     KEYS.update({c: first + i for i, c in enumerate(row)})
 LEFT, RIGHT = 272, 273
@@ -142,6 +143,18 @@ class Input:
             self.send(self.pointer, 4, b"")
             time.sleep(0.05)
 
+    def drag(self, x1, y1, x2, y2, steps=12):
+        self.move(x1, y1)
+        time.sleep(0.08)
+        self.send(self.pointer, 2, struct.pack("III", self.now(), 272, 1))
+        self.send(self.pointer, 4, b"")
+        for i in range(1, steps + 1):
+            self.move(x1 + (x2 - x1) * i // steps, y1 + (y2 - y1) * i // steps)
+        time.sleep(0.1)
+        self.send(self.pointer, 2, struct.pack("III", self.now(), 272, 0))
+        self.send(self.pointer, 4, b"")
+        time.sleep(0.25)
+
     def wheel(self, direction):
         self.send(self.pointer, 5, struct.pack("I", 0))
         self.send(
@@ -203,6 +216,13 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(f"<title>{'let in' if allowed else 'kept out'}</title>".encode())
             return
+        if self.path == "/icon.png":
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(ICON)))
+            self.end_headers()
+            self.wfile.write(ICON)
+            return
         if self.path in ("/loaf.txt", "/slow.bin"):
             size = 11 if self.path == "/loaf.txt" else 50_000_000
             self.send_response(200)
@@ -228,6 +248,13 @@ class Site(http.server.BaseHTTPRequestHandler):
             "/upload": """<title>upload</title><body style="margin:0">
                 <input type=file id=f style="position:absolute;left:0;top:0;width:300px;height:100px">
                 <script>f.onchange = async () => document.title = `sent ${f.files[0].name} ${await f.files[0].text()}`</script>""",
+            "/field": """<title>field</title><body style="margin:0">
+                <input id=f style="position:absolute;left:0;top:0;width:400px;height:80px">
+                <script>f.focus(); f.oninput = () => document.title = 'field ' + f.value</script>""",
+            "/copy": """<title>copy</title><body style="margin:0">
+                <input id=i value="page words" style="width:400px;height:60px">
+                <script>i.focus(); i.select();
+                setTimeout(() => { document.title = 'asked'; const a = prompt('Paste?', ''); document.title = 'got ' + a }, 1500)</script>""",
             "/menu": """<title>menu</title><body style="margin:0">
                 <a href="/linked" style="position:absolute;left:0;top:0;width:300px;height:100px;background:#eee">link</a>
                 <input id=i value="crumbs" style="position:absolute;left:0;top:200px;width:300px;height:100px">
@@ -238,6 +265,22 @@ class Site(http.server.BaseHTTPRequestHandler):
                 <script>const say = () => document.title =
                     `${document.fullscreenElement ? 'whole' : 'size'} ${document.fullscreenElement ? 'size ' : ''}${innerWidth} ratio ${devicePixelRatio}`;
                 onresize = document.onfullscreenchange = say; say()</script>""",
+            "/width": "<title>w</title><script>const say = () => document.title = `width ${innerWidth} ${innerHeight}`; onresize = say; say()</script>",
+            "/api": """<!doctype html><title>api</title><link rel="icon" href="/icon.png">
+                <body style="margin:0;background:#202428;color:#eee">
+                <button id=b style="position:absolute;left:0;top:0;width:200px;height:70px">copy</button>
+                <div id=out contenteditable style="position:absolute;left:0;top:110px;width:320px;height:140px;border:1px solid #555"></div>
+                <script>
+                onload = () => { document.title = 'dark ' + matchMedia('(prefers-color-scheme: dark)').matches; };
+                b.onclick = () => navigator.clipboard.writeText('hello from copy button').then(
+                  () => document.title = 'copied ok ' + matchMedia('(prefers-color-scheme: dark)').matches,
+                  e => document.title = 'copy err ' + e.name + ' ' + e.message);
+                out.addEventListener('paste', e => {
+                  const f = e.clipboardData.files[0];
+                  if (f) { document.title = 'img ' + f.type + ' ' + f.size; e.preventDefault(); }
+                  else { document.title = 'paste text ' + e.clipboardData.getData('text/plain'); }
+                });
+                </script>""",
             "/confirm": "<title>c</title><script>setTimeout(() => document.title = 'confirm ' + confirm('Sure?'), 300)</script>",
             "/prompt": "<title>p</title><script>setTimeout(() => document.title = 'prompt ' + prompt('Name?', 'x'), 300)</script>",
             "/where": """<title>w</title><script>navigator.geolocation.getCurrentPosition(
@@ -258,6 +301,19 @@ class Site(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+
+def icon_png(size=16):
+    raw = b"".join(b"\x00" + b"\xc8\x4a\x2a\xff" * size for _ in range(size))
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+ICON = icon_png()
 
 
 def start(*args):
@@ -419,6 +475,10 @@ def page_processes():
     return found
 
 
+def clipboard():
+    return subprocess.run(["wl-paste", "-n"], capture_output=True, text=True).stdout
+
+
 def questions():
     """What pages ask, and what they hear."""
     visit("confirm")
@@ -435,6 +495,31 @@ def questions():
     pointer.type("bread")
     pointer.tap("enter")
     expect("an answer can be typed", r"^prompt bread")
+    subprocess.run(["wl-copy", "from clipboard"], check=True)
+    visit("prompt")
+    time.sleep(1.5)
+    pointer.tap("v", CTRL)
+    pointer.tap("enter")
+    expect("Ctrl+V pastes into a prompt", r"^prompt from clipboard")
+    visit("copy")
+    time.sleep(0.3)
+    pointer.tap("a", CTRL)
+    pointer.tap("c", CTRL)
+    expect("a page asks after copying", r"^asked")
+    time.sleep(0.4)
+    pointer.tap("v", CTRL)
+    pointer.tap("enter")
+    expect("text copied from a page pastes into a prompt", r"^got page words")
+    subprocess.run(["wl-copy", "pasted text"], check=True)
+    visit("field")
+    expect("a page field", r"^field ")
+    pointer.click(*at(50, 30))
+    pointer.tap("v", CTRL)
+    expect("Ctrl+V pastes the desktop clipboard into a page field", r"^field pasted text")
+    pointer.tap("a", CTRL)
+    pointer.tap("x", CTRL)
+    time.sleep(0.4)
+    check("Ctrl+X cuts it and puts it on the clipboard", title().startswith("field ") and clipboard() == "pasted text", (title(), clipboard()))
     visit("secret")
     time.sleep(1.5)
     shot("login")
@@ -614,6 +699,15 @@ try:
 
     app = start()
     expect("the same tab opens after a restart", r"^login", 15)
+    pinned = next(t for t in saved()["spaces"][0]["tabs"] if t["pinned"])
+    pointer.tap("1", ALT)
+    time.sleep(0.4)
+    pointer.tap("1", CTRL)
+    time.sleep(0.8)
+    shot("pinned-restart")
+    expect("a pinned tab is still there and opens by its url", r"^(ready|known|menu|page)", 8)
+    pointer.tap("3", ALT)
+    time.sleep(0.4)
     visit("get")
     expect("a space's own login is kept", r"^known /get")
     school = saved()["active"]
@@ -668,6 +762,92 @@ try:
     time.sleep(1.5)
     rates = drawing()
     check("and it goes on when it is seen again", rates and all(map(all, rates)), rates)
+    stop(app)
+
+    # The sidebar: show, hide, resize, and keep its size.
+    app = start(f"http://localhost:{port}/width")
+    expect("a page that knows its width", r"^width \d+", 15)
+    width = lambda: int(re.search(r"width (\d+)", title())[1])
+    time.sleep(0.5)
+    w0 = width()
+    pointer.tap("b", ALT)
+    time.sleep(0.6)
+    w1 = width()
+    check("Alt+B collapses the sidebar", w1 - w0 > 200, (w0, w1))
+    pointer.move(2, 600)
+    time.sleep(0.7)
+    shot("sidebar-peek")
+    check("touching the left edge shows the sidebar over the page", width() == w1, (w1, width()))
+    pointer.click(224, 24)
+    time.sleep(0.6)
+    check("the sidebar button keeps the peeking sidebar open", abs(width() - w0) <= 4, (w0, width()))
+    pointer.click(224, 24)
+    time.sleep(0.6)
+    check("the sidebar button collapses it", abs(width() - w1) <= 4, (w1, width()))
+    pointer.tap("b", ALT)
+    time.sleep(0.6)
+    check("Alt+B brings it back too", abs(width() - w0) <= 4, (w0, width()))
+    pointer.drag(240, 600, 340, 600)
+    time.sleep(0.5)
+    w2 = width()
+    shot("sidebar-resized")
+    check("dragging the edge widens the sidebar", 80 < w0 - w2 < 120, (w0, w2))
+    pointer.click(340 - 16, 24)
+    time.sleep(0.6)
+    check("it collapses at the new width", width() - w2 > 300, (w2, width()))
+    pointer.tap("b", ALT)
+    time.sleep(0.6)
+    check("and comes back the same width", abs(width() - w2) <= 4, (w2, width()))
+    saved_width = saved()["sidebar_width"]
+    check("the width is saved", abs(saved_width - 340) <= 12, saved_width)
+
+    # Spaces move when dragged along their row.
+    for name in ("dragone", "dragtwo"):
+        pointer.tap("n", ALT)
+        time.sleep(0.3)
+        pointer.type(name)
+        pointer.tap("enter")
+        time.sleep(0.35)
+    time.sleep(1.3)
+    before = [s["name"] for s in saved()["spaces"]]
+    last = len(before) - 1
+    start_x = 8 + ((340 - 8) - (36 * len(before) + 32)) // 2
+    pointer.drag(start_x + last * 36 + 16, 1176, start_x + 16, 1176)
+    time.sleep(1.3)
+    after = [s["name"] for s in saved()["spaces"]]
+    shot("spaces-reordered")
+    check("dragging a space reorders them", after[0] == "dragtwo" and sorted(after) == sorted(before), (before, after))
+    stop(app)
+
+    # Pages: dark mode, a copy button, pasted images, favicons and the tab menu.
+    app = start(f"http://localhost:{port}/api")
+    expect("dark mode is on for pages", r"^dark true", 15)
+    left = int(saved()["sidebar_width"]) + 8
+    pointer.click(left + 60, 8 + 35)
+    expect("a page's copy button reaches the clipboard", r"^copied ok true", 5)
+    check("with the text it copied", clipboard() == "hello from copy button", clipboard())
+    subprocess.run(["wl-copy", "--type", "image/png"], input=ICON, check=True)
+    time.sleep(0.4)
+    pointer.click(left + 120, 8 + 180)
+    pointer.tap("v", CTRL)
+    expect("an image from another app pastes into a page", rf"^img image/png {len(ICON)}", 6)
+    time.sleep(1.5)
+    check("the page's favicon is fetched", "/icon.png" in server.seen, server.seen[-5:])
+    shot("favicon")
+    pinned_before = sum(t["pinned"] for s in saved()["spaces"] for t in s["tabs"])
+    pointer.click(150, 130, RIGHT)
+    time.sleep(0.5)
+    shot("tab-menu")
+    pointer.tap("enter")
+    time.sleep(0.8)
+    check("a tab's menu adds it to Essentials", sum(t["pinned"] for s in saved()["spaces"] for t in s["tabs"]) == pinned_before + 1)
+    shot("essentials")
+    grid_start = 8 + ((int(saved()["sidebar_width"]) - 8) - 52) // 2
+    pointer.click(grid_start + 26, 116, RIGHT)
+    time.sleep(0.5)
+    pointer.tap("enter")
+    time.sleep(0.8)
+    check("and removes it again", sum(t["pinned"] for s in saved()["spaces"] for t in s["tabs"]) == pinned_before)
     stop(app)
 finally:
     if app.poll() is None:

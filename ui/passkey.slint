@@ -1,0 +1,80 @@
+import { Theme } from "theme.slint";
+import { Button, Glyph, Words } from "parts.slint";
+import { LoginItem } from "vault.slint";
+
+export global Passkey {
+    in-out property <bool> open;
+    // confirm, pick, working or error.
+    in-out property <string> mode;
+    in-out property <string> title;
+    in-out property <string> text;
+    in property <[LoginItem]> choices;
+    in-out property <int> hit;
+    in property <string> error;
+
+    callback accepted();
+    callback chosen(index: int);
+    callback cancelled();
+}
+
+export component PasskeyPanel inherits Rectangle {
+    background: Theme.shade;
+    TouchArea { clicked => { Passkey.cancelled(); } }
+    Rectangle {
+        width: min(Passkey.mode == "pick" ? 520px : 440px, parent.width - 48px);
+        height: body.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-panel;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.line-rest;
+        TouchArea { }
+        body := VerticalLayout {
+            padding: Theme.space-section;
+            spacing: Theme.space-wider;
+            HorizontalLayout {
+                spacing: Theme.space-base;
+                VerticalLayout { alignment: center; Glyph { name: "shield"; tint: Theme.accent; size: 18px; } }
+                Words { horizontal-stretch: 1; font-size: Theme.text-heading; text: Passkey.title; }
+            }
+            if Passkey.text != "": Words { text: Passkey.text; color: Theme.fg; wrap: word-wrap; }
+            if Passkey.mode == "pick": VerticalLayout {
+                spacing: 2px;
+                for login[i] in Passkey.choices: Rectangle {
+                    height: 50px;
+                    border-radius: Theme.radius-row;
+                    background: i == Passkey.hit ? Theme.raise2 : over.has-hover ? Theme.raise : transparent;
+                    accessible-role: button;
+                    accessible-label: login.name + ", " + login.user;
+                    accessible-action-default => { Passkey.chosen(i); }
+                    over := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { Passkey.chosen(i); }
+                    }
+                    Glyph { x: 14px; name: "shield"; tint: Theme.accent; }
+                    Words { x: 44px; y: 7px; width: parent.width - 60px; text: login.name; overflow: elide; }
+                    Words { x: 44px; y: 27px; width: parent.width - 60px; text: login.user; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
+                }
+            }
+            if Passkey.mode == "working": HorizontalLayout {
+                spacing: Theme.space-base;
+                Words { text: "The browser is waiting…"; color: Theme.mute; }
+            }
+            if Passkey.error != "": Words { text: Passkey.error; color: Theme.red; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: Theme.space-base;
+                Rectangle { horizontal-stretch: 1; }
+                if Passkey.mode != "working": Button {
+                    text: Passkey.mode == "error" ? "Close" : "Cancel";
+                    clicked => { Passkey.cancelled(); }
+                }
+                if Passkey.mode == "confirm" || Passkey.mode == "pick": Button {
+                    text: Passkey.mode == "confirm" ? "Create" : "Use passkey";
+                    primary: true;
+                    clicked => { Passkey.accepted(); }
+                }
+            }
+        }
+    }
+}

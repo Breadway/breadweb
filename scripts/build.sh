@@ -5,5 +5,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CEF_PATH=${CEF_PATH:-$HOME/.cache/breadweb/cef}
 scripts/get-cef.sh
-[ $# -gt 0 ] || set -- build --release
+# The vault is a program of its own, and breadweb works without it.
+[ $# -gt 0 ] || set -- build --release --workspace
 cargo "$@"

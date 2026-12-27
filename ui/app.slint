@@ -1,13 +1,19 @@
 import { Icons, Theme } from "theme.slint";
-import { Button, Corner, Field, Glyph, IconButton, Switch, Words } from "parts.slint";
+import { LoginItem, PartItem, Vault, VaultHints, VaultOffer, VaultPanel } from "vault.slint";
+import { Passkey, PasskeyPanel } from "passkey.slint";
+import { BrowserItem, Library, LibraryPanel, SettingItem } from "library.slint";
+import { Button, Corner, Field, Glyph, IconButton, Keyboard, Switch, Words } from "parts.slint";
 
-export { Icons, Theme }
+export { BrowserItem, Icons, Keyboard, Library, LoginItem, PartItem, Passkey, SettingItem, Theme, Vault }
 
 export struct TabItem {
     id: int,
     title: string,
     // Stands in for the icon of the site.
     letter: string,
+    // The site's own icon, when it has been fetched.
+    favicon: image,
+    has-favicon: bool,
     active: bool,
     loading: bool,
     // Not opened since breadweb started.
@@ -15,6 +21,9 @@ export struct TabItem {
     // Just added, or on its way out.
     fresh: bool,
     leaving: bool,
+    // Sound is coming from it, or it is muted.
+    playing: bool,
+    muted: bool,
 }
 
 export struct SpaceItem {
@@ -38,6 +47,7 @@ export struct SaveItem {
     progress: float,
     running: bool,
     done: bool,
+    paused: bool,
 }
 
 export struct Hit {
@@ -52,6 +62,7 @@ component TabRow inherits Rectangle {
     in property <length> lag;
     callback show;
     callback close;
+    callback menu;
     property <bool> here;
     property <float> amount: here && !tab.leaving ? 1 : 0;
     animate amount { duration: Theme.motion; easing: ease-out-quint; }
@@ -84,7 +95,9 @@ component TabRow inherits Rectangle {
             mouse-cursor: MouseCursor.pointer;
             clicked => { root.show(); }
             pointer-event(event) => {
-                if (event.kind == PointerEventKind.up && event.button == PointerEventButton.middle) {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                    root.menu();
+                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.middle) {
                     root.close();
                 }
             }
@@ -96,9 +109,17 @@ component TabRow inherits Rectangle {
             border-radius: 6px;
             transform-scale: touch.has-hover ? 1.12 : 1;
             animate transform-scale { duration: Theme.motion; easing: ease-out-back; }
-            background: root.tab.loading ? Theme.button-hover.with-alpha(0%) : Theme.button-hover;
+            background: root.tab.has-favicon ? Theme.button-hover.with-alpha(0%) : root.tab.loading ? Theme.button-hover.with-alpha(0%) : Theme.button-hover;
             animate background { duration: Theme.fade; }
-            Words {
+            if root.tab.has-favicon: Image {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 18px;
+                height: 18px;
+                source: root.tab.favicon;
+                image-fit: contain;
+            }
+            if !root.tab.has-favicon: Words {
                 text: root.tab.letter;
                 font-size: root.tab.loading ? 9px : Theme.text-note;
             }
@@ -114,9 +135,16 @@ component TabRow inherits Rectangle {
                 transform-rotation: Theme.motion == 0ms ? 0deg : 360deg * mod(animation-tick(), 900ms) / 900ms;
             }
         }
+        if root.tab.playing || root.tab.muted: Glyph {
+            x: parent.width - 48px;
+            y: 11px;
+            name: root.tab.muted ? "mute" : "volume";
+            size: 14px;
+            tint: root.tab.muted ? Theme.mute : Theme.accent;
+        }
         Words {
             x: 36px;
-            width: parent.width - 36px - (cross.visible ? 32px : Theme.space-base);
+            width: parent.width - 36px - (cross.visible ? 32px : Theme.space-base) - (root.tab.playing || root.tab.muted ? 18px : 0px);
             text: root.tab.title;
             overflow: elide;
             color: root.tab.asleep ? Theme.mute : Theme.fg;
@@ -147,8 +175,15 @@ component TabRow inherits Rectangle {
 
 component SpaceButton inherits Rectangle {
     in property <SpaceItem> space;
-    callback clicked <=> button.clicked;
-    callback menu <=> button.menu;
+    in property <int> index;
+    in property <bool> dragging;
+    // Where it would land if let go now.
+    in property <bool> drop;
+    callback show();
+    callback menu();
+    callback pressed(x: length);
+    callback dragged(x: length);
+    callback released();
     property <bool> here;
     property <float> amount: here ? 1 : 0;
     animate amount { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
@@ -159,12 +194,110 @@ component SpaceButton inherits Rectangle {
     }
     width: 32px;
     height: 32px;
-    button := IconButton {
-        icon: root.space.icon;
-        label: root.space.name;
-        on: root.space.active;
-        bare: true;
-        glyph: 18px * root.amount;
+    opacity: dragging ? 0.35 : 1;
+    border-radius: Theme.radius-chip;
+    background: drop ? Theme.accent.with-alpha(35%) : area.has-hover || root.space.active ? Theme.raise2 : Theme.accent.with-alpha(0%);
+    animate background, opacity { duration: Theme.fade; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: root.space.name;
+    accessible-action-default => { root.show(); }
+    Glyph {
+        name: root.space.icon;
+        tint: root.space.active || root.drop ? Theme.accent : Theme.fg;
+        size: 18px * root.amount;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+    area := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.menu();
+            } else if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.pressed(root.x + self.mouse-x);
+            } else if (event.kind == PointerEventKind.move) {
+                root.dragged(root.x + self.mouse-x);
+            } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                root.released();
+            }
+        }
+    }
+}
+
+component EssentialButton inherits Rectangle {
+    in property <TabItem> tab;
+    in property <bool> dragging;
+    in property <bool> drop;
+    callback show();
+    callback menu();
+    callback close();
+    callback pressed(x: length, y: length);
+    callback dragged(x: length, y: length);
+    callback released();
+    width: 52px;
+    height: 52px;
+    border-radius: 14px;
+    opacity: dragging ? 0.4 : 1;
+    background: tab.active || drop ? Theme.raise2 : touch.has-hover ? Theme.button-hover.with-alpha(70%) : Theme.button-hover.with-alpha(42%);
+    border-width: tab.active || drop ? 2px : 0px;
+    border-color: Theme.accent;
+    animate background, opacity, border-width { duration: Theme.fade; easing: ease-out; }
+    accessible-role: AccessibleRole.tab;
+    accessible-label: tab.title;
+    accessible-item-selected: tab.active;
+    accessible-action-default => { root.show(); }
+    if tab.has-favicon: Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 28px;
+        height: 28px;
+        source: tab.favicon;
+        image-fit: contain;
+    }
+    if !tab.has-favicon: Rectangle {
+        x: 13px;
+        y: 13px;
+        width: 26px;
+        height: 26px;
+        border-radius: 8px;
+        background: Theme.button-hover.with-alpha(70%);
+        Words {
+            text: root.tab.letter;
+            font-size: Theme.text-body;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+    if tab.loading: Path {
+        x: 17px;
+        y: 17px;
+        width: 18px;
+        height: 18px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M12 2a10 10 0 0 1 10 10";
+        stroke: Theme.accent;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        transform-rotation: Theme.motion == 0ms ? 0deg : 360deg * mod(animation-tick(), 900ms) / 900ms;
+    }
+    touch := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.show(); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.menu();
+            } else if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.pressed(root.x + touch.mouse-x, root.y + touch.mouse-y);
+            } else if (event.kind == PointerEventKind.move) {
+                root.dragged(root.x + touch.mouse-x, root.y + touch.mouse-y);
+            } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                if (event.button == PointerEventButton.middle && event.kind == PointerEventKind.up) {
+                    root.close();
+                }
+                root.released();
+            }
+        }
     }
 }
 
@@ -176,6 +309,7 @@ export component MainWindow inherits Window {
     default-font-family: Theme.font;
 
     // The page
+    out property <bool> page-has-keys: keys.has-focus;
     in property <string> page-title;
     in property <string> page-address;
     in property <image> page;
@@ -209,7 +343,28 @@ export component MainWindow inherits Window {
     in property <[SpaceItem]> spaces;
     in property <string> space-name;
     in property <bool> space-own-logins;
+    in property <bool> space-private;
     in property <bool> sidebar: true;
+    in-out property <length> sidebar-width: 240px;
+    // How many Essentials fit across the sidebar.
+    in property <int> essential-cols: 4;
+    // Dragging the edge between the sidebar and the page.
+    property <bool> sidebar-resizing: false;
+    property <length> sidebar-resizing-left: 0px;
+    property <length> sidebar-resizing-from: 0px;
+    property <length> sidebar-resizing-at: 0px;
+    // Dragging a space along its row.
+    property <int> space-drag-from: -1;
+    property <length> space-drag-press-x: 0px;
+    property <length> space-drag-x: 0px;
+    property <int> space-drag-at: -1;
+    property <bool> space-drag-moved: false;
+    // Dragging an essential to another place in its grid.
+    property <int> essential-drag-from: -1;
+    property <length> essential-drag-press-x: 0px;
+    property <length> essential-drag-press-y: 0px;
+    property <int> essential-drag-at: -1;
+    property <bool> essential-drag-moved: false;
     // Which row is shown, counting from the first pinned one, and which icon.
     in property <int> active-row: -1;
     in property <int> pinned-count;
@@ -226,6 +381,12 @@ export component MainWindow inherits Window {
     callback show-space(id: int);
     callback edit-space(id: int);
     callback new-space();
+    callback sidebar-resized(width: length);
+    callback sidebar-toggled();
+    callback open-settings();
+    callback space-moved(from: int, to: int);
+    callback tab-menu(id: int);
+    callback tab-moved(from: int, to: int);
 
     // The field for addresses and searches
     in property <bool> ask-open;
@@ -252,6 +413,7 @@ export component MainWindow inherits Window {
     callback save-opened(index: int);
     callback save-folder(index: int);
     callback save-dismissed(index: int);
+    callback save-paused(index: int);
 
     public function copy-text(text: string) {
         copier.text = text;
@@ -296,6 +458,68 @@ export component MainWindow inherits Window {
     callback editor-deleted();
     callback editor-closed();
 
+    public function essential-pressed(i: int, x: length, y: length) {
+        root.essential-drag-from = i;
+        root.essential-drag-press-x = x;
+        root.essential-drag-press-y = y;
+        root.essential-drag-at = i;
+        root.essential-drag-moved = false;
+    }
+    public function essential-dragged(i: int, x: length, y: length) {
+        if (root.essential-drag-from != i) {
+            return;
+        }
+        if (!root.essential-drag-moved && ((x - root.essential-drag-press-x > 6px) || (root.essential-drag-press-x - x > 6px) || (y - root.essential-drag-press-y > 6px) || (root.essential-drag-press-y - y > 6px))) {
+            root.essential-drag-moved = true;
+        }
+        if (root.essential-drag-moved) {
+            root.essential-drag-at = clamp(Math.floor(max(y, 0px) / 1px / 58) * root.essential-cols + clamp(round((x - 26px) / 1px / 58), 0, root.essential-cols - 1), 0, root.pinned.length - 1);
+        }
+    }
+    public function essential-released(i: int) {
+        if (root.essential-drag-from != i) {
+            return;
+        }
+        if (root.essential-drag-moved && root.essential-drag-at != i) {
+            root.tab-moved(i, root.essential-drag-at);
+        }
+        root.essential-drag-from = -1;
+        root.essential-drag-at = -1;
+        root.essential-drag-moved = false;
+    }
+    public function space-pressed(i: int, x: length) {
+        root.space-drag-from = i;
+        root.space-drag-press-x = x;
+        root.space-drag-x = x;
+        root.space-drag-at = i;
+        root.space-drag-moved = false;
+    }
+    public function space-dragged(i: int, x: length) {
+        if (root.space-drag-from != i) {
+            return;
+        }
+        if ((!root.space-drag-moved) && ((x - root.space-drag-press-x > 6px) || (root.space-drag-press-x - x > 6px))) {
+            root.space-drag-moved = true;
+        }
+        root.space-drag-x = x;
+        if (root.space-drag-moved) {
+            root.space-drag-at = clamp(root.space-drag-from + round((x - root.space-drag-press-x) / 1px / 36), 0, root.spaces.length - 1);
+        }
+    }
+    public function space-released(i: int) {
+        if (root.space-drag-from != i) {
+            return;
+        }
+        if (root.space-drag-moved && (root.space-drag-at != i)) {
+            root.space-moved(i, root.space-drag-at);
+        } else if ((!root.space-drag-moved) && (i >= 0) && (i < root.spaces.length)) {
+            root.show-space(root.spaces[i].id);
+        }
+        root.space-drag-from = -1;
+        root.space-drag-at = -1;
+        root.space-drag-moved = false;
+    }
+
     property <int> question-turn;
     public function focus-page() {
         if (root.question-open) {
@@ -308,12 +532,21 @@ export component MainWindow inherits Window {
     // 1 while the sidebar is there, and between while it moves.
     property <float> side: sidebar ? 1 : 0;
     animate side { duration: Theme.motion; easing: ease-out-quint; }
+    // When the sidebar is put away, touching the left edge shows it over the page.
+    in-out property <bool> peek: false;
+    property <float> peek-amount: (peek && !sidebar) ? 1 : 0;
+    animate peek-amount { duration: Theme.motion; easing: ease-out-quint; }
+    property <float> side-visible: max(root.side, root.peek-amount);
     property <float> load-amount: page-loading ? 1 : 0;
     animate load-amount { duration: Theme.motion; easing: ease-out; }
     property <float> popup-amount: popup-open ? 1 : 0;
     animate popup-amount { duration: Theme.fade; easing: ease-out; }
     property <float> ask-amount: ask-open ? 1 : 0;
     animate ask-amount { duration: Theme.fade; easing: ease-out; }
+    property <float> vault-amount: Vault.open ? 1 : 0;
+    property <float> library-amount: Library.open ? 1 : 0;
+    animate library-amount { duration: Theme.fade; easing: ease-out; }
+    animate vault-amount { duration: Theme.fade; easing: ease-out; }
     property <float> find-amount: find-open ? 1 : 0;
     animate find-amount { duration: Theme.fade; easing: ease-out; }
     property <float> question-amount: question-open ? 1 : 0;
@@ -369,201 +602,13 @@ export component MainWindow inherits Window {
         Rectangle {
             // Only there to reach the clipboard.
             copier := TextInput { visible: false; }
-            if root.sidebar || root.side > 0: Rectangle {
-                x: (root.side - 1) * 240px;
-                width: 240px;
-                opacity: root.side;
-                // Most of the time only the page changes.
-                cache-rendering-hint: true;
-                VerticalLayout {
-                    padding: Theme.space-base;
-                    padding-right: 0px;
-                    spacing: Theme.space-base;
-
-                    HorizontalLayout {
-                        spacing: Theme.space-tight;
-                        alignment: start;
-                        IconButton { icon: "back"; label: "Back"; nudge: -5px; enabled: root.can-go-back; clicked => { root.go-back(); } }
-                        IconButton { icon: "forward"; label: "Forward"; nudge: 5px; enabled: root.can-go-forward; clicked => { root.go-forward(); } }
-                        IconButton { property <int> turns; icon: "reload"; label: "Reload"; enabled: root.has-page; turn: turns * 360deg; clicked => { self.turns += 1; root.reload(); } }
-                    }
-
-                    Rectangle {
-                        height: Theme.size-button;
-                        border-radius: Theme.radius-control;
-                        background: address.has-hover ? Theme.raise2 : Theme.raise;
-                        animate background { duration: Theme.fade; }
-                        accessible-role: button;
-                        accessible-label: "Address: " + root.page-address;
-                        accessible-action-default => { root.edit-address(); }
-                        Words {
-                            x: Theme.space-wider;
-                            width: parent.width - 2 * Theme.space-wider;
-                            text: root.page-address == "" ? "Search or go to" : root.page-address;
-                            color: Theme.mute;
-                            overflow: elide;
-                        }
-                        address := TouchArea {
-                            mouse-cursor: MouseCursor.pointer;
-                            clicked => { root.edit-address(); }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        height: 20px;
-                        padding-left: Theme.space-base;
-                        spacing: Theme.space-small;
-                        Words {
-                            text: root.space-name;
-                            opacity: 1 - abs(root.list-shift);
-                            color: Theme.mute;
-                            font-size: Theme.text-note;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-                        if root.space-own-logins: Words {
-                            text: "Own logins";
-                            color: Theme.accent;
-                            font-size: Theme.text-note;
-                        }
-                    }
-
-                    list := Flickable {
-                        vertical-stretch: 1;
-                        content-height: rows.preferred-height;
-                        Rectangle {
-                            x: root.list-shift * 60px;
-                            y: 0;
-                            width: list.width;
-                            height: rows.preferred-height;
-                            opacity: 1 - abs(root.list-shift);
-
-                            // Slides to the tab that is shown.
-                            Rectangle {
-                                y: max(root.active-row, 0) * 38px + (root.pinned-count > 0 && root.active-row >= root.pinned-count ? 11px : 0px);
-                                height: 36px;
-                                border-radius: Theme.radius-control;
-                                background: Theme.raise2;
-                                opacity: root.active-row < 0 ? 0 : 1;
-                                animate y { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
-                                animate opacity { duration: Theme.fade; }
-                            }
-                            rows := VerticalLayout {
-                                alignment: start;
-                                for tab[i] in root.pinned: TabRow {
-                                    lag: root.list-shift * min(i, 12) * 16px;
-                                    tab: tab;
-                                    show => { root.show-tab(tab.id); }
-                                    close => { root.close-tab(tab.id); }
-                                }
-                                Rectangle {
-                                    height: root.pinned-count > 0 ? 11px : 0px;
-                                    animate height { duration: Theme.motion; easing: ease-out-quint; }
-                                    clip: true;
-                                    Rectangle { y: 4px; height: 1px; background: Theme.line-rest; }
-                                }
-                                for tab[i] in root.tabs: TabRow {
-                                    lag: root.list-shift * min(i + root.pinned-count, 12) * 16px;
-                                    tab: tab;
-                                    show => { root.show-tab(tab.id); }
-                                    close => { root.close-tab(tab.id); }
-                                }
-                                Rectangle {
-                                    height: 36px;
-                                    border-radius: Theme.radius-control;
-                                    background: add.has-hover ? Theme.raise : Theme.raise.with-alpha(0%);
-                                    animate background { duration: Theme.fade; }
-                                    accessible-role: button;
-                                    accessible-label: "New tab";
-                                    accessible-action-default => { root.new-tab(); }
-                                    Glyph {
-                                        x: 10px;
-                                        name: "plus";
-                                        tint: add.has-hover ? Theme.accent : Theme.mute;
-                                        transform-rotation: add.has-hover ? 90deg : 0deg;
-                                        animate tint { duration: Theme.fade; }
-                                        animate transform-rotation { duration: Theme.motion; easing: ease-out-quint; }
-                                    }
-                                    Words { x: 36px; text: "New tab"; color: Theme.mute; }
-                                    add := TouchArea {
-                                        mouse-cursor: MouseCursor.pointer;
-                                        clicked => { root.new-tab(); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    for save[i] in root.saves: Rectangle {
-                        height: 50px;
-                        border-radius: Theme.radius-control;
-                        background: open.has-hover ? Theme.raise2 : Theme.raise;
-                        clip: true;
-                        animate background { duration: Theme.fade; }
-                        accessible-role: button;
-                        accessible-label: save.name + ", " + save.note;
-                        accessible-action-default => { root.save-opened(i); }
-                        open := TouchArea {
-                            mouse-cursor: save.done ? MouseCursor.pointer : MouseCursor.default;
-                            clicked => { root.save-opened(i); }
-                        }
-                        Words { x: 10px; y: 7px; width: parent.width - 82px; text: save.name; overflow: elide; }
-                        Words {
-                            x: 10px;
-                            y: 27px;
-                            width: parent.width - 82px;
-                            text: save.note;
-                            overflow: elide;
-                            color: save.running || save.done ? Theme.mute : Theme.red;
-                            font-size: Theme.text-note;
-                        }
-                        IconButton { x: parent.width - 70px; icon: "folder"; label: "Show in folder"; clicked => { root.save-folder(i); } }
-                        IconButton { x: parent.width - 36px; icon: "x"; label: save.running ? "Stop" : "Dismiss"; clicked => { root.save-dismissed(i); } }
-                        if save.running: Rectangle {
-                            x: 0;
-                            y: parent.height - 3px;
-                            width: parent.width * save.progress;
-                            height: 3px;
-                            background: Theme.accent;
-                            animate width { duration: Theme.motion; easing: ease-out; }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: Theme.space-tight;
-                        alignment: space-between;
-                        HorizontalLayout {
-                            spacing: Theme.space-tight;
-                            // Slides to the space that is shown, and takes no room.
-                            Rectangle {
-                                width: 0px;
-                                Rectangle {
-                                    x: Theme.space-tight + root.active-space * 36px;
-                                    width: 32px;
-                                    height: 32px;
-                                    border-radius: Theme.radius-chip;
-                                    background: Theme.raise2;
-                                    animate x { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
-                                }
-                            }
-                            for space in root.spaces: SpaceButton {
-                                space: space;
-                                clicked => { root.show-space(space.id); }
-                                menu => { root.edit-space(space.id); }
-                            }
-                        }
-                        IconButton { icon: "plus"; label: "New space"; glyph: 18px; clicked => { root.new-space(); } }
-                    }
-                }
-            }
-
             // The page takes its new size at once and only its place moves, so
             // that sites are not laid out again for every frame.
             Rectangle {
                 property <length> inset: root.sidebar ? Theme.space-base : 0px;
-                x: 240px * root.side + Theme.space-base * root.side;
+                x: root.sidebar-width * root.side + Theme.space-base * root.side;
                 y: Theme.space-base * root.side;
-                width: parent.width - (root.sidebar ? 240px : 0px) - 2 * inset;
+                width: parent.width - (root.sidebar ? root.sidebar-width : 0px) - 2 * inset;
                 height: parent.height - 2 * inset;
 
                 keys := FocusScope {
@@ -694,68 +739,18 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.menu-open: TouchArea {
-                    pointer-event(event) => {
-                        if (event.kind == PointerEventKind.down) {
-                            root.menu-closed();
-                        }
-                    }
-                    Rectangle {
-                        property <bool> here;
-                        property <float> amount: here ? 1 : 0;
-                        animate amount { duration: Theme.fade; easing: ease-out; }
-                        init => {
-                            if (self.amount < 1) {
-                                self.here = true;
-                            }
-                        }
-                        x: max(0px, min(root.menu-x, parent.width - self.width - Theme.space-base));
-                        y: max(0px, min(root.menu-y, parent.height - self.height - Theme.space-base));
-                        width: 250px;
-                        height: entries.preferred-height;
-                        opacity: amount;
-                        border-radius: Theme.radius-card;
-                        background: Theme.bg;
-                        border-width: 1px;
-                        border-color: Theme.line-rest;
-                        TouchArea { }
-                        entries := VerticalLayout {
-                            padding: 6px;
-                            for item[i] in root.menu-items: Rectangle {
-                                height: item.apart ? 41px : 32px;
-                                accessible-role: button;
-                                accessible-label: item.label;
-                                accessible-enabled: item.enabled;
-                                accessible-action-default => { root.menu-chosen(i); }
-                                if item.apart: Rectangle { y: 4px; height: 1px; background: Theme.line-rest; }
-                                Rectangle {
-                                    y: parent.height - 32px;
-                                    height: 32px;
-                                    border-radius: Theme.radius-chip;
-                                    background: item.enabled && (line.has-hover || root.menu-hit == i) ? Theme.raise2 : transparent;
-                                    Words {
-                                        x: 10px;
-                                        width: parent.width - 20px;
-                                        text: item.label;
-                                        overflow: elide;
-                                        color: item.enabled ? Theme.fg : Theme.mute.with-alpha(50%);
-                                    }
-                                    line := TouchArea {
-                                        enabled: item.enabled;
-                                        mouse-cursor: MouseCursor.pointer;
-                                        clicked => { root.menu-chosen(i); }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if Vault.hint-open: VaultHints { }
+                if Vault.offer-open: VaultOffer {
+                    x: parent.width - self.width - Theme.space-wider;
+                    y: Theme.space-wider;
                 }
+
 
                 // It belongs to the tab, so it covers only the page.
                 if root.question-open || root.question-amount > 0: Rectangle {
                     property <int> turn: root.question-turn;
                     function take-focus() {
-                        if (root.question-open && !root.ask-open && !root.editor-open) {
+                        if (root.question-open && !Vault.open && !root.ask-open && !root.editor-open) {
                             if (root.question-hint != "") {
                                 first.take-focus();
                             } else {
@@ -821,6 +816,287 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // While the sidebar peeks over the page, touching or clicking the page puts it away.
+            if root.peek || root.peek-amount > 0: TouchArea {
+                x: max(4px, root.sidebar-width * root.peek-amount);
+                y: 0;
+                width: parent.width - self.x;
+                height: parent.height;
+                enabled: root.peek && !root.sidebar;
+                mouse-cursor: MouseCursor.default;
+                changed has-hover => {
+                    if (self.has-hover) {
+                        root.peek = false;
+                    }
+                }
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        root.peek = false;
+                    }
+                }
+            }
+
+            if root.sidebar || root.side > 0 || root.peek || root.peek-amount > 0: Rectangle {
+                x: (root.side-visible - 1) * root.sidebar-width;
+                width: root.sidebar-width;
+                opacity: root.side-visible;
+                background: Theme.bg;
+                // Most of the time only the page changes.
+                cache-rendering-hint: true;
+                TouchArea { }
+                VerticalLayout {
+                    padding: Theme.space-base;
+                    padding-right: 0px;
+                    spacing: Theme.space-base;
+
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Theme.space-tight;
+                        alignment: space-between;
+                        HorizontalLayout {
+                            spacing: Theme.space-tight;
+                            IconButton { icon: "back"; label: "Back"; nudge: -5px; enabled: root.can-go-back; clicked => { root.go-back(); } }
+                            IconButton { icon: "forward"; label: "Forward"; nudge: 5px; enabled: root.can-go-forward; clicked => { root.go-forward(); } }
+                            IconButton { property <int> turns; icon: "reload"; label: "Reload"; enabled: root.has-page; turn: turns * 360deg; clicked => { self.turns += 1; root.reload(); } }
+                        }
+                        HorizontalLayout {
+                            IconButton { icon: "settings"; label: "Settings"; clicked => { root.open-settings(); } }
+                            IconButton {
+                                icon: "sidebar";
+                                label: root.sidebar ? "Hide sidebar" : "Keep sidebar open";
+                                clicked => { root.sidebar-toggled(); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-tight;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: Theme.size-button;
+                            border-radius: Theme.radius-control;
+                            background: address.has-hover ? Theme.raise2 : Theme.raise;
+                            animate background { duration: Theme.fade; }
+                            accessible-role: button;
+                            accessible-label: "Address: " + root.page-address;
+                            accessible-action-default => { root.edit-address(); }
+                            Words {
+                                x: Theme.space-wider;
+                                width: parent.width - 2 * Theme.space-wider;
+                                text: root.page-address == "" ? "Search or go to" : root.page-address;
+                                color: Theme.mute;
+                                overflow: elide;
+                            }
+                            address := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.edit-address(); }
+                            }
+                        }
+                        IconButton {
+                            icon: Library.current-bookmarked ? "star" : "bookmark";
+                            label: Library.current-bookmarked ? "Remove bookmark" : "Bookmark this page";
+                            on: Library.current-bookmarked;
+                            enabled: root.page-address != "";
+                            clicked => { Library.toggle-bookmark(); }
+                        }
+                    }
+
+                    if root.pinned.length > 0: grid := Rectangle {
+                        horizontal-stretch: 1;
+                        property <int> cols: min(root.pinned.length, root.essential-cols);
+                        property <int> rows: Math.ceil(root.pinned.length / root.essential-cols);
+                        property <length> grid-width: cols * 52px + max(cols - 1, 0) * 6px;
+                        height: self.rows * 58px - 6px;
+                        for tab[i] in root.pinned: EssentialButton {
+                            x: (grid.width - grid.grid-width) / 2 + Math.mod(i, root.essential-cols) * 58px;
+                            y: Math.floor(i / root.essential-cols) * 58px;
+                            tab: tab;
+                            dragging: root.essential-drag-from == i;
+                            drop: (root.essential-drag-moved) && (root.essential-drag-at == i) && (root.essential-drag-from != i);
+                            show => { root.show-tab(tab.id); }
+                            close => { root.close-tab(tab.id); }
+                            menu => { root.tab-menu(tab.id); }
+                            pressed(x, y) => { root.essential-pressed(i, x, y); }
+                            dragged(x, y) => { root.essential-dragged(i, x, y); }
+                            released => { root.essential-released(i); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 20px;
+                        padding-left: Theme.space-base;
+                        spacing: Theme.space-small;
+                        Words {
+                            text: root.space-name;
+                            opacity: 1 - abs(root.list-shift);
+                            color: Theme.mute;
+                            font-size: Theme.text-note;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if root.space-own-logins: Words {
+                            text: root.space-private ? "Nothing is kept" : "Own logins";
+                            color: Theme.accent;
+                            font-size: Theme.text-note;
+                        }
+                    }
+
+                    list := Flickable {
+                        vertical-stretch: 1;
+                        content-height: rows.preferred-height;
+                        Rectangle {
+                            x: root.list-shift * 60px;
+                            y: 0;
+                            width: list.width;
+                            height: rows.preferred-height;
+                            opacity: 1 - abs(root.list-shift);
+
+                            // Slides to the tab that is shown.
+                            Rectangle {
+                                y: max(root.active-row, 0) * 38px;
+                                height: 36px;
+                                border-radius: Theme.radius-control;
+                                background: Theme.raise2;
+                                opacity: root.active-row < 0 ? 0 : 1;
+                                animate y { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
+                                animate opacity { duration: Theme.fade; }
+                            }
+                            rows := VerticalLayout {
+                                alignment: start;
+                                for tab[i] in root.tabs: TabRow {
+                                    lag: root.list-shift * min(i, 12) * 16px;
+                                    tab: tab;
+                                    show => { root.show-tab(tab.id); }
+                                    close => { root.close-tab(tab.id); }
+                                    menu => { root.tab-menu(tab.id); }
+                                }
+                                Rectangle {
+                                    height: 36px;
+                                    border-radius: Theme.radius-control;
+                                    background: add.has-hover ? Theme.raise : Theme.raise.with-alpha(0%);
+                                    animate background { duration: Theme.fade; }
+                                    accessible-role: button;
+                                    accessible-label: "New tab";
+                                    accessible-action-default => { root.new-tab(); }
+                                    Glyph {
+                                        x: 10px;
+                                        name: "plus";
+                                        tint: add.has-hover ? Theme.accent : Theme.mute;
+                                        transform-rotation: add.has-hover ? 90deg : 0deg;
+                                        animate tint { duration: Theme.fade; }
+                                        animate transform-rotation { duration: Theme.motion; easing: ease-out-quint; }
+                                    }
+                                    Words { x: 36px; text: "New tab"; color: Theme.mute; }
+                                    add := TouchArea {
+                                        mouse-cursor: MouseCursor.pointer;
+                                        clicked => { root.new-tab(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for save[i] in root.saves: Rectangle {
+                        height: 50px;
+                        border-radius: Theme.radius-control;
+                        background: open.has-hover ? Theme.raise2 : Theme.raise;
+                        clip: true;
+                        animate background { duration: Theme.fade; }
+                        accessible-role: button;
+                        accessible-label: save.name + ", " + save.note;
+                        accessible-action-default => { root.save-opened(i); }
+                        open := TouchArea {
+                            mouse-cursor: save.done ? MouseCursor.pointer : MouseCursor.default;
+                            clicked => { root.save-opened(i); }
+                        }
+                        Words { x: 10px; y: 7px; width: parent.width - (save.running ? 118px : 82px); text: save.name; overflow: elide; }
+                        Words {
+                            x: 10px;
+                            y: 27px;
+                            width: parent.width - (save.running ? 118px : 82px);
+                            text: save.note;
+                            overflow: elide;
+                            color: save.running || save.done ? Theme.mute : Theme.red;
+                            font-size: Theme.text-note;
+                        }
+                        if save.running: IconButton { x: parent.width - 104px; icon: save.paused ? "play" : "pause"; label: save.paused ? "Resume" : "Pause"; clicked => { root.save-paused(i); } }
+                        IconButton { x: parent.width - 70px; icon: "folder"; label: "Show in folder"; clicked => { root.save-folder(i); } }
+                        IconButton { x: parent.width - 36px; icon: "x"; label: save.running ? "Stop" : "Dismiss"; clicked => { root.save-dismissed(i); } }
+                        if save.running: Rectangle {
+                            x: 0;
+                            y: parent.height - 3px;
+                            width: parent.width * save.progress;
+                            height: 3px;
+                            background: Theme.accent;
+                            animate width { duration: Theme.motion; easing: ease-out; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Theme.space-tight;
+                        alignment: center;
+                        for space[i] in root.spaces: SpaceButton {
+                            space: space;
+                            index: i;
+                            dragging: root.space-drag-from == i;
+                            drop: (root.space-drag-moved) && (root.space-drag-at == i) && (root.space-drag-from != i);
+                            show => { root.show-space(space.id); }
+                            pressed(x) => { root.space-pressed(i, x); }
+                            dragged(x) => { root.space-dragged(i, x); }
+                            released => { root.space-released(i); }
+                            menu => { root.edit-space(space.id); }
+                        }
+                        IconButton { icon: "plus"; label: "New space"; glyph: 18px; clicked => { root.new-space(); } }
+                    }
+                }
+            }
+
+            // Drag the edge between the sidebar and the page.
+            if root.sidebar || root.side > 0: Rectangle {
+                x: root.sidebar-resizing ? root.sidebar-resizing-left : root.side * root.sidebar-width - 8px;
+                y: 0;
+                width: 20px;
+                height: parent.height;
+                opacity: root.side;
+                edge := TouchArea {
+                    enabled: root.sidebar;
+                    mouse-cursor: MouseCursor.ew-resize;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            root.sidebar-resizing = true;
+                            root.sidebar-resizing-left = root.side * root.sidebar-width - 8px;
+                            root.sidebar-resizing-from = root.sidebar-width;
+                            root.sidebar-resizing-at = self.mouse-x;
+                        } else if (event.kind == PointerEventKind.move && root.sidebar-resizing) {
+                            root.sidebar-width = clamp(root.sidebar-resizing-from + self.mouse-x - root.sidebar-resizing-at, 180px, 480px);
+                            root.sidebar-resized(root.sidebar-width);
+                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                            if (root.sidebar-resizing) {
+                                root.sidebar-resizing = false;
+                                root.sidebar-resized(root.sidebar-width);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Touching the left edge while the sidebar is put away slides it over the page.
+            if !root.sidebar && !root.peek: Rectangle {
+                x: 0;
+                y: 0;
+                width: 4px;
+                height: parent.height;
+                TouchArea {
+                    mouse-cursor: MouseCursor.default;
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            root.peek = true;
                         }
                     }
                 }
@@ -900,6 +1176,10 @@ export component MainWindow inherits Window {
                 }
             }
         }
+
+        if Vault.open || root.vault-amount > 0: VaultPanel { amount: root.vault-amount; }
+        if Library.open || root.library-amount > 0: LibraryPanel { amount: root.library-amount; }
+        if Passkey.open: PasskeyPanel { }
 
         if root.editor-open || root.editor-amount > 0: Rectangle {
             property <bool> sure;
@@ -991,5 +1271,66 @@ export component MainWindow inherits Window {
                 }
             }
         }
+        if root.menu-open: TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.menu-closed();
+                }
+            }
+            Rectangle {
+                property <bool> here;
+                property <float> amount: here ? 1 : 0;
+                animate amount { duration: Theme.fade; easing: ease-out; }
+                init => {
+                    if (self.amount < 1) {
+                        self.here = true;
+                    }
+                }
+                x: max(0px, min(root.menu-x, parent.width - self.width - Theme.space-base));
+                y: max(0px, min(root.menu-y, parent.height - self.height - Theme.space-base));
+                width: 250px;
+                height: entries.preferred-height;
+                opacity: amount;
+                border-radius: Theme.radius-card;
+                background: Theme.bg;
+                border-width: 1px;
+                border-color: Theme.line-rest;
+                TouchArea { }
+                entries := VerticalLayout {
+                    padding: 6px;
+                    for item[i] in root.menu-items: Rectangle {
+                        height: item.apart ? 41px : 32px;
+                        accessible-role: button;
+                        accessible-label: item.label;
+                        accessible-enabled: item.enabled;
+                        accessible-action-default => { root.menu-chosen(i); }
+                        if item.apart: Rectangle { y: 4px; height: 1px; background: Theme.line-rest; }
+                        Rectangle {
+                            y: parent.height - 32px;
+                            height: 32px;
+                            border-radius: Theme.radius-chip;
+                            background: item.enabled && (line.has-hover || root.menu-hit == i) ? Theme.raise2 : transparent;
+                            Words {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                text: item.label;
+                                overflow: elide;
+                                color: item.enabled ? Theme.fg : Theme.mute.with-alpha(50%);
+                            }
+                            line := TouchArea {
+                                enabled: item.enabled;
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.menu-chosen(i); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
     }
 }

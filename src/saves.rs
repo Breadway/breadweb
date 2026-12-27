@@ -1,6 +1,9 @@
 //! Files that pages save: where they go, and how far they are.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum How {
@@ -12,10 +15,12 @@ pub enum How {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Save {
     pub path: PathBuf,
+    pub url: String,
     pub received: i64,
     /// 0 if the server did not say.
     pub total: i64,
     pub how: How,
+    pub paused: bool,
 }
 
 impl Save {
@@ -36,6 +41,9 @@ impl Save {
         match self.how {
             How::Done => format!("{} saved", size(self.received)),
             How::Failed => "Not saved".into(),
+            How::Running if self.paused => {
+                format!("Paused at {}", size(self.received))
+            }
             How::Running if self.total > 0 => {
                 format!("{} of {}", size(self.received), size(self.total))
             }
@@ -44,7 +52,7 @@ impl Save {
     }
 }
 
-fn size(bytes: i64) -> String {
+pub fn size(bytes: i64) -> String {
     let mut size = bytes.max(0) as f64;
     for unit in ["B", "kB", "MB"] {
         if size < 1000.0 {
@@ -56,7 +64,19 @@ fn size(bytes: i64) -> String {
     format!("{size:.1} GB")
 }
 
+/// The folder that the user chose, if any.
+static CHOSEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn set_folder(folder: Option<PathBuf>) {
+    if let Ok(mut chosen) = CHOSEN.lock() {
+        *chosen = folder;
+    }
+}
+
 pub fn folder() -> PathBuf {
+    if let Some(folder) = CHOSEN.lock().ok().and_then(|c| c.clone()) {
+        return folder;
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
