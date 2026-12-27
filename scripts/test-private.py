@@ -13,6 +13,12 @@ Input, title, check, expect, shot, failures = (scope[n] for n in ("Input","title
 CTRL, SHIFT = scope["CTRL"], scope["SHIFT"]
 class Site(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.endswith(".bin"):
+            self.send_response(200); self.send_header("Content-Disposition","attachment"); self.send_header("Content-Length","20000000"); self.end_headers()
+            try:
+                for _ in range(200): self.wfile.write(b"x"*100_000); time.sleep(.1)
+            except OSError: pass
+            return
         known = "breadcookie" in (self.headers.get("Cookie") or "")
         self.send_response(200); self.send_header("Content-Type","text/html")
         if self.path.startswith("/set"): self.send_header("Set-Cookie","breadcookie=1; Max-Age=9999; Path=/")
@@ -35,12 +41,31 @@ try:
     try: code = second.wait(8)
     except subprocess.TimeoutExpired: code = "still running"; second.kill()
     check("and the second start ends", code == 0, code)
+    told = []
+    def listen():
+        c = socket.socket(socket.AF_UNIX); c.connect(os.environ["XDG_RUNTIME_DIR"]+"/breadweb.sock"); c.sendall(b'{"type":"follow"}\n')
+        for line in c.makefile(): told.append(json.loads(line)["downloads"])
+    threading.Thread(target=listen,daemon=True).start(); time.sleep(.5)
+    check("a follower hears at once", told == [[]], told)
+    ask(type="open", url=here+"/open.bin"); time.sleep(3)
+    last = told[-1]
+    check("and of a download as it goes", len(told) > 2 and last[0]["name"] == "open.bin" and 0 < last[0]["received"] < last[0]["total"] == 20000000, last)
+    ask(type="pause", on=True); time.sleep(1.5); last = told[-1]; count = len(told); time.sleep(1.5)
+    check("it can be paused", last[0]["paused"] and len(told) == count, (last, count, len(told)))
+    ask(type="pause", on=False); time.sleep(1.5)
+    check("and go on", not told[-1][0]["paused"] and told[-1][0]["received"] > last[0]["received"], told[-1])
+    pointer.tap("w",CTRL); time.sleep(.8)
     pointer.tap("n",CTRL,SHIFT); time.sleep(.8); shot("private-new")
     pointer.type(here+"/set-secretpage"); pointer.tap("enter")
     expect("a private space does not share logins", r"^stranger /set-secretpage", 8)
     pointer.tap("l",CTRL); time.sleep(.3); pointer.type(here+"/get-secretpage"); pointer.tap("enter")
     expect("it has its own while it is open", r"^known /get-secretpage", 8)
-    time.sleep(2); shot("private")
+    pointer.tap("l",CTRL); time.sleep(.3); pointer.type(here+"/secretpage.bin"); pointer.tap("enter")
+    time.sleep(3); shot("private")
+    check("nor is a private download told of", not any("secretpage" in d["name"] for all in told for d in all))
+    pointer.tap("n",CTRL,SHIFT); time.sleep(.8); pointer.type(here+"/other-secretpage.bin"); pointer.tap("enter"); time.sleep(2)
+    pointer.tap("w",CTRL); time.sleep(3); shot("private-closed")
+    check("also not once its tab is closed", not any("secretpage" in d["name"] for all in told for d in all), told[-1])
     hits = ask(type="query", query="secretpage")["hits"]
     check("the desktop's search is not told about it", hits == [], hits)
     hits = ask(type="query", query="outside")["hits"]

@@ -126,6 +126,8 @@ pub struct Shell {
     icon_timer: Timer,
     /// The newest is first.
     saves: RefCell<Vec<Save>>,
+    /// The ones from private spaces, which the desktop is not told about.
+    private_saves: RefCell<HashSet<PathBuf>>,
     save_rows: Rc<VecModel<SaveItem>>,
 }
 
@@ -215,6 +217,7 @@ impl Shell {
             icon_failed: RefCell::default(),
             icon_timer: Timer::default(),
             saves: RefCell::default(),
+            private_saves: RefCell::default(),
             save_rows: Rc::default(),
             find_first: Cell::default(),
         });
@@ -407,6 +410,19 @@ impl Shell {
                 self.show_tab(tab);
                 self.raise();
             }
+            Request::Pause { on } => {
+                let private = self.private_saves.borrow();
+                for save in self.saves.borrow().iter() {
+                    let known = save.how == How::Running && !private.contains(&save.path);
+                    if known && on {
+                        web::pause_saving(&save.path);
+                    } else if known {
+                        web::resume_saving(&save.path);
+                    }
+                }
+            }
+            // The socket answers this one itself.
+            Request::Follow => {}
             Request::Query { query, limit } => {
                 let query = query.trim().to_lowercase();
                 if query.is_empty() {
@@ -650,7 +666,16 @@ impl Shell {
                 }
                 return;
             }
-            Event::Saving(save) => return self.saving(save, self.private(id)),
+            Event::Saving(save) => {
+                // A tab that was closed can no longer say that it was private.
+                let known = self.saves.borrow().iter().any(|s| s.path == save.path);
+                let private = if known {
+                    self.private_saves.borrow().contains(&save.path)
+                } else {
+                    self.private(id) || self.state.borrow().tab(id).is_none()
+                };
+                return self.saving(save, private);
+            }
             Event::Passkey(message) => {
                 let page = self.pages.borrow().get(&id).cloned();
                 if let Some(page) = page {
@@ -1120,7 +1145,11 @@ impl Shell {
     }
 
     fn saving(&self, save: Save, private: bool) {
-        if !private {
+        if private {
+            self.private_saves.borrow_mut().insert(save.path.clone());
+        } else {
+            // The name may be free again after a private download.
+            self.private_saves.borrow_mut().remove(&save.path);
             self.downloads.borrow_mut().update(&save);
         }
         let mut saves = self.saves.borrow_mut();
@@ -1140,6 +1169,24 @@ impl Shell {
         }
     }
 
+    /// Tell the desktop what is being downloaded.
+    fn tell_saves(&self) {
+        let private = self.private_saves.borrow();
+        let saves = self.saves.borrow();
+        let running = saves
+            .iter()
+            .filter(|s| s.how == How::Running && !private.contains(&s.path));
+        let all: Vec<_> = running
+            .map(|s| {
+                serde_json::json!({
+                    "name": s.name(), "received": s.received, "total": s.total,
+                    "paused": s.paused, "note": s.note(),
+                })
+            })
+            .collect();
+        crate::serve::tell(&serde_json::json!({ "downloads": all }));
+    }
+
     fn toggle_save_pause(&self, i: usize) {
         let save = self.saves.borrow().get(i).cloned();
         if let Some(save) = save.filter(|s| s.how == How::Running) {
@@ -1152,6 +1199,7 @@ impl Shell {
     }
 
     fn draw_saves(&self) {
+        self.tell_saves();
         let saves = self.saves.borrow();
         let items = saves.iter().take(4).map(|s| SaveItem {
             name: s.name().into(),
