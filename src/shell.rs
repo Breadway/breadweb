@@ -2252,6 +2252,12 @@ impl Shell {
                     "After you log in somewhere new",
                     settings.offer_logins,
                 ),
+                switch(
+                    "codes",
+                    "Copy one-time codes",
+                    "After a login that has one is filled",
+                    settings.copy_codes,
+                ),
             ],
             _ => vec![
                 button(
@@ -2345,6 +2351,7 @@ impl Shell {
                 "https" => &mut all.https_only,
                 "dnt" => &mut all.do_not_track,
                 "logins" => &mut all.offer_logins,
+                "codes" => &mut all.copy_codes,
                 _ => {
                     let names: Vec<_> = words::ENGINES.iter().map(|e| e.name).collect();
                     let now = names.iter().position(|n| *n == all.engine).unwrap_or(0);
@@ -2423,6 +2430,7 @@ impl Shell {
     }
 
     fn apply_settings(&self) {
+        self.passwords.copy_codes(self.settings.borrow().copy_codes);
         let settings = self.settings.borrow().clone();
         crate::settings::set_https_only(settings.https_only);
         words::set_engine(&settings.engine);

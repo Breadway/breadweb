@@ -45,6 +45,11 @@ SHOP = """<!doctype html><title>shop</title><body style="margin:0"><form>
 <input autocomplete=cc-name id=who><input name=cardnumber id=num><select id=mm name=exp_month><option value="">Month<option value=1>01<option value=4>04</select>
 <select id=yy name=exp_year><option>Year<option>2029<option>2030</select><input name=cvc id=cvc><input name=coupon id=other></form>
 <script>setInterval(() => document.title = `shop [${who.value}] [${num.value}] [${mm.value}/${yy.value}] [${cvc.value}] other[${other.value}]`, 100)</script>"""
+STEP = """<!doctype html><title>step</title><body style="margin:0"><input id=c autocomplete=one-time-code style="width:300px;height:60px">
+<script>setInterval(() => document.title = `step [${c.value}]`, 100)</script>"""
+BOXES = """<!doctype html><title>boxes</title><body style="margin:0"><form><input autocomplete=one-time-code maxlength=1 style="width:60px;height:60px">
+<input maxlength=1><input maxlength=1><input maxlength=1><input maxlength=1><input maxlength=1></form>
+<script>setInterval(() => document.title = `boxes [${[...document.querySelectorAll("input")].map(e => e.value).join("")}]`, 100)</script>"""
 FRAME = """<form><input name=user><input type=password id=p></form>
 <script>setInterval(() => parent.postMessage(document.forms[0].user.value + p.value, "*"), 100)</script>"""
 
@@ -54,7 +59,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
-        page = {"/frame": FRAME, "/shop": SHOP}.get(self.path, FORM)
+        page = {"/frame": FRAME, "/shop": SHOP, "/step": STEP, "/boxes": BOXES}.get(self.path, FORM)
         self.wfile.write(page.replace("PORT", str(self.server.server_port)).encode())
 
     def log_message(self, *_):
@@ -177,6 +182,9 @@ def main():
         title(),
     )
 
+    text = pasted()[0]
+    check("and its one-time code is copied", len(text) == 6 and text.isdigit(), text)
+
     keys.tap("l", CTRL, SHIFT)
     time.sleep(0.7)
     keys.type("site 77")
@@ -238,6 +246,17 @@ def main():
     expect("typing goes to the page", "[] [x]")
     smoke["visit_url"](f"{here}/join")
     expect("and once more", "form [] []")
+    import re
+    for path in ("step", "boxes"):
+        smoke["visit_url"](f"{here}/{path}")
+        expect(f"a page that asks for a code: {path}", f"{path} []")
+        keys.click(*at(30, 30))
+        time.sleep(0.8)
+        shot(f"vault-{path}")
+        keys.tap("down")
+        keys.tap("enter")
+        time.sleep(1)
+        check(f"a suggestion fills the code: {path}", re.search(r"\[\d{6}\]", title()), title())
     def sign_in(user, secret):
         smoke["visit_url"](f"{here}/join")
         expect("a form to sign in", "form [] []")
@@ -411,6 +430,40 @@ def main():
     time.sleep(0.3)
     keys.tap("esc")
     time.sleep(0.3)
+
+    KEYS.update({"4": 5, "7": 8, "1": 2})
+    panel("")
+    for _ in range(3):
+        keys.tap("tab")
+    keys.tap("enter")
+    time.sleep(0.6)
+    keys.type("4711")
+    keys.tap("tab")
+    keys.type("4711")
+    shot("vault-pin")
+    keys.tap("enter")
+    time.sleep(1.2)
+    for _ in range(4):
+        keys.tap("tab")
+    keys.tap("enter")
+    time.sleep(1)
+    keys.type("4444")
+    keys.tap("enter")
+    time.sleep(1.2)
+    shot("vault-pin-wrong")
+    def state():
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(os.environ["XDG_RUNTIME_DIR"] + "/breadweb/vault.sock")
+            s.sendall(b'{"do": "status"}\n')
+            return json.loads(s.makefile().readline())
+    check("a PIN is set, and a wrong one does not open the vault", state()["state"] == "locked" and state()["pin"], state())
+    keys.type("4711")
+    keys.tap("enter")
+    time.sleep(1.2)
+    check("the right PIN does", state()["state"] == "open", state())
+    shot("vault-pin-open")
+    keys.tap("esc")
+    time.sleep(0.4)
 
     smoke["visit_url"](f"http://127.0.0.1:{site.server_port}/")
     expect("the same page at another address", "form []")

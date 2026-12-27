@@ -301,7 +301,9 @@ def main():
     ids = {l["name"]: l["id"] for l in got["logins"]}
 
     filled = vault.ask("fill", id=ids["Bakery"], page="https://www.bakery.com/in")
+    code = filled.pop("code", "")
     check("filling", filled == {"user": "baker", "password": "s3cret-loaf"}, filled)
+    check("with its one-time code", len(code) == 6 and code.isdigit(), code)
     for page in (
         "https://bakery.com.evil.net/",
         "https://evil.net/bakery.com",
@@ -441,6 +443,25 @@ def main():
     )
     check("the right one does", vault.ask("unlock", password=MASTER) == {})
 
+    check("a short PIN is refused", "error" in vault.ask("set_pin", pin="123"))
+    check("setting a PIN", vault.ask("set_pin", pin="4711") == {} and vault.ask("status")["pin"])
+    vault.ask("lock")
+    check("a PIN cannot be set while locked", "error" in vault.ask("set_pin", pin="0000"))
+    wrong = vault.ask("unlock_pin", pin="4712")
+    check("a wrong PIN is refused", "4 tries left" in wrong.get("error", ""), wrong)
+    check("the right one opens it", vault.ask("unlock_pin", pin="4711") == {})
+    check("with what is in it", vault.ask("copy", id=ids["Bakery"], part="password") == {"text": "s3cret-loaf"})
+    check("a guarded login takes no PIN", "password" not in vault.ask("fill", **bank, password="4711"))
+    vault.ask("lock")
+    tries = [vault.ask("unlock_pin", pin="0000")["error"] for _ in range(5)]
+    check("five wrong tries take the PIN away", "too often" in tries[-1] and not vault.ask("status")["pin"], tries)
+    check("even the right one is refused then", "error" in vault.ask("unlock_pin", pin="4711"))
+    check("and the master password still works", vault.ask("unlock", password=MASTER) == {})
+    vault.ask("set_pin", pin="4711")
+    vault.ask("set_pin")
+    check("a PIN can be taken away", not vault.ask("status")["pin"])
+    vault.ask("set_pin", pin="4711")
+
     events = breadd.accept()[0]
     asked = json.loads(events.makefile().readline())
     check(
@@ -487,7 +508,7 @@ def main():
     mill = got["logins"][0]
     check("it is there at once", got["here"] == 1 and mill["site"] == "https://mill.com", mill)
     filled = vault.ask("fill", id=mill["id"], page="https://mill.com")
-    check("and can be filled", filled == {"user": "miller", "password": "s3cret-new"}, filled)
+    check("and can be filled", filled == {"user": "miller", "password": "s3cret-new", "code": ""}, filled)
 
     def url64(data):
         return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
@@ -572,7 +593,7 @@ def main():
           now["login"]["fido2Credentials"][0]["keyValue"] == passkey["keyValue"] and now["reprompt"] == 1)
     check("and the old password", len(now["passwordHistory"]) == 1)
     filled = vault.ask("fill", **bank, password=MASTER)
-    check("the new one is filled", filled == {"user": "richer", "password": "s3cret-more"}, filled)
+    check("the new one is filled", filled == {"user": "richer", "password": "s3cret-more", "code": ""}, filled)
 
     pid = vault.process.pid
     vault.stop()
@@ -580,6 +601,7 @@ def main():
     server.wait()
     vault = Vault(BREADWEB_VAULT_MINUTES="0.05")
     check("it is locked after a restart", vault.ask("status")["state"] == "locked")
+    check("and a PIN does not outlive the program", not vault.ask("status")["pin"])
     started_at = time.perf_counter()
     check("it opens without the server", vault.ask("unlock", password=MASTER) == {})
     print(

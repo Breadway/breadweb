@@ -48,6 +48,13 @@ enum Request {
     Unlock {
         password: Secret,
     },
+    UnlockPin {
+        pin: Secret,
+    },
+    /// Without one, the PIN is taken away.
+    SetPin {
+        pin: Option<Secret>,
+    },
     Lock,
     Logout,
     Sync,
@@ -408,7 +415,7 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
     Ok(match request {
         Request::Status => {
             let (email, server) = vault.account();
-            json!({ "state": vault.state(), "email": email, "server": server })
+            json!({ "state": vault.state(), "email": email, "server": server, "pin": vault.has_pin() })
         }
         Request::Login {
             server,
@@ -433,6 +440,15 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
             tokio::task::block_in_place(|| vault.unlock(&password))?;
             json!({})
         }
+        Request::UnlockPin { pin } => {
+            tokio::task::block_in_place(|| vault.unlock_with_pin(&pin))?;
+            json!({})
+        }
+        Request::SetPin { pin } => {
+            let pin = pin.as_ref().map(|p| p.as_str());
+            tokio::task::block_in_place(|| vault.set_pin(pin))?;
+            json!({})
+        }
         Request::Lock => {
             vault.lock();
             json!({})
@@ -453,8 +469,9 @@ async fn answer(all: &Shared, request: Request) -> Result<Value> {
         Request::Fill { id, page, password } => {
             let password = text(&password);
             let password = password.as_ref().map(|p| p.as_str());
-            let (user, secret) = tokio::task::block_in_place(|| vault.fill(&id, &page, password))?;
-            json!({ "user": *user, "password": *secret })
+            let (user, secret, code) =
+                tokio::task::block_in_place(|| vault.fill(&id, &page, password))?;
+            json!({ "user": *user, "password": *secret, "code": *code })
         }
         Request::FillItem { id, page, password } => {
             let password = text(&password);
