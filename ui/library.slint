@@ -26,6 +26,7 @@ export global Library {
     in-out property <string> search;
     in-out property <int> hit;
     in-out property <int> total;
+    in property <string> list-note;
     in property <[BrowserItem]> items;
     in-out property <[string]> sections: ["General", "Search", "Privacy", "Your data"];
     in-out property <int> section;
@@ -258,6 +259,7 @@ export component LibraryPanel inherits Rectangle {
                     Words { text: "Enter opens"; color: Theme.mute; font-size: Theme.text-note; }
                     Words { text: "Delete removes"; color: Theme.mute; font-size: Theme.text-note; }
                     Words { text: "Esc closes"; color: Theme.mute; font-size: Theme.text-note; }
+                    if Library.list-note != "": Words { text: Library.list-note; color: Theme.mute; font-size: Theme.text-note; }
                     Rectangle { horizontal-stretch: 1; }
                     if (Library.mode == "history" || Library.mode == "bookmarks") && Library.total > 0: Words {
                         text: Library.search != "" ? "Empty search to clear all" : "";

@@ -5,7 +5,7 @@
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     time::Duration,
@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// What a line under the address field does.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Choice {
     Go(String),
     Show(Id),
@@ -70,6 +70,8 @@ pub struct Shell {
     logins: RefCell<HashMap<Id, RequestContext>>,
     shown: Cell<Option<Id>>,
     closed: RefCell<Vec<(Id, String)>>,
+    unload_queue: RefCell<VecDeque<Id>>,
+    unload_waiting: Cell<Option<Id>>,
     choices: RefCell<Vec<Choice>>,
     choice: Cell<usize>,
     /// What is typed is for a new tab, not the one that is shown.
@@ -127,6 +129,7 @@ pub struct Shell {
     /// The newest is first.
     saves: RefCell<Vec<Save>>,
     save_rows: Rc<VecModel<SaveItem>>,
+    said: Timer,
 }
 
 impl Shell {
@@ -174,6 +177,8 @@ impl Shell {
             logins: RefCell::default(),
             shown: Cell::default(),
             closed: RefCell::default(),
+            unload_queue: RefCell::default(),
+            unload_waiting: Cell::default(),
             choices: RefCell::default(),
             choice: Cell::default(),
             for_new_tab: Cell::default(),
@@ -216,6 +221,7 @@ impl Shell {
             icon_timer: Timer::default(),
             saves: RefCell::default(),
             save_rows: Rc::default(),
+            said: Timer::default(),
             find_first: Cell::default(),
         });
         window.set_menu_items(shell.menu_rows.clone().into());
@@ -719,7 +725,23 @@ impl Shell {
                     return self.show_tab(id);
                 }
             }
-            Event::Closed => return self.close_tab(id),
+            Event::Stayed => {
+                if self.unload_waiting.get() == Some(id) {
+                    self.unload_waiting.set(None);
+                    self.next_unload();
+                }
+            }
+            Event::Notice(text) => self.say(&text),
+            Event::Closed => {
+                if self.unload_waiting.get() == Some(id) {
+                    self.unload_waiting.set(None);
+                    self.close_page(id);
+                    self.show();
+                    self.next_unload();
+                    return;
+                }
+                return self.close_tab(id);
+            }
         }
         self.refresh();
     }
@@ -915,6 +937,41 @@ impl Shell {
         window.set_menu_open(true);
     }
 
+    fn ask_unload(self: &Rc<Self>, ids: Vec<Id>) {
+        {
+            let mut queue = self.unload_queue.borrow_mut();
+            for id in ids {
+                if !queue.contains(&id) {
+                    queue.push_back(id);
+                }
+            }
+        }
+        if self.unload_waiting.get().is_none() {
+            self.next_unload();
+        }
+    }
+
+    fn next_unload(self: &Rc<Self>) {
+        loop {
+            let Some(id) = self.unload_queue.borrow_mut().pop_front() else {
+                self.refresh();
+                return;
+            };
+            if !self.pages.borrow().contains_key(&id) || self.state.borrow().tab(id).is_none() {
+                continue;
+            }
+            let page = self.pages.borrow().get(&id).cloned();
+            self.unload_waiting.set(Some(id));
+            if let Some(page) = page
+                && (page.leaving() || page.leave())
+            {
+                return;
+            }
+            self.unload_waiting.set(None);
+            self.unload_page(id);
+        }
+    }
+
     /// Lets go of the page, and keeps its tab and icon.
     fn unload_page(&self, id: Id) {
         self.playing.borrow_mut().remove(&id);
@@ -983,26 +1040,26 @@ impl Shell {
             }
             TabAction::Unload => {
                 let active = self.state.borrow().space().active == Some(id);
-                if !active {
-                    self.unload_page(id);
-                    self.refresh();
+                if !active && self.pages.borrow().contains_key(&id) {
+                    self.ask_unload(vec![id]);
                 }
             }
             TabAction::UnloadOthers => {
                 let others: Vec<Id> = {
                     let state = self.state.borrow();
+                    let pages = self.pages.borrow();
                     state
                         .space()
                         .tabs
                         .iter()
                         .map(|t| t.id)
-                        .filter(|other| *other != id)
+                        .filter(|other| *other != id && pages.contains_key(other))
                         .collect()
                 };
-                for other in others {
-                    self.unload_page(other);
-                }
                 self.show_tab(id);
+                if !others.is_empty() {
+                    self.ask_unload(others);
+                }
             }
             TabAction::AdsHere => self.toggle_ads(id),
             TabAction::MuteSite => {
@@ -1239,6 +1296,21 @@ impl Shell {
             }
             self.fullscreen(false);
         }
+    }
+
+    /// Tell the user something for a moment.
+    fn say(&self, text: &str) {
+        if let Some(window) = self.window.upgrade() {
+            window.set_said(text.into());
+            window.set_saying(true);
+        }
+        let window = self.window.clone();
+        self.said
+            .start(TimerMode::SingleShot, Duration::from_secs(3), move || {
+                if let Some(window) = window.upgrade() {
+                    window.set_saying(false);
+                }
+            });
     }
 
     /// Close a tab, if its page lets it.
@@ -1777,9 +1849,18 @@ impl Shell {
         let current = self.suggest_turn.get();
         for (turn, list) in done {
             if turn == current {
+                let selected = self.choices.borrow().get(self.choice.get()).cloned();
                 *self.suggestions.borrow_mut() = list;
                 let text = self.suggest_text.borrow().clone();
                 self.render_hits(&text);
+                if let Some(choice) = selected
+                    && let Some(at) = self.choices.borrow().iter().position(|c| *c == choice)
+                {
+                    self.choice.set(at);
+                    if let Some(window) = self.window.upgrade() {
+                        window.set_hit(at as i32);
+                    }
+                }
             }
         }
         if self.suggest_pending.get() == 0 {
@@ -2088,6 +2169,23 @@ impl Shell {
             ui.set_armed("".into());
         }
         ui.set_total(total as i32);
+        let capped = match mode.as_str() {
+            "history" => total > 200,
+            "bookmarks" => total > 400,
+            _ => false,
+        };
+        ui.set_list_note(
+            if capped {
+                if search.trim().is_empty() {
+                    format!("Showing first {count} of {total}")
+                } else {
+                    format!("Showing first {count} matches")
+                }
+            } else {
+                String::new()
+            }
+            .into(),
+        );
         *self.library_choices.borrow_mut() = choices;
         self.library_rows.set_vec(rows);
         let hit = if count == 0 {
@@ -2398,13 +2496,26 @@ impl Shell {
             if settings.ads_allowed.contains(&site) {
                 settings.ads_allowed.retain(|s| *s != site);
             } else {
-                settings.ads_allowed.push(site);
+                settings.ads_allowed.push(site.clone());
             }
             settings.save();
         }
         self.apply_settings();
-        // A page's process learns this only when it starts.
-        self.unload_page(id);
+        // Reload matching pages so they use the new rule, while keeping any
+        // page that has unsaved work open if the user chooses Stay.
+        let pages: Vec<_> = self
+            .pages
+            .borrow()
+            .iter()
+            .filter_map(|(tab, page)| {
+                let url = self.state.borrow().tab(*tab).map(|t| t.url.clone());
+                url.filter(|url| crate::adblock::host(url) == site)
+                    .map(|_| page.clone())
+            })
+            .collect();
+        for page in pages {
+            page.reload();
+        }
         self.show();
     }
 
@@ -2626,25 +2737,21 @@ impl Shell {
         };
         let icon = window.get_editor_icon();
         let own = window.get_editor_own_logins();
-        let mut reopen = Vec::new();
         {
             let mut state = self.state.borrow_mut();
             match self.editing.get().and_then(|id| state.find_space(id)) {
                 Some(space) => {
                     space.name = name.into();
                     space.icon = icon.into();
-                    if space.own_logins != own && !space.private {
+                    if !space.private {
+                        // Loaded tabs keep their current session and unsaved work.
                         space.own_logins = own;
-                        reopen = space.tabs.iter().map(|t| t.id).collect();
                     }
                 }
                 None => {
                     state.add_space(name, &icon, own);
                 }
             }
-        }
-        for id in reopen {
-            self.close_page(id);
         }
         self.close_panels();
         self.show();

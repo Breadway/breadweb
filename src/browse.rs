@@ -238,33 +238,39 @@ impl Bookmarks {
     /// Add bookmarks from a Netscape bookmark file, as other browsers export.
     pub fn import_html(&mut self, html: &str) -> usize {
         let mut added = 0;
-        for line in html.lines() {
-            let at = line.find("HREF=\"").or_else(|| line.find("href=\""));
-            let Some(at) = at else { continue };
-            let rest = &line[at + 6..];
-            let Some(end) = rest.find('"') else { continue };
-            let url = unescape_html(rest[..end].trim());
-            let url = url.as_str();
-            let after = &rest[end + 1..];
-            let Some(gt) = after.find('>') else { continue };
-            let rest = &after[gt + 1..];
-            let lower = rest.to_ascii_lowercase();
-            let title = match lower.find("</a>") {
-                Some(end) => strip_tags(&rest[..end]),
-                None => rest.trim().to_string(),
-            };
-            let title = unescape_html(&title);
-            if !usable(url) {
+        let mut rest = html;
+        while let Some(start) = find_fold(rest, "<a") {
+            let after_name = &rest[start + 2..];
+            if !after_name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '>')
+            {
+                rest = &rest[start + 2..];
                 continue;
             }
-            if !self.contains(url) {
+            let Some(end) = after_name.find('>') else {
+                break;
+            };
+            let attrs = &after_name[..end];
+            let content = &after_name[end + 1..];
+            let (title, next) = match find_fold(content, "</a>") {
+                Some(close) => (strip_tags(&content[..close]), &content[close + 4..]),
+                None => (strip_tags(content), ""),
+            };
+            rest = next;
+            let Some(url) = attribute(attrs, "href") else {
+                continue;
+            };
+            let url = unescape_html(url.trim());
+            if !usable(&url) {
+                continue;
+            }
+            if !self.contains(&url) {
+                let title = unescape_html(&title);
                 self.items.push(Bookmark {
-                    url: url.to_owned(),
-                    title: if title.is_empty() {
-                        url.to_owned()
-                    } else {
-                        title
-                    },
+                    url: url.clone(),
+                    title: if title.is_empty() { url } else { title },
                     time: now(),
                 });
                 added += 1;
@@ -316,6 +322,70 @@ impl Bookmarks {
             return Ok(path);
         }
     }
+}
+
+fn find_fold(haystack: &str, needle: &str) -> Option<usize> {
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn attribute<'a>(attrs: &'a str, wanted: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        while at < bytes.len() && (bytes[at].is_ascii_whitespace() || bytes[at] == b'/') {
+            at += 1;
+        }
+        let name_start = at;
+        while at < bytes.len()
+            && !bytes[at].is_ascii_whitespace()
+            && bytes[at] != b'='
+            && bytes[at] != b'>'
+        {
+            at += 1;
+        }
+        let name = &attrs[name_start..at];
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at >= bytes.len() || bytes[at] != b'=' {
+            continue;
+        }
+        at += 1;
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at >= bytes.len() {
+            return None;
+        }
+        let (value_start, value_end) = match bytes[at] {
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                let start = at;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += 1;
+                }
+                (start, at)
+            }
+            _ => {
+                let start = at;
+                while at < bytes.len() && !bytes[at].is_ascii_whitespace() {
+                    at += 1;
+                }
+                (start, at)
+            }
+        };
+        if name.eq_ignore_ascii_case(wanted) {
+            return Some(&attrs[value_start..value_end]);
+        }
+        if at < bytes.len() {
+            at += 1;
+        }
+    }
+    None
 }
 
 fn strip_tags(text: &str) -> String {
@@ -399,6 +469,10 @@ mod tests {
         assert!(b.contains("https://c.test/?a=1&b=2"));
         let found = b.search("c.test", 5);
         assert_eq!(found[0].title, "C & D");
+        let mixed = "<dt><a href='https://one.test/' title=x>One</a><A HREF=https://two.test/>Two</A><a href=\"https://one.test/\">Again</a>";
+        assert_eq!(b.import_html(mixed), 2);
+        assert!(b.contains("https://one.test/"));
+        assert!(b.contains("https://two.test/"));
         fs::remove_dir_all(dir).unwrap();
     }
 

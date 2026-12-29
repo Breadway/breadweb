@@ -12,6 +12,8 @@ pub const RIGHT_BUTTON: u32 = 1 << 6;
 pub struct Pressed {
     /// The Windows key code, which is what pages see as `keyCode`.
     pub code: i32,
+    /// The X11/evdev key code, which Chromium uses to work out `code`.
+    pub native: i32,
     /// What it types, or 0.
     pub types: u16,
 }
@@ -57,6 +59,7 @@ pub fn pressed(text: &str) -> Option<Pressed> {
     if let Some((_, code, types)) = special.iter().find(|(key, ..)| char::from(*key) == c) {
         return Some(Pressed {
             code: *code,
+            native: native_for_code(*code, c),
             types: *types,
         });
     }
@@ -94,7 +97,113 @@ pub fn pressed(text: &str) -> Option<Pressed> {
         [unit] => *unit,
         _ => 0,
     };
-    Some(Pressed { code, types })
+    Some(Pressed {
+        code,
+        native: native_for_code(code, c),
+        types,
+    })
+}
+
+fn native_for_code(code: i32, c: char) -> i32 {
+    match code {
+        0x08 => 22,
+        0x09 => 23,
+        0x0d => 36,
+        0x1b => 9,
+        0x20 => 65,
+        0x21 => 112,
+        0x22 => 117,
+        0x23 => 115,
+        0x24 => 110,
+        0x25 => 113,
+        0x26 => 111,
+        0x27 => 114,
+        0x28 => 116,
+        0x2d => 118,
+        0x2e => 119,
+        0x70..=0x7a => {
+            let f = code - 0x70;
+            let evdev = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88];
+            evdev.get(f as usize).copied().unwrap_or(0) + 8
+        }
+        _ => native_for_char(c),
+    }
+}
+
+fn native_for_char(c: char) -> i32 {
+    let unshifted = match c {
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        '_' => '-',
+        '+' => '=',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '?' => '/',
+        other => other,
+    };
+    match unshifted.to_ascii_lowercase() {
+        '1' => 10,
+        '2' => 11,
+        '3' => 12,
+        '4' => 13,
+        '5' => 14,
+        '6' => 15,
+        '7' => 16,
+        '8' => 17,
+        '9' => 18,
+        '0' => 19,
+        'q' => 24,
+        'w' => 25,
+        'e' => 26,
+        'r' => 27,
+        't' => 28,
+        'y' => 29,
+        'u' => 30,
+        'i' => 31,
+        'o' => 32,
+        'p' => 33,
+        '[' => 34,
+        ']' => 35,
+        'a' => 38,
+        's' => 39,
+        'd' => 40,
+        'f' => 41,
+        'g' => 42,
+        'h' => 43,
+        'j' => 44,
+        'k' => 45,
+        'l' => 46,
+        ';' => 47,
+        '\'' => 48,
+        '`' => 49,
+        '\\' => 51,
+        'z' => 52,
+        'x' => 53,
+        'c' => 54,
+        'v' => 55,
+        'b' => 56,
+        'n' => 57,
+        'm' => 58,
+        ',' => 59,
+        '.' => 60,
+        '/' => 61,
+        '-' => 20,
+        '=' => 21,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
