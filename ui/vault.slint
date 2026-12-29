@@ -21,7 +21,7 @@ export struct PartItem {
 
 export global Vault {
     in-out property <bool> open;
-    // wait, new, code, locked, guarded, open, view, edit, item, trash or broken.
+    // wait, new, code, locked, guarded, open, view, edit, item, trash, pin or broken.
     in-out property <string> state;
     in-out property <string> error;
     in-out property <bool> busy;
@@ -33,6 +33,12 @@ export global Vault {
     in-out property <string> password;
     in-out property <string> code;
     in-out property <string> code-from;
+    // A PIN opens the vault, as long as its program runs.
+    in-out property <bool> has-pin;
+    in-out property <string> pin-again;
+    callback pin-opened();
+    callback pin-removed();
+    callback master-chosen();
     in-out property <string> search;
     in property <[LoginItem]> logins;
     in-out property <int> hit;
@@ -223,6 +229,7 @@ export component VaultPanel inherits Rectangle {
                         : Vault.state == "item" ? (Vault.edit-new ? "New " : "Edit ") + (Vault.edit-kind == "ssh" ? "SSH key" : Vault.edit-kind)
                         : Vault.state == "view" ? Vault.view-name
                         : Vault.state == "trash" ? "Trash"
+                        : Vault.state == "pin" ? "Unlock with a PIN"
                         : Vault.state == "guarded" ? "This item is protected"
                         : Vault.state == "locked" ? "Unlock your passwords" : "Passwords";
                 }
@@ -336,7 +343,7 @@ export component VaultPanel inherits Rectangle {
                 init => { master.take-focus(); }
                 changed turn => { master.take-focus(); }
                 Words { text: Vault.email; color: Theme.mute; overflow: elide; }
-                master := Field { hint: "Master password"; secret: true; text <=> Vault.password; }
+                master := Field { hint: Vault.state == "locked" && Vault.has-pin ? "PIN" : "Master password"; secret: true; text <=> Vault.password; }
             }
 
             if Vault.state == "view": VerticalLayout {
@@ -373,6 +380,14 @@ export component VaultPanel inherits Rectangle {
                     Button { text: Vault.armed ? "Press again to delete" : "Delete"; alarm: Vault.armed; clicked => { Vault.deleted(); } }
                     Button { text: "Back"; clicked => { Vault.back(); } }
                 }
+            }
+
+            if Vault.state == "pin": VerticalLayout {
+                spacing: Theme.space-base;
+                init => { pin.take-focus(); }
+                Words { text: "It works until you log out or the computer restarts. After five wrong tries, the master password is needed."; color: Theme.mute; wrap: word-wrap; }
+                pin := Field { hint: Vault.has-pin ? "New PIN" : "PIN"; secret: true; text <=> Vault.password; }
+                Field { hint: "The same again"; secret: true; text <=> Vault.pin-again; }
             }
 
             if Vault.state == "trash": VerticalLayout {
@@ -468,6 +483,7 @@ export component VaultPanel inherits Rectangle {
                     Button { text: "New"; clicked => { Vault.compose(); } }
                     Button { text: "Trash"; clicked => { Vault.trash-opened(); } }
                     Rectangle { horizontal-stretch: 1; }
+                    Button { text: "PIN"; clicked => { Vault.pin-opened(); } }
                     Button { text: "Lock"; clicked => { Vault.lock(); } }
                 }
             }
@@ -477,9 +493,11 @@ export component VaultPanel inherits Rectangle {
             if Vault.state != "open" && Vault.state != "view" && Vault.state != "trash" && Vault.state != "wait" && Vault.state != "broken": HorizontalLayout {
                 spacing: Theme.space-base;
                 if Vault.state == "locked": Button { text: "Log out"; clicked => { Vault.logout(); } }
+                if Vault.state == "locked" && Vault.has-pin: Button { text: "Master password"; clicked => { Vault.master-chosen(); } }
+                if Vault.state == "pin" && Vault.has-pin: Button { text: "Turn off"; clicked => { Vault.pin-removed(); } }
                 Rectangle { horizontal-stretch: 1; }
                 Button {
-                    text: Vault.busy ? "One moment" : Vault.state == "new" || Vault.state == "code" ? "Log in" : Vault.state == "edit" || Vault.state == "item" ? "Save" : Vault.state == "guarded" ? "Continue" : "Unlock";
+                    text: Vault.busy ? "One moment" : Vault.state == "new" || Vault.state == "code" ? "Log in" : Vault.state == "edit" || Vault.state == "item" || Vault.state == "pin" ? "Save" : Vault.state == "guarded" ? "Continue" : "Unlock";
                     primary: true;
                     clicked => { Vault.submitted(); }
                 }

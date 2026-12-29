@@ -8,11 +8,12 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use rbw::{
-    api::TwoFactorProviderType,
+    api::{KdfType, TwoFactorProviderType},
     cipherstring::CipherString,
     config::Config,
     db::{Db, Entry, EntryData, Uri},
     error::Error,
+    identity::Identity,
     locked::{Keys, Password},
 };
 use serde::Serialize;
@@ -288,7 +289,22 @@ struct Open {
     known: Vec<Known>,
 }
 
+/// How often a PIN may be wrong before the master password is needed.
+const PIN_TRIES: u32 = 5;
+const PIN_ROUNDS: u32 = 3;
+const PIN_MEGABYTES: u32 = 64;
+const PIN_LANES: u32 = 4;
+
+/// The key of the vault, encrypted with a PIN. It is never written down: a PIN
+/// is short, and anyone with the file could try them all.
+struct Pin {
+    salt: String,
+    key: String,
+    wrong: u32,
+}
+
 pub struct Vault {
+    pin: Option<Pin>,
     config: Config,
     db: Option<Db>,
     open: Option<Open>,
@@ -484,6 +500,7 @@ impl Vault {
             .and_then(|email| Db::load(&config.server_name(), email).ok())
             .filter(|db| !db.needs_login());
         Self {
+            pin: None,
             config,
             db,
             open: None,
@@ -672,6 +689,7 @@ impl Vault {
         self.open = Some(open);
         self.db = Some(db);
         self.raw_passkeys = None;
+        self.pin = None;
         self.favourites.clear();
         self.trash.clear();
         Ok(LoggedIn::Yes)
@@ -684,9 +702,90 @@ impl Vault {
         Ok(())
     }
 
+    pub fn has_pin(&self) -> bool {
+        self.pin.is_some()
+    }
+
+    /// Let a PIN open the vault, until this program ends. Without one, only
+    /// the master password does.
+    pub fn set_pin(&mut self, pin: Option<&str>) -> Result<()> {
+        let open = self.opened()?;
+        let Some(pin) = pin else {
+            self.pin = None;
+            return Ok(());
+        };
+        ensure!(
+            pin.chars().count() >= 4,
+            "a PIN needs at least 4 characters"
+        );
+        let salt = salt();
+        let with = Identity::new(
+            &salt,
+            &locked(pin)?,
+            KdfType::Argon2id,
+            PIN_ROUNDS,
+            Some(PIN_MEGABYTES),
+            Some(PIN_LANES),
+        )?;
+        let mut key = Zeroizing::new(open.own.enc_key().to_vec());
+        key.extend_from_slice(open.own.mac_key());
+        let key = CipherString::encrypt_symmetric(&with.keys, &key)?.to_string();
+        self.pin = Some(Pin {
+            salt,
+            key,
+            wrong: 0,
+        });
+        Ok(())
+    }
+
+    pub fn unlock_with_pin(&mut self, typed: &str) -> Result<()> {
+        let db = self.db.as_ref().context("log in first")?;
+        let pin = self.pin.as_mut().context("there is no PIN")?;
+        let missing = "log in again: the saved vault is not complete";
+        let answer = rbw::actions::unlock(
+            &pin.salt,
+            &locked(typed)?,
+            KdfType::Argon2id,
+            PIN_ROUNDS,
+            Some(PIN_MEGABYTES),
+            Some(PIN_LANES),
+            &pin.key,
+            db.protected_private_key.as_ref().context(missing)?,
+            &db.protected_org_keys,
+        );
+        let (own, shared) = match answer {
+            Ok(keys) => keys,
+            Err(Error::IncorrectPassword { .. }) => {
+                pin.wrong += 1;
+                let left = PIN_TRIES.saturating_sub(pin.wrong);
+                if left == 0 {
+                    self.pin = None;
+                    bail!("that PIN was wrong too often, so use the master password");
+                }
+                let tries = if left == 1 { "try" } else { "tries" };
+                bail!("that PIN is wrong, with {left} {tries} left");
+            }
+            Err(error) => {
+                // The account got another key since.
+                self.pin = None;
+                return Err(error.into());
+            }
+        };
+        pin.wrong = 0;
+        let mut open = Open {
+            own,
+            shared,
+            known: Vec::new(),
+        };
+        open.learn(db);
+        self.open = Some(open);
+        Ok(())
+    }
+
     /// Forget the account and everything on disk about it.
     pub fn logout(&mut self) -> Result<()> {
         self.lock();
+        self.pin = None;
         self.db = None;
         self.favourites.clear();
         self.trash.clear();
@@ -757,18 +856,28 @@ impl Vault {
         Ok((entry, known, open))
     }
 
-    /// The name and password for a page, only if the login is for that page.
-    pub fn fill(&self, id: &str, page: &Url, password: Option<&str>) -> Result<(Secret, Secret)> {
+    /// The name, password and one-time code for a page, only if the login is
+    /// for that page.
+    pub fn fill(
+        &self,
+        id: &str,
+        page: &Url,
+        password: Option<&str>,
+    ) -> Result<(Secret, Secret, Secret)> {
         let (entry, known, open) = self.entry(id, password)?;
         ensure!(known.fits(page), "this login is for another site");
-        let EntryData::Login { password, .. } = &entry.data else {
+        let EntryData::Login { password, totp, .. } = &entry.data else {
             bail!("that is not a login");
         };
+        // A code that cannot be read is no reason to keep the password back.
+        let code = totp.as_ref().filter(|t| !t.is_empty());
+        let code = code.and_then(|t| code_now(&open.read(entry, t).ok()?).ok());
         let secret = match password {
             Some(text) => open.read(entry, text)?,
             None => Secret::default(),
         };
-        Ok((Zeroizing::new(known.login.user.clone()), secret))
+        let user = Zeroizing::new(known.login.user.clone());
+        Ok((user, secret, code.unwrap_or_default()))
     }
 
     /// What could be saved after a form was sent with these: nothing, a new
@@ -1137,7 +1246,7 @@ impl Vault {
         let (.., text) = found.with_context(|| format!("it has no {part}"))?;
         let text = open.read(entry, text)?;
         if part == "code" {
-            code(&text)
+            code_now(&text)
         } else {
             Ok(text)
         }
@@ -1224,8 +1333,13 @@ async fn fetch(db: &mut Db) -> Result<()> {
     Ok(())
 }
 
+/// Something that is new each time.
+fn salt() -> String {
+    rbw::pwgen::pwgen(rbw::pwgen::Type::NoSymbols, 32).to_lowercase()
+}
+
 /// The one-time code for now, from a secret or an `otpauth://` address.
-fn code(saved: &str) -> Result<Secret> {
+fn code_now(saved: &str) -> Result<Secret> {
     use totp_rs::{Algorithm, Secret as Key, TOTP};
     let (mut key, mut digits, mut step) = (saved.to_owned(), 6, 30);
     let mut kind = Algorithm::SHA1;
@@ -1279,10 +1393,10 @@ mod tests {
 
     #[test]
     fn codes_come_from_secrets_and_addresses() {
-        assert_eq!(code("jbsw y3dp ehpk 3pxp").unwrap().len(), 6);
+        assert_eq!(code_now("jbsw y3dp ehpk 3pxp").unwrap().len(), 6);
         let long = "otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&digits=8&algorithm=SHA256";
-        assert_eq!(code(long).unwrap().len(), 8);
-        assert!(code("otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&digits=99").is_err());
-        assert!(code("otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&period=0").is_err());
+        assert_eq!(code_now(long).unwrap().len(), 8);
+        assert!(code_now("otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&digits=99").is_err());
+        assert!(code_now("otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&period=0").is_err());
     }
 }

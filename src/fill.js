@@ -1,4 +1,4 @@
-((origin, user, password, fresh) => {
+((origin, user, password, code, fresh) => {
   "use strict";
   // The page may have changed since the login was chosen for it.
   if (location.origin !== origin) return;
@@ -25,6 +25,18 @@
     if (!targets.length) targets = all.slice(-1);
     for (const e of targets) put(e, password);
     password = "";
+  }
+  if (code) {
+    const boxes = fields.filter((e) => e.maxLength === 1);
+    const asks = (e) => /one-time-code/i.test(e.autocomplete) ||
+      /(^|[^a-z0-9])(t?otp|2fa|mfa|tfa)|one-?_?time|verification|two-?_?factor|auth-?_?code/i.test(`${e.name} ${e.id}`);
+    const kinds = ["text", "tel", "number", "password", ""];
+    const field = fields.find((e) => kinds.includes(e.type) && asks(e));
+    // Some sites have a box for each digit.
+    if (boxes.length === code.length) boxes.forEach((e, i) => put(e, code[i]));
+    else if (field) put(field, code);
+    // What asks for a code only asks for that.
+    if ((field || boxes.length === code.length) && !fields.some((e) => e.type === "password" && e !== field && !boxes.includes(e))) return;
   }
   const secrets = fields.filter((e) => e.type === "password" && (fresh || e.autocomplete !== "new-password"));
   const now = document.activeElement;

@@ -849,18 +849,19 @@ impl Page {
 
     /// Put a login into the page, if it is still on the same site. Frames from
     /// other sites are never given one.
-    pub fn fill(&self, address: &str, user: &str, password: &str, fresh: bool) {
+    pub fn fill(&self, address: &str, user: &str, password: &str, code: &str, fresh: bool) {
         let frame = self.browser().and_then(|b| b.main_frame());
         let (Some(frame), Some(origin)) = (frame, origin(address)) else {
             return;
         };
         let text = |t: &str| serde_json::Value::from(t).to_string();
         let script = format!(
-            "{}({}, {}, {}, {fresh})",
+            "{}({}, {}, {}, {}, {fresh})",
             include_str!("fill.js").trim_end(),
             text(&origin),
             text(user),
-            text(password)
+            text(password),
+            text(code)
         );
         frame.execute_java_script(Some(&script.as_str().into()), None, 0);
     }

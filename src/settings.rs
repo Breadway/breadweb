@@ -35,6 +35,8 @@ pub struct Settings {
     pub reopen_tabs: bool,
     pub dark_sites: bool,
     pub offer_logins: bool,
+    /// Copy the one-time code of a login that was filled.
+    pub copy_codes: bool,
     /// Where downloads go, if not in the desktop's own folder for them.
     pub downloads: Option<PathBuf>,
     pub zooms: HashMap<String, f64>,
@@ -56,6 +58,7 @@ impl Default for Settings {
             reopen_tabs: true,
             dark_sites: true,
             offer_logins: true,
+            copy_codes: true,
             downloads: None,
             zooms: HashMap::new(),
             file: PathBuf::new(),

@@ -49,6 +49,8 @@ struct Login {
 #[derive(Clone, Copy, PartialEq)]
 enum Want {
     Fill,
+    /// Only its one-time code.
+    Code,
     Copy(&'static str),
     View,
     Edit,
@@ -162,6 +164,9 @@ pub struct Passwords {
     hints: RefCell<Vec<Login>>,
     hint_rows: Rc<VecModel<LoginItem>>,
     hint_turn: Cell<u64>,
+    /// The suggestions are for a one-time code.
+    hint_code: Cell<bool>,
+    copy_codes: Cell<bool>,
     /// What is being saved was made in the panel, so the page lacks it.
     made: Cell<bool>,
     hinted: Cell<Option<Instant>>,
@@ -205,6 +210,8 @@ impl Passwords {
             hints: RefCell::default(),
             hint_rows: Rc::default(),
             hint_turn: Cell::default(),
+            hint_code: Cell::default(),
+            copy_codes: Cell::new(true),
             made: Cell::default(),
             hinted: Cell::default(),
             offered: RefCell::default(),
@@ -257,12 +264,26 @@ impl Passwords {
         on!(on_offer_declined, |me| me.drop_offer());
         on!(on_offer_never, |me| me.never_offer());
         on!(on_lock, |me| me.lock());
+        on!(on_pin_opened, |me| me.later(|me| me.show_pin()));
+        on!(on_pin_removed, |me| me.set_pin(None));
+        on!(on_master_chosen, |me| me.later(|me| {
+            me.ui(|ui| {
+                ui.set_has_pin(false);
+                ui.set_password("".into());
+                ui.set_error("".into());
+            });
+            me.state("locked");
+        }));
         on!(on_logout, |me| me.logout());
         all
     }
 
     fn ui<T>(&self, use_it: impl FnOnce(Vault) -> T) -> Option<T> {
         Some(use_it(self.window.upgrade()?.global::<Vault>()))
+    }
+
+    pub fn copy_codes(&self, on: bool) {
+        self.copy_codes.set(on);
     }
 
     pub fn is_open(&self) -> bool {
@@ -332,6 +353,7 @@ impl Passwords {
             ui.set_open(false);
             ui.set_password("".into());
             ui.set_code("".into());
+            ui.set_pin_again("".into());
             ui.set_edit_secret("".into());
             ui.set_busy(false);
         });
@@ -399,6 +421,7 @@ impl Passwords {
             Ok(status) => {
                 let text = |name: &str| status[name].as_str().unwrap_or_default().to_owned();
                 me.ui(|ui| {
+                    ui.set_has_pin(status["pin"] == true);
                     if !text("email").is_empty() {
                         ui.set_email(text("email").into());
                     }
@@ -476,6 +499,24 @@ impl Passwords {
                         }
                         None => me.opened(),
                     },
+                });
+            }
+            "pin" => {
+                if password != ui.get_pin_again() {
+                    return self.error("The two are not the same");
+                }
+                self.set_pin(Some(&password));
+            }
+            "locked" if ui.get_has_pin() => {
+                let request = json!({ "do": "unlock_pin", "pin": password.as_str() });
+                self.ask(request, |me, reply| match reply {
+                    Err(error) => {
+                        me.ui(|ui| ui.set_password("".into()));
+                        me.error(&error);
+                        // The PIN may be gone now.
+                        me.load();
+                    }
+                    Ok(_) => me.opened(),
                 });
             }
             "locked" => {
@@ -897,7 +938,7 @@ impl Passwords {
                 me.filled.set(Some(Instant::now()));
                 // What was offered is in the page already.
                 if let Some(page) = page.filter(|_| made && here && !text("secret").is_empty()) {
-                    page.fill(text("page"), text("user"), text("secret"), true);
+                    page.fill(text("page"), text("user"), text("secret"), "", true);
                 }
             }
         });
@@ -911,6 +952,34 @@ impl Passwords {
         });
         self.fire_open();
         self.list();
+    }
+
+    fn show_pin(&self) {
+        self.ui(|ui| {
+            ui.set_error("".into());
+            ui.set_password("".into());
+            ui.set_pin_again("".into());
+        });
+        self.state("pin");
+    }
+
+    fn leave_pin(&self) {
+        self.show_pin();
+        self.state("open");
+    }
+
+    fn set_pin(self: &Rc<Self>, pin: Option<&str>) {
+        let on = pin.is_some();
+        self.ask(
+            json!({ "do": "set_pin", "pin": pin }),
+            move |me, reply| match reply {
+                Ok(_) => {
+                    me.ui(|ui| ui.set_has_pin(on));
+                    me.leave_pin();
+                }
+                Err(error) => me.error(&error),
+            },
+        );
     }
 
     fn lock(self: &Rc<Self>) {
@@ -936,7 +1005,7 @@ impl Passwords {
 
     fn get(self: &Rc<Self>, id: String, want: Want, password: Option<String>) {
         let mut request = match want {
-            Want::Fill => {
+            Want::Fill | Want::Code => {
                 let Some(address) = self.address() else {
                     return self.error("There is no page to fill");
                 };
@@ -977,13 +1046,21 @@ impl Passwords {
             Ok(reply) => {
                 let text = |name: &str| reply[name].as_str().unwrap_or_default();
                 match want {
-                    Want::Fill => {
+                    Want::Fill | Want::Code => {
                         let page = me.page.borrow().clone();
                         me.close();
                         me.page.borrow_mut().take();
                         me.filled.set(Some(Instant::now()));
                         if let (Some(page), Some(address)) = (page, asked_on) {
-                            page.fill(&address, text("user"), text("password"), false);
+                            let (user, secret) = match want {
+                                Want::Code => ("", ""),
+                                _ => (text("user"), text("password")),
+                            };
+                            page.fill(&address, user, secret, text("code"), false);
+                        }
+                        // Many sites ask for it on the next page.
+                        if want == Want::Fill && me.copy_codes.get() && !text("code").is_empty() {
+                            let _ = me.copy(text("code"));
                         }
                     }
                     Want::Edit => {
@@ -1030,6 +1107,7 @@ impl Passwords {
             return;
         }
         let turn = self.hint_turn.get();
+        self.hint_code.set(field.code);
         *self.hint_page.borrow_mut() = Some(page.clone());
         let me = Rc::downgrade(self);
         vault::ask(json!({ "do": "list", "page": address }), move |reply| {
@@ -1039,7 +1117,10 @@ impl Passwords {
             match reply {
                 Ok(reply) => {
                     let here = reply["here"].as_u64().unwrap_or(0) as usize;
-                    me.show_hints(field, logins(&reply, here.min(HINTS)), false);
+                    let mut all = logins(&reply, here);
+                    all.retain(|l| !field.code || l.has_code);
+                    all.truncate(HINTS);
+                    me.show_hints(field, all, false);
                 }
                 Err(error) if error == "locked" => {
                     let weak = Rc::downgrade(&me);
@@ -1102,7 +1183,8 @@ impl Passwords {
         match id {
             Some(id) => {
                 *self.page.borrow_mut() = page;
-                self.get(id, Want::Fill, None);
+                let code = self.hint_code.get();
+                self.get(id, if code { Want::Code } else { Want::Fill }, None);
             }
             None => self.open(page),
         }
@@ -1330,6 +1412,8 @@ impl Passwords {
                 self.leave_view();
             } else if state == "trash" {
                 self.leave_trash();
+            } else if state == "pin" {
+                self.leave_pin();
             } else {
                 self.close();
             }

@@ -370,6 +370,31 @@ pub struct Field {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// It is for a one-time code.
+    pub code: bool,
+}
+
+fn is_code(kind: &str, complete: &str, names: &str) -> bool {
+    let kinds = ["", "text", "tel", "number", "password"];
+    let names = names.to_lowercase();
+    let short = ["otp", "totp", "2fa", "mfa", "tfa"];
+    let long = [
+        "one-time",
+        "one_time",
+        "onetime",
+        "verification",
+        "twofactor",
+        "two-factor",
+        "two_factor",
+        "authcode",
+        "auth_code",
+        "auth-code",
+    ];
+    let mut words = names.split(|c: char| !c.is_ascii_alphanumeric());
+    kinds.contains(&kind.to_lowercase().as_str())
+        && (complete.to_lowercase().contains("one-time-code")
+            || long.iter().any(|l| names.contains(l))
+            || words.any(|w| short.iter().any(|s| w.starts_with(s))))
 }
 
 fn is_login(kind: &str, complete: &str, names: &str) -> bool {
@@ -391,14 +416,17 @@ fn is_login(kind: &str, complete: &str, names: &str) -> bool {
     }
 }
 
-fn login_field(node: &Domnode) -> Option<Rect> {
+/// Where a login field is, and whether it is for a one-time code.
+fn login_field(node: &Domnode) -> Option<(Rect, bool)> {
     let text = |t: CefStringUserfree| CefString::from(&t).to_string();
     let get = |name: &str| text(node.element_attribute(Some(&name.into())));
     if node.is_element() == 0 || !text(node.element_tag_name()).eq_ignore_ascii_case("input") {
         return None;
     }
     let names = format!("{} {}", get("name"), get("id"));
-    is_login(&get("type"), &get("autocomplete"), &names).then(|| node.element_bounds())
+    let (kind, complete) = (get("type"), get("autocomplete"));
+    let code = is_code(&kind, &complete, &names);
+    (code || is_login(&kind, &complete, &names)).then(|| (node.element_bounds(), code))
 }
 
 /// What a message from the page's process says. It may be anything, if that
@@ -408,7 +436,7 @@ pub fn read(message: &ProcessMessage, scale: f32) -> Option<Option<Field>> {
         return None;
     }
     let list = message.argument_list()?;
-    if list.size() != 4 {
+    if list.size() != 5 {
         return Some(None);
     }
     let at = |i| list.int(i) as f32 / scale.max(0.1);
@@ -417,6 +445,7 @@ pub fn read(message: &ProcessMessage, scale: f32) -> Option<Option<Field>> {
         y: at(1),
         width: at(2),
         height: at(3),
+        code: list.int(4) != 0,
     }))
 }
 
@@ -553,8 +582,9 @@ wrap_render_process_handler! {
             };
             // Frames may belong to other sites, and are never filled.
             let place = node.filter(|_| frame.is_main() != 0).and_then(|n| login_field(n));
-            if let (Some(place), Some(list)) = (place, message.argument_list()) {
-                for (i, n) in [place.x, place.y, place.width, place.height].into_iter().enumerate() {
+            if let (Some((place, code)), Some(list)) = (place, message.argument_list()) {
+                let all = [place.x, place.y, place.width, place.height, code.into()];
+                for (i, n) in all.into_iter().enumerate() {
                     list.set_int(i, n);
                 }
             }
@@ -565,7 +595,17 @@ wrap_render_process_handler! {
 
 #[cfg(test)]
 mod tests {
-    use super::is_login;
+    use super::{is_code, is_login};
+
+    #[test]
+    fn code_fields_are_told_from_others() {
+        assert!(is_code("text", "one-time-code", ""));
+        assert!(is_code("tel", "", "otpCode"));
+        assert!(is_code("", "", "user_2fa"));
+        assert!(!is_code("text", "", "footprint"));
+        assert!(!is_code("text", "", "coupon-code"));
+        assert!(!is_code("checkbox", "one-time-code", ""));
+    }
 
     #[test]
     fn login_fields_are_told_from_others() {
