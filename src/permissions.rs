@@ -2,9 +2,6 @@
 
 use std::{
     collections::HashMap,
-    fs,
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
@@ -30,10 +27,7 @@ fn key(origin: &str, kind: &str) -> String {
 
 pub fn init(profile: &Path) {
     let file = profile.join("permissions.json");
-    let map = fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<HashMap<String, bool>>(&text).ok())
-        .unwrap_or_default();
+    let map = crate::store::load_json(&file).unwrap_or_default();
     if let Ok(mut guard) = store().lock() {
         guard.file = file;
         guard.map = map;
@@ -65,18 +59,7 @@ fn save(guard: &Store) {
     if guard.file.as_os_str().is_empty() {
         return;
     }
-    let new = guard.file.with_extension("new");
-    let write = || -> std::io::Result<()> {
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&new)?;
-        out.write_all(&serde_json::to_vec(&guard.map).unwrap_or_default())?;
-        fs::rename(new, &guard.file)
-    };
-    if let Err(error) = write() {
+    if let Err(error) = crate::store::save_json(&guard.file, &guard.map) {
         eprintln!("breadweb: could not save permissions: {error}");
     }
 }
@@ -84,6 +67,7 @@ fn save(guard: &Store) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn decisions_are_remembered_per_site() {
