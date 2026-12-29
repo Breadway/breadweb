@@ -40,6 +40,18 @@ fn wl(args: &[&str]) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
+/// Whether the clipboard offers text right now, without reading its contents.
+pub fn has_text() -> bool {
+    let Some(types) = wl(&["--list-types"]) else {
+        return false;
+    };
+    let types = String::from_utf8_lossy(&types);
+    types
+        .lines()
+        .map(str::trim)
+        .any(|kind| TEXT_TYPES.contains(&kind))
+}
+
 /// What the clipboard holds, if it is text or a picture.
 pub fn read() -> Option<Clip> {
     let types = wl(&["--list-types"])?;
