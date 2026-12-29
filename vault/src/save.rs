@@ -295,103 +295,6 @@ pub fn generate(style: Style, length: Option<usize>) -> Secret {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn changing_a_card_keeps_the_rest_of_it() {
-        let draft = ItemDraft {
-            all: String::new(),
-            id: Some("1".into()),
-            key: None,
-            kind: "card",
-            name: "n".into(),
-            parts: vec![("brand", None), ("notes", Some("x".into()))],
-        };
-        let now = json!({
-            "type": 3, "key": null, "name": "old", "notes": null, "fields": [1],
-            "card": { "brand": "b", "number": "c", "new": "d" }, "revisionDate": "r",
-        });
-        let item = draft.change(now).unwrap();
-        assert_eq!(
-            item["card"],
-            json!({ "brand": null, "number": "c", "new": "d" })
-        );
-        assert_eq!(item["fields"], json!([1]));
-        assert_eq!((&item["name"], &item["notes"]), (&json!("n"), &json!("x")));
-        assert!(draft.change(json!({ "key": null, "card": null })).is_err());
-        assert!(draft.change(json!({ "key": "k", "card": {} })).is_err());
-    }
-
-    #[test]
-    fn new_passwords_have_their_style() {
-        assert_eq!(generate(Style::Groups, None).len(), 20);
-        let hard = generate(Style::Symbols, Some(24));
-        assert!(hard.len() == 24 && hard.chars().any(|c| c.is_ascii_punctuation()));
-        assert_eq!(generate(Style::Symbols, Some(1)).len(), 8);
-        assert!(generate(Style::Words, Some(4)).matches('-').count() >= 3);
-        let pin = generate(Style::Pin, None);
-        assert!(pin.len() == 6 && pin.chars().all(|c| c.is_ascii_digit()));
-    }
-
-    fn draft(secret: Option<&str>) -> Draft {
-        Draft {
-            server: String::new(),
-            id: Some("1".into()),
-            key: Some("k".into()),
-            name: "new name".into(),
-            user: "new user".into(),
-            secret: secret.map(str::to_owned),
-            site: None,
-        }
-    }
-
-    fn saved() -> Value {
-        json!({
-            "type": 1, "key": "k", "name": "n", "reprompt": 1, "revisionDate": "then",
-            "attachments": [], "passwordHistory": null, "fields": [{ "name": "f" }],
-            "login": {
-                "username": "u", "password": "old", "totp": "t", "uri": "a",
-                "uris": [{ "uri": "a" }], "fido2Credentials": [{ "keyValue": "pass" }],
-            },
-        })
-    }
-
-    #[test]
-    fn a_change_keeps_the_rest() {
-        let all = draft(Some("new")).change(saved()).unwrap();
-        assert_eq!(all["login"]["password"], "new");
-        assert_eq!(all["login"]["username"], "new user");
-        assert_eq!(all["login"]["totp"], "t");
-        assert_eq!(all["login"]["fido2Credentials"][0]["keyValue"], "pass");
-        assert_eq!(all["passwordHistory"][0]["password"], "old");
-        assert_eq!(all["lastKnownRevisionDate"], "then");
-        assert_eq!(
-            (&all["reprompt"], &all["fields"][0]["name"]),
-            (&json!(1), &json!("f"))
-        );
-        assert!(all.get("attachments").is_none());
-
-        let all = draft(None).change(saved()).unwrap();
-        assert_eq!(all["login"]["password"], "old");
-        assert!(all["passwordHistory"].is_null());
-
-        let mut other = saved();
-        other["key"] = "another".into();
-        assert!(draft(None).change(other).is_err());
-    }
-
-    #[test]
-    fn made_up_passwords_have_every_kind() {
-        let one = generate(Style::Groups, None);
-        assert_eq!(one.len(), 20);
-        assert!(one.chars().any(|c| c.is_ascii_digit()));
-        assert!(one.chars().any(|c| c.is_ascii_uppercase()));
-        assert_ne!(*one, *generate(Style::Groups, None));
-    }
-}
-
 /// Encrypted passkeys for every login that has one, from the server.
 pub enum SyncedPasskeys {
     Done(Vec<(String, Vec<Value>)>),
@@ -450,6 +353,10 @@ fn find<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
 impl Draft {
     /// Adds an encrypted passkey to a login, or makes a login that is only
     /// a passkey.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the vault request supplies these fields separately"
+    )]
     pub async fn send_passkey(
         server: &str,
         id: Option<&str>,
@@ -563,5 +470,102 @@ impl Draft {
         cred.insert(key, Value::String(sealed.to_owned()));
         ask(client.put(one).json(&Value::Object(changed)), token).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_a_card_keeps_the_rest_of_it() {
+        let draft = ItemDraft {
+            all: String::new(),
+            id: Some("1".into()),
+            key: None,
+            kind: "card",
+            name: "n".into(),
+            parts: vec![("brand", None), ("notes", Some("x".into()))],
+        };
+        let now = json!({
+            "type": 3, "key": null, "name": "old", "notes": null, "fields": [1],
+            "card": { "brand": "b", "number": "c", "new": "d" }, "revisionDate": "r",
+        });
+        let item = draft.change(now).unwrap();
+        assert_eq!(
+            item["card"],
+            json!({ "brand": null, "number": "c", "new": "d" })
+        );
+        assert_eq!(item["fields"], json!([1]));
+        assert_eq!((&item["name"], &item["notes"]), (&json!("n"), &json!("x")));
+        assert!(draft.change(json!({ "key": null, "card": null })).is_err());
+        assert!(draft.change(json!({ "key": "k", "card": {} })).is_err());
+    }
+
+    #[test]
+    fn new_passwords_have_their_style() {
+        assert_eq!(generate(Style::Groups, None).len(), 20);
+        let hard = generate(Style::Symbols, Some(24));
+        assert!(hard.len() == 24 && hard.chars().any(|c| c.is_ascii_punctuation()));
+        assert_eq!(generate(Style::Symbols, Some(1)).len(), 8);
+        assert!(generate(Style::Words, Some(4)).matches('-').count() >= 3);
+        let pin = generate(Style::Pin, None);
+        assert!(pin.len() == 6 && pin.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    fn draft(secret: Option<&str>) -> Draft {
+        Draft {
+            server: String::new(),
+            id: Some("1".into()),
+            key: Some("k".into()),
+            name: "new name".into(),
+            user: "new user".into(),
+            secret: secret.map(str::to_owned),
+            site: None,
+        }
+    }
+
+    fn saved() -> Value {
+        json!({
+            "type": 1, "key": "k", "name": "n", "reprompt": 1, "revisionDate": "then",
+            "attachments": [], "passwordHistory": null, "fields": [{ "name": "f" }],
+            "login": {
+                "username": "u", "password": "old", "totp": "t", "uri": "a",
+                "uris": [{ "uri": "a" }], "fido2Credentials": [{ "keyValue": "pass" }],
+            },
+        })
+    }
+
+    #[test]
+    fn a_change_keeps_the_rest() {
+        let all = draft(Some("new")).change(saved()).unwrap();
+        assert_eq!(all["login"]["password"], "new");
+        assert_eq!(all["login"]["username"], "new user");
+        assert_eq!(all["login"]["totp"], "t");
+        assert_eq!(all["login"]["fido2Credentials"][0]["keyValue"], "pass");
+        assert_eq!(all["passwordHistory"][0]["password"], "old");
+        assert_eq!(all["lastKnownRevisionDate"], "then");
+        assert_eq!(
+            (&all["reprompt"], &all["fields"][0]["name"]),
+            (&json!(1), &json!("f"))
+        );
+        assert!(all.get("attachments").is_none());
+
+        let all = draft(None).change(saved()).unwrap();
+        assert_eq!(all["login"]["password"], "old");
+        assert!(all["passwordHistory"].is_null());
+
+        let mut other = saved();
+        other["key"] = "another".into();
+        assert!(draft(None).change(other).is_err());
+    }
+
+    #[test]
+    fn made_up_passwords_have_every_kind() {
+        let one = generate(Style::Groups, None);
+        assert_eq!(one.len(), 20);
+        assert!(one.chars().any(|c| c.is_ascii_digit()));
+        assert!(one.chars().any(|c| c.is_ascii_uppercase()));
+        assert_ne!(*one, *generate(Style::Groups, None));
     }
 }
