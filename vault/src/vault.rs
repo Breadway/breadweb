@@ -1,6 +1,9 @@
 //! The vault: what is on disk is encrypted, and the keys are only here.
 
-use std::{collections::HashMap, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    time::SystemTime,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
@@ -18,7 +21,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{
-    save::{Draft, ItemDraft},
+    save::{Draft, Extras, ItemDraft, Trashed},
     site,
 };
 
@@ -126,6 +129,17 @@ pub struct Login {
     pub has_code: bool,
     /// The master password is asked for each time.
     pub guarded: bool,
+    pub favourite: bool,
+}
+
+/// What is shown of an item in the trash.
+#[derive(Serialize)]
+pub struct Gone {
+    id: String,
+    name: String,
+    kind: &'static str,
+    /// The day it was deleted, such as 2026-12-31.
+    deleted: String,
 }
 
 /// One part of an item. What is secret is only named, and copied on its own.
@@ -280,6 +294,8 @@ pub struct Vault {
     open: Option<Open>,
     /// Encrypted passkeys from the last raw sync, by login.
     raw_passkeys: Option<HashMap<String, Vec<Value>>>,
+    favourites: HashSet<String>,
+    trash: Vec<Trashed>,
 }
 
 pub enum LoggedIn {
@@ -333,11 +349,15 @@ fn decrypt(text: &str, keys: &Keys, own: Option<&Keys>) -> Result<Secret> {
 
 impl Open {
     fn keys(&self, entry: &Entry) -> Result<(&Keys, Option<Keys>)> {
-        let keys = match &entry.org_id {
+        self.keys_of(entry.org_id.as_deref(), entry.key.as_deref())
+    }
+
+    fn keys_of(&self, org: Option<&str>, key: Option<&str>) -> Result<(&Keys, Option<Keys>)> {
+        let keys = match org {
             Some(id) => self.shared.get(id).context("its key is missing")?,
             None => &self.own,
         };
-        let own = entry.key.as_ref().map(|key| {
+        let own = key.map(|key| {
             let key = CipherString::new(key)?;
             anyhow::Ok(Keys::new(key.decrypt_locked_symmetric(keys)?))
         });
@@ -410,6 +430,7 @@ impl Open {
                     site: uris.first().map(|u| u.uri.clone()).unwrap_or_default(),
                     has_code: totp.as_ref().is_some_and(|t| !t.is_empty()),
                     guarded: entry.master_password_reprompt(),
+                    favourite: false,
                 },
                 uris,
             })
@@ -467,6 +488,8 @@ impl Vault {
             db,
             open: None,
             raw_passkeys: None,
+            favourites: HashSet::new(),
+            trash: Vec::new(),
         }
     }
 
@@ -507,8 +530,60 @@ impl Vault {
         self.raw_passkeys.is_some()
     }
 
-    pub fn set_raw_passkeys(&mut self, list: Vec<(String, Vec<Value>)>) {
-        self.raw_passkeys = Some(list.into_iter().collect());
+    pub fn set_extras(&mut self, account: &(String, String), extras: Extras) {
+        // It may have been another account that was asked about.
+        if self.db.is_none() || self.account() != *account {
+            return;
+        }
+        self.raw_passkeys = Some(extras.passkeys.into_iter().collect());
+        self.favourites = extras.favourites.into_iter().collect();
+        self.trash = extras.trash;
+    }
+
+    pub fn set_favourite(&mut self, id: &str, on: bool) {
+        if on {
+            self.favourites.insert(id.to_owned());
+        } else {
+            self.favourites.remove(id);
+        }
+    }
+
+    /// What is in the trash, with what was deleted last first.
+    pub fn trash(&self) -> Result<Vec<Gone>> {
+        let open = self.opened()?;
+        let mut all: Vec<&Trashed> = self.trash.iter().collect();
+        all.sort_by(|a, b| b.deleted.cmp(&a.deleted));
+        let read = |item: &Trashed| {
+            let (keys, own) = open.keys_of(item.org_id.as_deref(), item.key.as_deref())?;
+            anyhow::Ok(Gone {
+                id: item.id.clone(),
+                name: decrypt(&item.name, keys, own.as_ref())?.to_string(),
+                kind: item.kind,
+                deleted: item.deleted.chars().take(10).collect(),
+            })
+        };
+        Ok(all.into_iter().filter_map(|item| read(item).ok()).collect())
+    }
+
+    /// Where an item in the trash is on the server. Nothing else may be
+    /// deleted for good.
+    pub fn trashed_place(&self, id: &str, purge: bool, password: Option<&str>) -> Result<String> {
+        self.opened()?;
+        let item = self.trash.iter().find(|item| item.id == id);
+        let item = item.context("that item is not in the trash")?;
+        if purge && item.guarded {
+            self.prove(password)?;
+        }
+        Ok(format!("{}/ciphers/{id}", self.config.base_url()))
+    }
+
+    /// Check the master password, for what is protected with it.
+    fn prove(&self, password: Option<&str>) -> Result<()> {
+        let password = password.context("guarded")?;
+        let db = self.db.as_ref().context("log in first")?;
+        let email = self.config.email.as_deref().unwrap_or_default();
+        unlock_with(db, email, &locked(password)?)?;
+        Ok(())
     }
 
     pub async fn login(
@@ -597,6 +672,8 @@ impl Vault {
         self.open = Some(open);
         self.db = Some(db);
         self.raw_passkeys = None;
+        self.favourites.clear();
+        self.trash.clear();
         Ok(LoggedIn::Yes)
     }
 
@@ -611,6 +688,8 @@ impl Vault {
     pub fn logout(&mut self) -> Result<()> {
         self.lock();
         self.db = None;
+        self.favourites.clear();
+        self.trash.clear();
         if let Some(email) = &self.config.email {
             Db::remove(&self.config.server_name(), email)?;
         }
@@ -647,13 +726,21 @@ impl Vault {
     }
 
     /// Every login, with the ones for this page first, and how many those are.
+    /// Favourites come next.
     pub fn list(&self, page: Option<&Url>) -> Result<(Vec<Login>, usize)> {
         let fits = |k: &&Known| page.is_some_and(|page| k.fits(page));
         let known = &self.opened()?.known;
         let (mut first, rest): (Vec<_>, Vec<_>) = known.iter().partition(fits);
         let count = first.len();
+        let liked = |k: &Known| self.favourites.contains(&k.login.id);
+        let (favourites, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|k| liked(k));
+        first.extend(favourites);
         first.extend(rest);
-        Ok((first.into_iter().map(|k| k.login.clone()).collect(), count))
+        let show = |k: &Known| Login {
+            favourite: liked(k),
+            ..k.login.clone()
+        };
+        Ok((first.into_iter().map(show).collect(), count))
     }
 
     /// Find a login that may be read. Guarded ones need the master password.
@@ -665,9 +752,7 @@ impl Vault {
         let entry = db.entries.iter().find(|e| e.id == id);
         let entry = entry.context("that login is gone")?;
         if known.login.guarded {
-            let password = password.context("guarded")?;
-            let email = self.config.email.as_deref().unwrap_or_default();
-            unlock_with(db, email, &locked(password)?)?;
+            self.prove(password)?;
         }
         Ok((entry, known, open))
     }
@@ -1076,6 +1161,13 @@ impl Vault {
             });
         }
         Ok(all)
+    }
+
+    /// Where an item is, for what does not show or change what is in it.
+    pub fn listed_place(&self, id: &str) -> Result<String> {
+        let mut known = self.opened()?.known.iter();
+        ensure!(known.any(|k| k.login.id == id), "that login is gone");
+        Ok(format!("{}/ciphers/{id}", self.config.base_url()))
     }
 
     /// Where an item is on the server, once it may be changed.

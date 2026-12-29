@@ -398,6 +398,24 @@ def main():
     left = [l["name"] for l in vault.ask("list")["logins"]]
     trash = [c for c in account.get("/api/sync?excludeDomains=true")["ciphers"] if c.get("deletedDate")]
     check("puts it in the trash", "Me" not in left and ids["Me"] in [c["id"] for c in trash], left)
+    gone = {i["name"]: i for i in vault.ask("trash")["items"]}
+    check("the trash is listed", set(gone) == {"Me", "Better card"} and gone["Me"]["kind"] == "identity", gone)
+    check("only what is in the trash can be deleted for good", "error" in vault.ask("purge", id=ids["Bakery"]))
+    check("restoring", vault.ask("restore", id=ids["Me"]) == {})
+    left = [l["name"] for l in vault.ask("list")["logins"]]
+    gone = [i["name"] for i in vault.ask("trash")["items"]]
+    check("brings it back", "Me" in left and gone == ["Better card"], (left, gone))
+    check("what was restored cannot be deleted for good", "error" in vault.ask("purge", id=ids["Me"]))
+    check("deleting for good", vault.ask("purge", id=new["id"]) == {} and vault.ask("trash") == {"items": []})
+    vault.ask("delete", id=ids["Guarded"], password=MASTER)
+    check("a guarded one needs the master password", vault.ask("purge", id=ids["Guarded"]) == {"error": "guarded"})
+    vault.ask("restore", id=ids["Guarded"])
+    vault.ask("favourite", id=ids["Recipe"], on=True)
+    vault.ask("sync")
+    first = vault.ask("list")["logins"][0]
+    check("a favourite comes first, and keeps its folder", first["name"] == "Recipe" and first["favourite"] and first["folder"] == "Kitchen", first)
+    vault.ask("favourite", id=ids["Recipe"], on=False)
+    check("and can be let go", not any(l["favourite"] for l in vault.ask("list")["logins"]))
     words = vault.ask("generate", style="words", length=4)["text"]
     pin = vault.ask("generate", style="pin", length=8)["text"]
     check("passwords come in other styles", words.count("-") >= 3 and len(pin) == 8 and pin.isdigit(), (words, pin))
@@ -453,7 +471,8 @@ def main():
     took = (time.perf_counter() - started_at) * 1000
     check(
         "it finds one of a thousand",
-        got["logins"][0]["name"] == "Site 500" and len(got["logins"]) == 1005,
+        got["logins"][0]["name"] == "Site 500" and len(got["logins"]) == 1006,
+        (got["logins"][0]["name"], len(got["logins"])),
     )
     check("listing a thousand takes under 16 ms", took < 16, f"{took:.1f} ms")
     started_at = time.perf_counter()

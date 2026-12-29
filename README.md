@@ -2,11 +2,12 @@
 
 The web browser for Bread OS.
 
-**Status: early prototype.** It opens real sites, with tabs, spaces, logins and
-screen sharing. Downloads, history and much else are still missing, and the
-graphics process is not fully sandboxed yet, so keep important accounts out of
-it. BOS ships Zen, and keeps it until breadweb can be trusted with logins, video
-calls and streaming.
+**Status: early, but usable.** It has tabs, spaces, private spaces, history,
+bookmarks, downloads, screen sharing, an ad blocker, and a Bitwarden panel with
+passkeys. The graphics process is not fully sandboxed yet, the password code has
+not been independently reviewed, and the engine does not update itself, so keep
+important accounts out of it. BOS ships Zen, and keeps it until breadweb can be
+trusted with logins, video calls and streaming.
 
 ## Try it
 

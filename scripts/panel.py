@@ -250,12 +250,13 @@ def main():
         keys.tap("enter")
         time.sleep(1.5)
 
-    def listed():
+    def listed(what="list"):
         with socket.socket(socket.AF_UNIX) as s:
             s.connect(os.environ["XDG_RUNTIME_DIR"] + "/breadweb/vault.sock")
             lines = s.makefile()
-            s.sendall(json.dumps({"do": "list"}).encode() + b"\n")
-            return json.loads(lines.readline())["logins"]
+            s.sendall(json.dumps({"do": what}).encode() + b"\n")
+            reply = json.loads(lines.readline())
+            return reply["items" if what == "trash" else "logins"]
 
     def saved():
         with socket.socket(socket.AF_UNIX) as s:
@@ -321,6 +322,43 @@ def main():
     keys.tap("delete")
     time.sleep(2.5)
     check("and then it is gone", "Bread card" not in items())
+    shot("vault-list")
+    keys.tap("tab")
+    keys.tap("tab")
+    keys.tap("enter")
+    time.sleep(1.5)
+    shot("vault-trash")
+    keys.tap("enter")
+    time.sleep(3)
+    check("and Enter in the trash brings it back", "Bread card" in items())
+    shot("vault-trash-empty")
+    keys.tap("esc")
+    time.sleep(1)
+    keys.type("bread card")
+    time.sleep(0.4)
+    keys.tap("d", CTRL)
+    time.sleep(1.5)
+    shot("vault-favourite")
+    check("Ctrl+D makes a favourite", [l["name"] for l in listed() if l["favourite"]] == ["Bread card"])
+    keys.tap("enter")
+    time.sleep(0.6)
+    keys.tap("delete")
+    keys.tap("delete")
+    time.sleep(2.5)
+    keys.tap("tab")
+    keys.tap("tab")
+    keys.tap("enter")
+    time.sleep(1.5)
+    keys.tap("delete")
+    time.sleep(0.4)
+    shot("vault-purge")
+    trash = lambda: [i["name"] for i in listed("trash")]
+    check("deleting for good takes a second press", trash() == ["Bread card"], trash())
+    keys.tap("delete")
+    time.sleep(2)
+    check("and empties the trash", trash() == [] and "Bread card" not in items(), trash())
+    keys.tap("esc")
+    time.sleep(0.6)
     keys.tap("esc")
     time.sleep(0.4)
     panel("")
