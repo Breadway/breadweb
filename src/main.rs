@@ -216,38 +216,6 @@ fn launch_addresses(
     addresses
 }
 
-#[cfg(test)]
-mod launch_tests {
-    use super::*;
-
-    #[test]
-    fn every_launch_address_is_kept_in_order() {
-        let addresses = launch_addresses(
-            [
-                "--password-store=basic",
-                "https://one.test",
-                "https://two.test",
-            ],
-            std::path::Path::new("/"),
-        );
-        assert_eq!(addresses, ["https://one.test", "https://two.test"]);
-    }
-
-    #[test]
-    fn a_local_path_round_trips_without_becoming_a_fragment() {
-        let root = std::env::temp_dir().join(format!("breadweb-path-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let file = root.join("-chapter #1?50%.html");
-        std::fs::File::create_new(&file).unwrap();
-        let addresses = launch_addresses([OsStr::new("--"), file.file_name().unwrap()], &root);
-        std::fs::remove_file(&file).unwrap();
-        std::fs::remove_dir(&root).unwrap();
-        let url = url::Url::parse(&addresses[0]).unwrap();
-        assert_eq!(url.to_file_path().unwrap(), file);
-        assert!(url.query().is_none() && url.fragment().is_none());
-    }
-}
-
 fn profile() -> anyhow::Result<PathBuf> {
     if let Some(folder) = std::env::var_os("BREADWEB_PROFILE") {
         return Ok(std::path::absolute(folder)?);
@@ -474,4 +442,36 @@ fn main() -> anyhow::Result<()> {
     }
     shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn every_launch_address_is_kept_in_order() {
+        let addresses = launch_addresses(
+            [
+                "--password-store=basic",
+                "https://one.test",
+                "https://two.test",
+            ],
+            std::path::Path::new("/"),
+        );
+        assert_eq!(addresses, ["https://one.test", "https://two.test"]);
+    }
+
+    #[test]
+    fn a_local_path_round_trips_without_becoming_a_fragment() {
+        let root = std::env::temp_dir().join(format!("breadweb-path-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("-chapter #1?50%.html");
+        std::fs::File::create_new(&file).unwrap();
+        let addresses = launch_addresses([OsStr::new("--"), file.file_name().unwrap()], &root);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        let url = url::Url::parse(&addresses[0]).unwrap();
+        assert_eq!(url.to_file_path().unwrap(), file);
+        assert!(url.query().is_none() && url.fragment().is_none());
+    }
 }
