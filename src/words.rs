@@ -18,6 +18,7 @@ pub enum Action {
     Address,
     Reload,
     ReloadHard,
+    Stop,
     OpenFile,
     Back,
     Forward,

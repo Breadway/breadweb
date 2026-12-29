@@ -1622,6 +1622,11 @@ impl Shell {
                     page.reload();
                 }
             }
+            Action::Stop => {
+                if let Some(page) = page.filter(|p| p.loading()) {
+                    page.stop();
+                }
+            }
             Action::ReloadHard => {
                 if let Some(page) = page {
                     page.reload_hard();
