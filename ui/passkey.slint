@@ -65,7 +65,7 @@ export component PasskeyPanel inherits Rectangle {
             HorizontalLayout {
                 spacing: Theme.space-base;
                 Rectangle { horizontal-stretch: 1; }
-                if Passkey.mode != "working": Button {
+                Button {
                     text: Passkey.mode == "error" ? "Close" : "Cancel";
                     clicked => { Passkey.cancelled(); }
                 }

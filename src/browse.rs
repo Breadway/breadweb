@@ -3,12 +3,13 @@
 use std::{
     fs,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
+
+use crate::store::{load_json, save_json};
 
 fn now() -> u64 {
     SystemTime::now()
@@ -17,20 +18,66 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-fn save_json<T: Serialize>(file: &Path, value: &T) -> std::io::Result<()> {
-    let new = file.with_extension("new");
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&new)?;
-    out.write_all(&serde_json::to_vec(value).unwrap_or_default())?;
-    fs::rename(new, file)
-}
-
 fn usable(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
+}
+
+#[cfg(not(test))]
+enum HistorySave {
+    Write(PathBuf, Vec<Visit>),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+#[cfg(not(test))]
+fn history_saver() -> &'static std::sync::mpsc::Sender<HistorySave> {
+    use std::sync::{OnceLock, mpsc};
+    static SAVER: OnceLock<mpsc::Sender<HistorySave>> = OnceLock::new();
+    SAVER.get_or_init(|| {
+        let (send, receive) = mpsc::channel::<HistorySave>();
+        std::thread::spawn(move || {
+            while let Ok(message) = receive.recv() {
+                match message {
+                    HistorySave::Write(file, visits) => {
+                        if let Err(error) = save_json(&file, &visits) {
+                            eprintln!("breadweb: could not save history: {error}");
+                        }
+                    }
+                    HistorySave::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        send
+    })
+}
+
+fn write_history(file: &Path, visits: &[Visit]) {
+    #[cfg(test)]
+    {
+        if let Err(error) = save_json(file, &visits.to_vec()) {
+            eprintln!("breadweb: could not save history: {error}");
+        }
+    }
+    #[cfg(not(test))]
+    {
+        if let Err(error) =
+            history_saver().send(HistorySave::Write(file.to_path_buf(), visits.to_vec()))
+        {
+            eprintln!("breadweb: could not save history: {error}");
+        }
+    }
+}
+
+/// Wait for history already queued to be written, such as on exit.
+pub fn flush_history() {
+    #[cfg(not(test))]
+    {
+        let (done, wait) = std::sync::mpsc::channel();
+        if history_saver().send(HistorySave::Flush(done)).is_ok() {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,10 +99,7 @@ impl History {
 
     pub fn load(profile: &Path) -> Self {
         let file = profile.join("history.json");
-        let visits = fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Vec<Visit>>(&text).ok())
-            .unwrap_or_default();
+        let visits = load_json(&file).unwrap_or_default();
         Self { file, visits }
     }
 
@@ -87,9 +131,7 @@ impl History {
         self.visits.retain(|v| v.url != url);
         self.visits.insert(0, fresh);
         self.visits.truncate(Self::MOST);
-        if let Err(error) = save_json(&self.file, &self.visits) {
-            eprintln!("breadweb: could not save history: {error}");
-        }
+        write_history(&self.file, &self.visits);
     }
 
     /// Update the title of the newest entry if it is still the same page.
@@ -102,9 +144,7 @@ impl History {
                 return;
             }
             visit.title = title.to_owned();
-            if let Err(error) = save_json(&self.file, &self.visits) {
-                eprintln!("breadweb: could not save history: {error}");
-            }
+            write_history(&self.file, &self.visits);
         }
     }
 
@@ -127,18 +167,14 @@ impl History {
     pub fn remove(&mut self, url: &str) {
         let before = self.visits.len();
         self.visits.retain(|v| v.url != url);
-        if self.visits.len() != before
-            && let Err(error) = save_json(&self.file, &self.visits)
-        {
-            eprintln!("breadweb: could not save history: {error}");
+        if self.visits.len() != before {
+            write_history(&self.file, &self.visits);
         }
     }
 
     pub fn clear(&mut self) {
         self.visits.clear();
-        if let Err(error) = save_json(&self.file, &self.visits) {
-            eprintln!("breadweb: could not save history: {error}");
-        }
+        write_history(&self.file, &self.visits);
     }
 }
 
@@ -159,10 +195,7 @@ pub struct Bookmarks {
 impl Bookmarks {
     pub fn load(profile: &Path) -> Self {
         let file = profile.join("bookmarks.json");
-        let items = fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Vec<Bookmark>>(&text).ok())
-            .unwrap_or_default();
+        let items = load_json(&file).unwrap_or_default();
         Self { file, items }
     }
 
@@ -301,7 +334,6 @@ impl Bookmarks {
             let mut file = match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o600)
                 .open(&path)
             {
                 Ok(file) => file,

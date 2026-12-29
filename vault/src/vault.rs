@@ -525,11 +525,10 @@ impl Vault {
             base_url: server(address)?,
             ..Config::default()
         };
-        // rbw reads it from the file.
+        // rbw reads the server and email from this file. Keep the old account
+        // working if the new login is refused, and only switch on success.
+        let previous = Config::load().ok();
         config.save()?;
-        self.lock();
-        self.db = None;
-        self.config = config;
 
         let password = locked(password)?;
         let kind = code
@@ -552,9 +551,15 @@ impl Vault {
                 let (kind, from) = usable.context(
                     "this account needs a second step that is not supported, such as a passkey",
                 )?;
+                self.config = config;
                 return Ok(LoggedIn::Code(kind as u32, from));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if let Some(old) = previous {
+                    let _ = old.save();
+                }
+                return Err(error.into());
+            }
         };
         let mut db = Db {
             access_token: Some(access),
@@ -566,8 +571,16 @@ impl Vault {
             protected_key: Some(key),
             ..Db::default()
         };
-        fetch(&mut db).await?;
-        db.save(&self.config.server_name(), &email)?;
+        if let Err(error) = fetch(&mut db).await {
+            if let Some(old) = previous {
+                let _ = old.save();
+            }
+            return Err(error);
+        }
+        db.save(&config.server_name(), &email)?;
+        self.lock();
+        self.db = None;
+        self.config = config;
         self.open = Some(unlock_with(&db, &email, &password)?);
         self.db = Some(db);
         self.raw_passkeys = None;

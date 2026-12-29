@@ -19,6 +19,7 @@ mod settings;
 mod shell;
 mod sponsor;
 mod state;
+mod store;
 mod suggest;
 mod theme;
 mod vault;
