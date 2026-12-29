@@ -480,6 +480,12 @@ impl Page {
         }
     }
 
+    pub fn reload_hard(&self) {
+        if let Some(browser) = self.browser() {
+            browser.reload_ignore_cache();
+        }
+    }
+
     pub fn back(&self) {
         if let Some(browser) = self.browser() {
             browser.go_back();

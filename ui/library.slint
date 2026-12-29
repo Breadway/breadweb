@@ -40,6 +40,7 @@ export global Library {
     callback mode-changed(mode: string);
     callback edited(text: string);
     callback chosen(index: int);
+    callback chosen-new(index: int, background: bool);
     callback removed(index: int);
     callback undo();
     callback cleared();
@@ -224,6 +225,8 @@ export component LibraryPanel inherits Rectangle {
                                         entry.menu-x = clamp(self.mouse-x, 0px, entry.width - 140px);
                                         entry.menu-y = self.mouse-y;
                                         actions.show();
+                                    } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.middle) {
+                                        Library.chosen-new(i, false);
                                     }
                                 }
                             }
@@ -283,9 +286,11 @@ export component LibraryPanel inherits Rectangle {
                 HorizontalLayout {
                     spacing: Theme.space-wider;
                     Words { text: "Enter opens"; color: Theme.mute; font-size: Theme.text-note; }
+                    if Library.mode == "history" || Library.mode == "bookmarks": Words { text: "Ctrl+Enter opens a new tab"; color: Theme.mute; font-size: Theme.text-note; }
                     Words { text: "Shift+Delete removes"; color: Theme.mute; font-size: Theme.text-note; }
                     Words { text: "Esc closes"; color: Theme.mute; font-size: Theme.text-note; }
                     Rectangle { horizontal-stretch: 1; }
+                    if Library.mode == "history" || Library.mode == "bookmarks": Button { text: "Open in new tab"; clicked => { Library.chosen-new(Library.hit, false); } }
                     if (Library.mode == "history" || Library.mode == "bookmarks") && Library.total > 0: Words {
                         text: Library.search != "" ? "Empty search to clear all" : "";
                         color: Theme.mute;
