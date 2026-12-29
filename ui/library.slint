@@ -25,6 +25,7 @@ export global Library {
     in-out property <string> mode: "history";
     in-out property <string> search;
     in-out property <int> hit;
+    in-out property <int> total;
     in property <[BrowserItem]> items;
     in-out property <[string]> sections: ["General", "Search", "Privacy", "Your data"];
     in-out property <int> section;
@@ -285,8 +286,16 @@ export component LibraryPanel inherits Rectangle {
                     Words { text: "Shift+Delete removes"; color: Theme.mute; font-size: Theme.text-note; }
                     Words { text: "Esc closes"; color: Theme.mute; font-size: Theme.text-note; }
                     Rectangle { horizontal-stretch: 1; }
-                    if Library.mode == "history": Button { text: "Clear history"; clicked => { Library.cleared(); } }
-                    if Library.mode == "bookmarks": Button { text: "Clear bookmarks"; clicked => { Library.cleared(); } }
+                    if (Library.mode == "history" || Library.mode == "bookmarks") && Library.total > 0: Words {
+                        text: Library.search != "" ? "Empty search to clear all" : "";
+                        color: Theme.mute;
+                        font-size: Theme.text-note;
+                    }
+                    if (Library.mode == "history" || Library.mode == "bookmarks") && Library.search == "" && Library.total > 0: Button {
+                        text: (Library.armed == "clear-library" ? "Confirm: clear " : "Clear all ") + Library.total + (Library.mode == "history" ? " visits" : " bookmarks");
+                        alarm: Library.armed == "clear-library";
+                        clicked => { Library.cleared(); }
+                    }
                     if Library.mode == "downloads": Button { text: "Clear downloads"; clicked => { Library.cleared(); } }
                     Button { text: "Close"; clicked => { Library.closed(); } }
                 }

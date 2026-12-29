@@ -309,6 +309,9 @@ impl Shell {
             let shell = Rc::downgrade(self);
             lib.on_edited(move |_| {
                 if let Some(shell) = shell.upgrade() {
+                    if let Some(window) = shell.window.upgrade() {
+                        window.global::<Library>().set_armed("".into());
+                    }
                     shell.refresh_library();
                 }
             });
@@ -1713,7 +1716,9 @@ impl Shell {
         self.passkeys.cancel_active();
         if let Some(window) = self.window.upgrade() {
             self.passwords.close();
-            window.global::<Library>().set_open(false);
+            let library = window.global::<Library>();
+            library.set_open(false);
+            library.set_armed("".into());
             window.global::<Keyboard>().set_on_button(false);
             window.set_ask_open(false);
             window.set_editor_open(false);
@@ -1967,6 +1972,7 @@ impl Shell {
             let hit = ui.get_hit();
             if is(Key::DownArrow) || is(Key::UpArrow) {
                 let step = if is(Key::UpArrow) { -1 } else { 1 };
+                ui.set_armed("".into());
                 ui.set_hit((hit + step).rem_euclid(count.max(1)));
             } else if is(Key::RightArrow) {
                 self.show_section(ui.get_section() + 1);
@@ -2014,7 +2020,9 @@ impl Shell {
 
     fn close_library(&self) {
         if let Some(window) = self.window.upgrade() {
-            window.global::<Library>().set_open(false);
+            let ui = window.global::<Library>();
+            ui.set_open(false);
+            ui.set_armed("".into());
             window.invoke_focus_page();
         }
     }
@@ -2023,6 +2031,7 @@ impl Shell {
         if let Some(window) = self.window.upgrade() {
             let ui = window.global::<Library>();
             ui.set_mode(mode.into());
+            ui.set_armed("".into());
             ui.set_search("".into());
             ui.set_status("".into());
             ui.set_hit(0);
@@ -2085,6 +2094,15 @@ impl Shell {
             }
         }
         let count = choices.len();
+        let total = match mode.as_str() {
+            "bookmarks" => self.bookmarks.borrow().items().len(),
+            "history" => self.history.borrow().len(),
+            _ => 0,
+        };
+        if ui.get_total() != total as i32 {
+            ui.set_armed("".into());
+        }
+        ui.set_total(total as i32);
         *self.library_choices.borrow_mut() = choices;
         self.library_rows.set_vec(rows);
         let hit = if count == 0 {
@@ -2121,6 +2139,7 @@ impl Shell {
             return;
         };
         let ui = window.global::<Library>();
+        ui.set_armed("".into());
         let mode = ui.get_mode();
         let choice = self.library_choices.borrow().get(i).cloned();
         let removed = match choice {
@@ -2185,13 +2204,20 @@ impl Shell {
         ui.set_can_undo(false);
         ui.set_status("".into());
         let mode = ui.get_mode();
+        if matches!(mode.as_str(), "history" | "bookmarks") {
+            if !ui.get_search().is_empty() || ui.get_total() == 0 {
+                return;
+            }
+            if ui.get_armed() != "clear-library" {
+                ui.set_armed("clear-library".into());
+                return;
+            }
+            ui.set_armed("".into());
+        }
         if mode == "history" {
             self.history.borrow_mut().clear();
         } else if mode == "bookmarks" {
-            let mut books = self.bookmarks.borrow_mut();
-            for item in books.items().to_vec() {
-                books.remove(&item.url);
-            }
+            self.bookmarks.borrow_mut().clear();
         } else if mode == "downloads" {
             self.downloads.borrow_mut().clear();
             let count = self.saves.borrow().len();
@@ -2532,9 +2558,8 @@ impl Shell {
     }
 
     fn export_bookmarks(&self) {
-        let path = saves::folder().join("breadweb-bookmarks.html");
-        let message = match std::fs::write(&path, self.bookmarks.borrow().export_html()) {
-            Ok(()) => format!("Saved {}", path.display()),
+        let message = match self.bookmarks.borrow().export_to(&saves::folder()) {
+            Ok(path) => format!("Saved {}", path.display()),
             Err(error) => format!("Could not save bookmarks: {error}"),
         };
         if let Some(window) = self.window.upgrade() {
@@ -2556,6 +2581,7 @@ impl Shell {
                     }
                     Err(error) => format!("It could not be read: {error}"),
                 };
+                shell.update_bookmarked();
                 if let Some(window) = shell.window.upgrade() {
                     window.global::<Library>().set_status(message.into());
                 }
