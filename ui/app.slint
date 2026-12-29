@@ -369,6 +369,7 @@ export component MainWindow inherits Window {
     in property <int> active-row: -1;
     in property <int> pinned-count;
     in property <int> active-space;
+    in property <string> zoom-label;
     // True if it was a shortcut.
     callback shortcut(text: string, modifiers: KeyboardModifiers) -> bool;
     callback go-back();
@@ -450,6 +451,7 @@ export component MainWindow inherits Window {
     in property <bool> editor-open;
     in property <bool> editor-new;
     in property <bool> editor-can-delete;
+    in property <bool> editor-private;
     in-out property <string> editor-name;
     in-out property <string> editor-icon;
     in-out property <bool> editor-own-logins;
@@ -721,12 +723,22 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         padding: 6px;
                         spacing: Theme.space-tight;
-                        find := Field {
+                        FocusScope {
                             horizontal-stretch: 1;
-                            hint: "Find in page";
-                            text <=> root.find-text;
-                            edited(text) => { root.find-edited(text); }
-                            accepted => { root.find-next(true); }
+                            capture-key-pressed(event) => {
+                                if (event.text == Key.Return && event.modifiers.shift) {
+                                    root.find-next(false);
+                                    return accept;
+                                }
+                                reject
+                            }
+                            find := Field {
+                                width: parent.width;
+                                hint: "Find in page";
+                                text <=> root.find-text;
+                                edited(text) => { root.find-edited(text); }
+                                accepted => { root.find-next(true); }
+                            }
                         }
                         Words {
                             text: root.find-text == "" ? "" : root.find-count == 0 ? "None" : root.find-which + " of " + root.find-count;
@@ -896,6 +908,11 @@ export component MainWindow inherits Window {
                                 mouse-cursor: MouseCursor.pointer;
                                 clicked => { root.edit-address(); }
                             }
+                        }
+                        if root.zoom-label != "": Words {
+                            text: root.zoom-label;
+                            color: Theme.accent;
+                            font-size: Theme.text-note;
                         }
                         IconButton {
                             icon: Library.current-bookmarked ? "star" : "bookmark";
@@ -1241,7 +1258,8 @@ export component MainWindow inherits Window {
                             spacing: 2px;
                             Words { text: "Own logins"; }
                             Words {
-                                text: "Sites do not know you from other spaces. Changing this reloads its tabs.";
+                                text: root.editor-private ? "Private space logins are always isolated and temporary."
+                                    : "Sites do not know you from other spaces. Changing this reloads its tabs.";
                                 color: Theme.mute;
                                 font-size: Theme.text-note;
                                 wrap: word-wrap;
@@ -1249,7 +1267,8 @@ export component MainWindow inherits Window {
                         }
                         VerticalLayout {
                             alignment: center;
-                            Switch { label: "Own logins"; on <=> root.editor-own-logins; }
+                            if !root.editor-private: Switch { label: "Own logins"; on <=> root.editor-own-logins; }
+                            if root.editor-private: Words { text: "On"; color: Theme.accent; }
                         }
                     }
                     HorizontalLayout {
