@@ -108,4 +108,23 @@ mod tests {
         );
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn a_failed_save_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("breadweb-store-error-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        let file = locked.join("data.json");
+        assert!(save_json(&file, &vec!["lost".to_string()]).is_err());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        save_json(&file, &vec!["kept".to_string()]).unwrap();
+        assert_eq!(
+            load_json::<Vec<String>>(&file),
+            Some(vec!["kept".to_string()])
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
