@@ -236,8 +236,8 @@ impl Bookmarks {
     }
 
     /// Add bookmarks from a Netscape bookmark file, as other browsers export.
-    pub fn import_html(&mut self, html: &str) -> usize {
-        let mut added = 0;
+    pub fn import_html(&mut self, html: &str) -> ImportSummary {
+        let mut summary = ImportSummary::default();
         let mut rest = html;
         while let Some(start) = find_fold(rest, "<a") {
             let after_name = &rest[start + 2..];
@@ -249,7 +249,7 @@ impl Bookmarks {
                 rest = &rest[start + 2..];
                 continue;
             }
-            let Some(end) = after_name.find('>') else {
+            let Some(end) = tag_end(after_name) else {
                 break;
             };
             let attrs = &after_name[..end];
@@ -260,10 +260,12 @@ impl Bookmarks {
             };
             rest = next;
             let Some(url) = attribute(attrs, "href") else {
+                summary.skipped += 1;
                 continue;
             };
             let url = unescape_html(url.trim());
             if !usable(&url) {
+                summary.skipped += 1;
                 continue;
             }
             if !self.contains(&url) {
@@ -273,13 +275,15 @@ impl Bookmarks {
                     title: if title.is_empty() { url } else { title },
                     time: now(),
                 });
-                added += 1;
+                summary.added += 1;
+            } else {
+                summary.duplicates += 1;
             }
         }
-        if added > 0 {
+        if summary.added > 0 {
             self.save();
         }
-        added
+        summary
     }
 
     /// Netscape bookmark file, as other browsers import and export.
@@ -322,6 +326,28 @@ impl Bookmarks {
             return Ok(path);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub added: usize,
+    pub duplicates: usize,
+    pub skipped: usize,
+}
+
+/// The end of an opening tag, ignoring `>` inside quoted attribute values.
+fn tag_end(text: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (at, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Some(at),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn find_fold(haystack: &str, needle: &str) -> Option<usize> {
@@ -464,13 +490,34 @@ mod tests {
         assert!(!b.toggle("https://a.test/?x=1&y=2", "A"));
         assert!(!Bookmarks::load(&dir).contains("https://a.test/?x=1&y=2"));
         let html = "<DL><p>\n<DT><A HREF=\"https://c.test/?a=1&amp;b=2\">C &amp; D</A>\n                    <DT><A HREF=\"https://a.test/\">A</A>\n";
-        assert_eq!(b.import_html(html), 2);
-        assert_eq!(b.import_html(html), 0);
+        assert_eq!(
+            b.import_html(html),
+            ImportSummary {
+                added: 2,
+                duplicates: 0,
+                skipped: 0
+            }
+        );
+        assert_eq!(
+            b.import_html(html),
+            ImportSummary {
+                added: 0,
+                duplicates: 2,
+                skipped: 0
+            }
+        );
         assert!(b.contains("https://c.test/?a=1&b=2"));
         let found = b.search("c.test", 5);
         assert_eq!(found[0].title, "C & D");
-        let mixed = "<dt><a href='https://one.test/' title=x>One</a><A HREF=https://two.test/>Two</A><a href=\"https://one.test/\">Again</a>";
-        assert_eq!(b.import_html(mixed), 2);
+        let mixed = "<dt><a href='https://one.test/' title=\"1 > 0\">One</a><A HREF=https://two.test/>Two</A><a href=\"https://one.test/\">Again</a><a name=nope>no link</a>";
+        assert_eq!(
+            b.import_html(mixed),
+            ImportSummary {
+                added: 2,
+                duplicates: 1,
+                skipped: 1
+            }
+        );
         assert!(b.contains("https://one.test/"));
         assert!(b.contains("https://two.test/"));
         fs::remove_dir_all(dir).unwrap();

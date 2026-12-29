@@ -44,6 +44,12 @@ enum LibraryChoice {
     Path(PathBuf),
 }
 
+struct PendingLogins {
+    name: String,
+    icon: String,
+    own_logins: bool,
+}
+
 /// What a tab's right-click menu can do.
 #[derive(Clone)]
 enum TabAction {
@@ -72,6 +78,7 @@ pub struct Shell {
     closed: RefCell<Vec<(Id, String)>>,
     unload_queue: RefCell<VecDeque<Id>>,
     unload_waiting: Cell<Option<Id>>,
+    pending_logins: RefCell<Option<PendingLogins>>,
     choices: RefCell<Vec<Choice>>,
     choice: Cell<usize>,
     /// What is typed is for a new tab, not the one that is shown.
@@ -179,6 +186,7 @@ impl Shell {
             closed: RefCell::default(),
             unload_queue: RefCell::default(),
             unload_waiting: Cell::default(),
+            pending_logins: RefCell::default(),
             choices: RefCell::default(),
             choice: Cell::default(),
             for_new_tab: Cell::default(),
@@ -734,7 +742,13 @@ impl Shell {
             Event::Stayed => {
                 if self.unload_waiting.get() == Some(id) {
                     self.unload_waiting.set(None);
-                    self.next_unload();
+                    if self.pending_logins.borrow().is_some() {
+                        self.pending_logins.take();
+                        self.unload_queue.borrow_mut().clear();
+                        self.show();
+                    } else {
+                        self.next_unload();
+                    }
                 }
             }
             Event::Notice(text) => self.say(&text),
@@ -742,7 +756,10 @@ impl Shell {
                 if self.unload_waiting.get() == Some(id) {
                     self.unload_waiting.set(None);
                     self.close_page(id);
-                    self.show();
+                    let waiting_to_apply = self.pending_logins.borrow().is_some();
+                    if !waiting_to_apply {
+                        self.show();
+                    }
                     self.next_unload();
                     return;
                 }
@@ -965,7 +982,12 @@ impl Shell {
     fn next_unload(self: &Rc<Self>) {
         loop {
             let Some(id) = self.unload_queue.borrow_mut().pop_front() else {
-                self.refresh();
+                if let Some(pending) = self.pending_logins.take() {
+                    self.apply_space_edit(&pending.name, &pending.icon, pending.own_logins);
+                    self.show();
+                } else {
+                    self.refresh();
+                }
                 return;
             };
             if !self.pages.borrow().contains_key(&id) || self.state.borrow().tab(id).is_none() {
@@ -2137,7 +2159,8 @@ impl Shell {
         let mut rows = Vec::new();
         let mut choices = Vec::new();
         if mode == "history" {
-            for visit in self.history.borrow().search(&search, 200) {
+            let limit = self.history.borrow().len().max(1);
+            for visit in self.history.borrow().search(&search, limit) {
                 rows.push(BrowserItem {
                     title: name(&visit.title, &visit.url).into(),
                     url: words::short(&visit.url).into(),
@@ -2148,7 +2171,8 @@ impl Shell {
                 choices.push(LibraryChoice::Open(visit.url));
             }
         } else if mode == "bookmarks" {
-            for bookmark in self.bookmarks.borrow().search(&search, 400) {
+            let limit = self.bookmarks.borrow().items().len().max(1);
+            for bookmark in self.bookmarks.borrow().search(&search, limit) {
                 rows.push(BrowserItem {
                     title: name(&bookmark.title, &bookmark.url).into(),
                     url: words::short(&bookmark.url).into(),
@@ -2187,20 +2211,12 @@ impl Shell {
             ui.set_armed("".into());
         }
         ui.set_total(total as i32);
-        let capped = match mode.as_str() {
-            "history" => total > 200,
-            "bookmarks" => total > 400,
-            _ => false,
-        };
         ui.set_list_note(
-            if capped {
-                if search.trim().is_empty() {
-                    format!("Showing first {count} of {total}")
-                } else {
-                    format!("Showing first {count} matches")
-                }
-            } else {
-                String::new()
+            match mode.as_str() {
+                "history" | "bookmarks" if search.trim().is_empty() => format!("{total} saved"),
+                "history" | "bookmarks" => format!("{total} saved, {count} match"),
+                "downloads" => format!("{count} downloads"),
+                _ => String::new(),
             }
             .into(),
         );
@@ -2654,8 +2670,15 @@ impl Shell {
             |shell, path| {
                 let message = match std::fs::read_to_string(&path) {
                     Ok(text) => {
-                        let count = shell.bookmarks.borrow_mut().import_html(&text);
-                        format!("Imported {count} bookmarks")
+                        let done = shell.bookmarks.borrow_mut().import_html(&text);
+                        let mut message = format!("Imported {} bookmarks", done.added);
+                        if done.duplicates > 0 {
+                            message.push_str(&format!(", {} duplicates", done.duplicates));
+                        }
+                        if done.skipped > 0 {
+                            message.push_str(&format!(", {} skipped", done.skipped));
+                        }
+                        message
                     }
                     Err(error) => format!("It could not be read: {error}"),
                 };
@@ -2758,24 +2781,50 @@ impl Shell {
         };
         let icon = window.get_editor_icon();
         let own = window.get_editor_own_logins();
-        {
-            let mut state = self.state.borrow_mut();
-            match self.editing.get().and_then(|id| state.find_space(id)) {
-                Some(space) => {
-                    space.name = name.into();
-                    space.icon = icon.into();
-                    if !space.private {
-                        // Loaded tabs keep their current session and unsaved work.
-                        space.own_logins = own;
-                    }
-                }
-                None => {
-                    state.add_space(name, &icon, own);
-                }
+        let loaded: Vec<Id> = if let Some(id) = self.editing.get() {
+            let state = self.state.borrow();
+            let pages = self.pages.borrow();
+            match state.spaces.iter().find(|space| space.id == id) {
+                Some(space) if !space.private && space.own_logins != own => space
+                    .tabs
+                    .iter()
+                    .filter(|tab| pages.contains_key(&tab.id))
+                    .map(|tab| tab.id)
+                    .collect(),
+                _ => Vec::new(),
             }
+        } else {
+            Vec::new()
+        };
+        if !loaded.is_empty() {
+            self.pending_logins.replace(Some(PendingLogins {
+                name: name.to_owned(),
+                icon: icon.to_string(),
+                own_logins: own,
+            }));
+            self.close_panels();
+            self.ask_unload(loaded);
+            return;
         }
+        self.apply_space_edit(name, &icon, own);
         self.close_panels();
         self.show();
+    }
+
+    fn apply_space_edit(&self, name: &str, icon: &str, own: bool) {
+        let mut state = self.state.borrow_mut();
+        match self.editing.get().and_then(|id| state.find_space(id)) {
+            Some(space) => {
+                space.name = name.into();
+                space.icon = icon.into();
+                if !space.private {
+                    space.own_logins = own;
+                }
+            }
+            None => {
+                state.add_space(name, icon, own);
+            }
+        }
     }
 
     fn delete_space(self: &Rc<Self>) {

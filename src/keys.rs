@@ -105,6 +105,18 @@ pub fn pressed(text: &str) -> Option<Pressed> {
 }
 
 fn native_for_code(code: i32, c: char) -> i32 {
+    let modifier = match c {
+        c if c == char::from(Key::Shift) => 50,
+        c if c == char::from(Key::ShiftR) => 62,
+        c if c == char::from(Key::Control) => 37,
+        c if c == char::from(Key::ControlR) => 105,
+        c if c == char::from(Key::Alt) => 64,
+        c if c == char::from(Key::AltGr) => 108,
+        _ => 0,
+    };
+    if modifier != 0 {
+        return modifier;
+    }
     match code {
         0x08 => 22,
         0x09 => 23,
@@ -121,7 +133,7 @@ fn native_for_code(code: i32, c: char) -> i32 {
         0x28 => 116,
         0x2d => 118,
         0x2e => 119,
-        0x70..=0x7a => {
+        0x70..=0x7b => {
             let f = code - 0x70;
             let evdev = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88];
             evdev.get(f as usize).copied().unwrap_or(0) + 8
