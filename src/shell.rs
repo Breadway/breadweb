@@ -17,8 +17,8 @@ use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 use crate::{
     BrowserItem, Hit, Icons, Keyboard, Library, MainWindow, MenuItem, SaveItem, SettingItem,
     SpaceItem, TabItem, Theme,
-    browse::{Bookmarks, History},
-    downloads::Downloads,
+    browse::{Bookmark, Bookmarks, History, Visit},
+    downloads::{Download, Downloads},
     gpu::Gpu,
     history::Searches,
     passkey::PasskeyFlow,
@@ -50,6 +50,12 @@ struct PendingLogins {
     own_logins: bool,
 }
 
+enum RemovedEntry {
+    Bookmark(usize, Bookmark),
+    Visit(usize, Visit),
+    Download(usize, Download),
+}
+
 /// What a tab's right-click menu can do.
 #[derive(Clone)]
 enum TabAction {
@@ -63,6 +69,12 @@ enum TabAction {
     AdsHere,
     Close,
     CloseOthers,
+}
+
+struct ClosingTabs {
+    keep: Id,
+    waiting: Option<Id>,
+    remaining: VecDeque<Id>,
 }
 
 pub struct Shell {
@@ -79,6 +91,7 @@ pub struct Shell {
     unload_queue: RefCell<VecDeque<Id>>,
     unload_waiting: Cell<Option<Id>>,
     pending_logins: RefCell<Option<PendingLogins>>,
+    closing_tabs: RefCell<Option<ClosingTabs>>,
     choices: RefCell<Vec<Choice>>,
     choice: Cell<usize>,
     /// What is typed is for a new tab, not the one that is shown.
@@ -117,6 +130,7 @@ pub struct Shell {
     library_rows: Rc<VecModel<BrowserItem>>,
     setting_rows: Rc<VecModel<SettingItem>>,
     library_choices: RefCell<Vec<LibraryChoice>>,
+    library_undo: RefCell<Option<RemovedEntry>>,
     /// Search suggestions from Google for the text in the address field.
     suggestions: RefCell<Vec<String>>,
     suggest_text: RefCell<String>,
@@ -191,6 +205,7 @@ impl Shell {
             choice: Cell::default(),
             for_new_tab: Cell::default(),
             editing: Cell::default(),
+            closing_tabs: RefCell::default(),
             saving: Timer::default(),
             pinned: Rc::default(),
             tabs: Rc::default(),
@@ -214,6 +229,7 @@ impl Shell {
             library_rows: Rc::default(),
             setting_rows: Rc::default(),
             library_choices: RefCell::default(),
+            library_undo: RefCell::default(),
             suggestions: RefCell::default(),
             suggest_text: RefCell::default(),
             suggest_turn: Cell::default(),
@@ -343,6 +359,14 @@ impl Shell {
             lib.on_cleared(move || {
                 if let Some(shell) = shell.upgrade() {
                     shell.library_cleared();
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_undo(move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.undo_library_removal();
                 }
             });
         }
@@ -749,6 +773,8 @@ impl Shell {
                     } else {
                         self.next_unload();
                     }
+                } else {
+                    self.advance_bulk_close(id);
                 }
             }
             Event::Notice(text) => self.say(&text),
@@ -763,7 +789,9 @@ impl Shell {
                     self.next_unload();
                     return;
                 }
-                return self.close_tab(id);
+                self.close_tab(id);
+                self.advance_bulk_close(id);
+                return;
             }
         }
         self.refresh();
@@ -1117,7 +1145,10 @@ impl Shell {
             }
             TabAction::Close => self.leave_tab(id),
             TabAction::CloseOthers => {
-                let others: Vec<Id> = {
+                if self.closing_tabs.borrow().is_some() {
+                    return;
+                }
+                let remaining = {
                     let state = self.state.borrow();
                     state
                         .space()
@@ -1128,10 +1159,12 @@ impl Shell {
                         .map(|t| t.id)
                         .collect()
                 };
-                for other in others {
-                    self.close_tab(other);
-                }
-                self.show_tab(id);
+                self.closing_tabs.replace(Some(ClosingTabs {
+                    keep: id,
+                    waiting: None,
+                    remaining,
+                }));
+                self.close_next_tab();
             }
         }
     }
@@ -1348,9 +1381,67 @@ impl Shell {
 
     /// Close a tab, if its page lets it.
     fn leave_tab(self: &Rc<Self>, id: Id) {
+        if self
+            .closing_tabs
+            .borrow()
+            .as_ref()
+            .and_then(|batch| batch.waiting)
+            == Some(id)
+        {
+            return;
+        }
         let page = self.pages.borrow().get(&id).cloned();
         if !page.is_some_and(|p| p.leave()) {
             self.close_tab(id);
+        }
+    }
+
+    fn close_next_tab(self: &Rc<Self>) {
+        loop {
+            let Some(mut batch) = self.closing_tabs.take() else {
+                return;
+            };
+            let Some(id) = batch.remaining.pop_front() else {
+                if self.state.borrow().tab(batch.keep).is_some() {
+                    self.show_tab(batch.keep);
+                }
+                return;
+            };
+            if self.state.borrow().tab(id).is_none() {
+                self.closing_tabs.replace(Some(batch));
+                continue;
+            }
+            let page = self.pages.borrow().get(&id).cloned();
+            batch.waiting = Some(id);
+            self.closing_tabs.replace(Some(batch));
+            if let Some(page) = page {
+                // Chromium only asks a visible page about unsaved work.
+                if self.shown.get() != Some(id) {
+                    self.show_tab(id);
+                }
+                if page.leaving() || page.leave() {
+                    return;
+                }
+            }
+            self.close_tab(id);
+        }
+    }
+
+    fn advance_bulk_close(self: &Rc<Self>, id: Id) {
+        if self
+            .closing_tabs
+            .borrow()
+            .as_ref()
+            .and_then(|batch| batch.waiting)
+            == Some(id)
+        {
+            // Let Chromium unwind the current browser's close callback first.
+            let weak = Rc::downgrade(self);
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(shell) = weak.upgrade() {
+                    shell.close_next_tab();
+                }
+            });
         }
     }
 
@@ -2102,12 +2193,11 @@ impl Shell {
             ui.set_hit(((hit + step) % count) as i32);
             return true;
         }
-        if is(Key::Delete) {
+        if is(Key::Delete) && shift && !control {
             let hit = ui.get_hit().max(0) as usize;
             self.library_removed(hit);
             return true;
         }
-        let _ = (shift, control);
         false
     }
 
@@ -2196,7 +2286,7 @@ impl Shell {
                     url: item.path.clone().into(),
                     note: item.note().into(),
                     icon: "download".into(),
-                    marked: item.done,
+                    marked: false,
                 });
                 choices.push(LibraryChoice::Path(PathBuf::from(&item.path)));
             }
@@ -2257,26 +2347,64 @@ impl Shell {
         };
         let ui = window.global::<Library>();
         ui.set_armed("".into());
-        let mode = ui.get_mode().to_string();
+        let mode = ui.get_mode();
         let choice = self.library_choices.borrow().get(i).cloned();
-        match choice {
-            Some(LibraryChoice::Open(url)) => {
-                if mode == "bookmarks" {
-                    self.bookmarks.borrow_mut().remove(&url);
-                    self.update_bookmarked();
-                } else if mode == "history" {
-                    self.history.borrow_mut().remove(&url);
-                }
-            }
+        let removed = match choice {
+            Some(LibraryChoice::Open(url)) if mode == "bookmarks" => self
+                .bookmarks
+                .borrow_mut()
+                .remove(&url)
+                .map(|(at, bookmark)| RemovedEntry::Bookmark(at, bookmark)),
+            Some(LibraryChoice::Open(url)) if mode == "history" => self
+                .history
+                .borrow_mut()
+                .remove(&url)
+                .map(|(at, visit)| RemovedEntry::Visit(at, visit)),
             Some(LibraryChoice::Path(path)) if mode == "downloads" => {
-                self.downloads.borrow_mut().remove(&path.to_string_lossy());
-                let active = self.saves.borrow().iter().position(|s| s.path == path);
-                if let Some(at) = active {
-                    self.dismiss_save(at);
+                let active = self
+                    .saves
+                    .borrow()
+                    .iter()
+                    .any(|save| save.path == path && save.how == How::Running);
+                if active {
+                    ui.set_status("Cancel the active download before removing its record".into());
+                    return;
                 }
+                self.downloads
+                    .borrow_mut()
+                    .remove(&path.to_string_lossy())
+                    .map(|(at, download)| RemovedEntry::Download(at, download))
             }
-            Some(LibraryChoice::Path(_)) | None => {}
+            _ => None,
+        };
+        if let Some(removed) = removed {
+            self.library_undo.replace(Some(removed));
+            ui.set_can_undo(true);
+            ui.set_status("Item removed".into());
         }
+        if let Some(error) = self.bookmarks.borrow_mut().take_error() {
+            self.say(&error);
+        }
+        self.update_bookmarked();
+        self.refresh_library();
+    }
+
+    fn undo_library_removal(&self) {
+        match self.library_undo.take() {
+            Some(RemovedEntry::Bookmark(at, item)) => self.bookmarks.borrow_mut().restore(at, item),
+            Some(RemovedEntry::Visit(at, item)) => self.history.borrow_mut().restore(at, item),
+            Some(RemovedEntry::Download(at, item)) => self.downloads.borrow_mut().restore(at, item),
+            None => return,
+        }
+        if let Some(error) = self.bookmarks.borrow_mut().take_error() {
+            self.say(&error);
+        }
+        if let Some(window) = self.window.upgrade() {
+            let library = window.global::<Library>();
+            library.set_can_undo(false);
+            library.set_status("Removal undone".into());
+        }
+        self.update_bookmarked();
         self.refresh_library();
     }
 
@@ -2285,6 +2413,9 @@ impl Shell {
             return;
         };
         let ui = window.global::<Library>();
+        self.library_undo.take();
+        ui.set_can_undo(false);
+        ui.set_status("".into());
         let mode = ui.get_mode();
         if matches!(mode.as_str(), "history" | "bookmarks") {
             if !ui.get_search().is_empty() || ui.get_total() == 0 {
@@ -2306,6 +2437,9 @@ impl Shell {
             for _ in 0..count {
                 self.dismiss_save(0);
             }
+        }
+        if let Some(error) = self.bookmarks.borrow_mut().take_error() {
+            self.say(&error);
         }
         self.refresh_library();
         self.update_bookmarked();
@@ -2512,7 +2646,11 @@ impl Shell {
                 }
             };
             *flag = !*flag;
-            settings.save();
+            let saved = settings.save();
+            drop(settings);
+            if let Err(error) = saved {
+                self.say(&error);
+            }
         }
         self.apply_settings();
         self.draw_settings();
@@ -2528,14 +2666,17 @@ impl Shell {
         if site.is_empty() || !crate::adblock::enabled() {
             return;
         }
-        {
+        let saved = {
             let mut settings = self.settings.borrow_mut();
             if settings.ads_allowed.contains(&site) {
                 settings.ads_allowed.retain(|s| *s != site);
             } else {
                 settings.ads_allowed.push(site.clone());
             }
-            settings.save();
+            settings.save()
+        };
+        if let Err(error) = saved {
+            self.say(&error);
         }
         self.apply_settings();
         // Reload matching pages so they use the new rule, while keeping any
@@ -2563,7 +2704,9 @@ impl Shell {
             &[],
             |shell, folder| {
                 shell.settings.borrow_mut().downloads = Some(folder);
-                shell.settings.borrow().save();
+                if let Err(error) = shell.settings.borrow().save() {
+                    shell.say(&error);
+                }
                 shell.apply_settings();
                 shell.draw_settings();
             },
@@ -2609,6 +2752,10 @@ impl Shell {
     }
 
     fn clear_data(&self, what: &str) {
+        self.library_undo.take();
+        if let Some(window) = self.window.upgrade() {
+            window.global::<Library>().set_can_undo(false);
+        }
         let mut done = Vec::new();
         if matches!(what, "history" | "all") {
             self.history.borrow_mut().clear();
@@ -2682,6 +2829,9 @@ impl Shell {
                     }
                     Err(error) => format!("It could not be read: {error}"),
                 };
+                if let Some(error) = shell.bookmarks.borrow_mut().take_error() {
+                    shell.say(&error);
+                }
                 shell.update_bookmarked();
                 if let Some(window) = shell.window.upgrade() {
                     window.global::<Library>().set_status(message.into());
@@ -2708,8 +2858,11 @@ impl Shell {
         };
         let Some((url, title)) = tab else { return };
         let added = self.bookmarks.borrow_mut().toggle(&url, &title);
+        let error = self.bookmarks.borrow_mut().take_error();
         self.update_bookmarked();
-        if let Some(window) = self.window.upgrade() {
+        if let Some(error) = error {
+            self.say(&error);
+        } else if let Some(window) = self.window.upgrade() {
             window.global::<Library>().set_status(
                 if added {
                     "Bookmark added"

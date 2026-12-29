@@ -75,9 +75,9 @@ impl Settings {
         value
     }
 
-    pub fn save(&self) {
+    pub fn save(&self) -> Result<(), String> {
         if self.file.as_os_str().is_empty() {
-            return;
+            return Ok(());
         }
         let new = self.file.with_extension("new");
         let write = || -> std::io::Result<()> {
@@ -90,9 +90,10 @@ impl Settings {
             out.write_all(&serde_json::to_vec_pretty(self)?)?;
             fs::rename(new, &self.file)
         };
-        if let Err(error) = write() {
+        write().map_err(|error| {
             eprintln!("breadweb: could not save settings: {error}");
-        }
+            format!("Could not save settings: {error}")
+        })
     }
 
     pub fn zoom(&self, origin: &str) -> f64 {
@@ -106,7 +107,7 @@ impl Settings {
             self.zooms
                 .insert(origin.to_owned(), (zoom * 100.0).round() / 100.0);
         }
-        self.save();
+        let _ = self.save();
     }
 }
 
@@ -124,7 +125,7 @@ mod tests {
         assert!(s.block_ads);
         s.set_zoom("https://a.test", 1.25);
         s.https_only = true;
-        s.save();
+        assert!(s.save().is_ok());
         let back = Settings::load(&dir);
         assert_eq!(back.zoom("https://a.test"), 1.25);
         assert_eq!(back.zoom("https://b.test"), 1.0);
