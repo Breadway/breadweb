@@ -45,10 +45,11 @@ fn fetch(query: &str) -> Option<Vec<String>> {
     if query.trim().is_empty() {
         return Some(Vec::new());
     }
-    let res = client()?
-        .get(crate::words::suggest_url(query))
-        .send()
-        .ok()?;
+    let endpoint = match std::env::var("BREADWEB_SUGGEST_URL") {
+        Ok(base) => format!("{}{}", base, crate::words::query_part(query)),
+        Err(_) => crate::words::suggest_url(query),
+    };
+    let res = client()?.get(endpoint).send().ok()?;
     if !res.status().is_success() {
         return None;
     }

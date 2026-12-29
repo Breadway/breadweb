@@ -1,11 +1,11 @@
 //! One page: CEF draws it, and what the user does is sent to it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use cef::{rc::Rc, *};
 
-use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
+use slint::{ComponentHandle, Timer, winit_030::WinitWindowAccessor};
 
 use crate::adblock;
 use crate::fields::{self, Field, PasskeyMsg, Used};
@@ -42,6 +42,8 @@ pub fn frames() -> u64 {
 thread_local! {
     /// How to stop the files that are being saved.
     static SAVING: RefCell<HashMap<std::path::PathBuf, DownloadItemCallback>> = RefCell::default();
+    /// Files whose name is chosen, before CEF tells us the item has started.
+    static RESERVED: RefCell<HashSet<std::path::PathBuf>> = RefCell::default();
 }
 
 /// Close the pages that only stay for their downloads.
@@ -81,6 +83,11 @@ pub fn apply_settings(settings: &crate::settings::Settings) {
     sponsor::set_enabled(settings.sponsorblock);
     saves::set_folder(settings.downloads.clone());
     DARK.set(settings.dark_sites);
+    let pages: Vec<_> =
+        PAGES.with_borrow(|all| all.values().filter_map(|page| page.upgrade()).collect());
+    for page in pages {
+        page.sponsor_enabled(settings.sponsorblock);
+    }
 }
 
 /// Hand fetched SponsorBlock segments to the page that asked for them.
@@ -113,6 +120,7 @@ pub enum Choice {
     },
     CopyText(String),
     Save(String),
+    SavePage,
     Back,
     Forward,
     Reload,
@@ -183,17 +191,22 @@ pub enum Event {
     /// The page started or stopped making sound.
     Audio(bool),
     /// Something happened in the browser's debugging protocol.
-    DevtoolsEvent {
+    Devtools {
         method: String,
         params: serde_json::Value,
     },
     /// It has something to ask, or no longer does.
     Asks,
+    /// The user chose to stay on the page.
+    Stayed,
+    Notice(String),
     /// The page closed itself.
     Closed,
+    Zoomed(f64),
 }
 
 pub type Listener = std::rc::Rc<dyn Fn(Event)>;
+type DevtoolsReply = Box<dyn FnOnce(Result<serde_json::Value, String>)>;
 
 pub struct Page {
     window: slint::Weak<MainWindow>,
@@ -219,7 +232,7 @@ pub struct Page {
     /// Messages from Chromium's own debugging protocol, and their numbers.
     devtools: RefCell<Option<Registration>>,
     devtools_next: Cell<i32>,
-    devtools_waiting: RefCell<HashMap<i32, Box<dyn FnOnce(Result<serde_json::Value, String>)>>>,
+    devtools_waiting: RefCell<HashMap<i32, DevtoolsReply>>,
     /// The secret the passkey helper in the page expects with an answer.
     passkey_token: RefCell<String>,
     shown: Cell<bool>,
@@ -237,6 +250,8 @@ pub struct Page {
     cursor: Cell<i32>,
     frames: Frames,
     popup_frames: Frames,
+    /// The zoom factor the page is showing, where 1 is normal.
+    zoom: Cell<f64>,
     /// The last frame, to show at once when the tab is chosen again.
     picture: RefCell<slint::Image>,
 }
@@ -291,6 +306,7 @@ impl Page {
             cursor: Cell::default(),
             frames: Frames::default(),
             popup_frames: Frames::default(),
+            zoom: Cell::new(1.0),
             picture: RefCell::default(),
         });
         PAGES.with_borrow_mut(|all| all.insert(number, std::rc::Rc::downgrade(&page)));
@@ -388,9 +404,11 @@ impl Page {
         gpu: std::rc::Rc<Gpu>,
         url: &str,
         logins: Option<&mut RequestContext>,
+        private: bool,
         listener: Listener,
     ) -> std::rc::Rc<Self> {
         let page = Self::new(window, gpu, false);
+        page.set_private(private);
         page.listen(listener);
         let info = WindowInfo {
             windowless_rendering_enabled: 1,
@@ -491,6 +509,12 @@ impl Page {
         }
     }
 
+    pub fn reload_hard(&self) {
+        if let Some(browser) = self.browser() {
+            browser.reload_ignore_cache();
+        }
+    }
+
     pub fn back(&self) {
         if let Some(browser) = self.browser() {
             browser.go_back();
@@ -521,20 +545,31 @@ impl Page {
         }
     }
 
+    pub fn zoom_level(&self) -> f64 {
+        self.zoom.get()
+    }
+
+    /// Changes the zoom from where it is now, and tells the window so it can
+    /// be remembered for this site.
     pub fn zoom(&self, by: i32) {
-        if let Some(host) = self.host() {
-            host.zoom(match by {
-                0 => ZoomCommand::RESET,
-                1.. => ZoomCommand::IN,
-                _ => ZoomCommand::OUT,
-            });
-        }
+        let current = self.zoom_level();
+        let next = if by == 0 {
+            1.0
+        } else if by > 0 {
+            (current * 1.1).min(5.0)
+        } else {
+            (current / 1.1).max(0.25)
+        };
+        self.set_zoom(next);
+        self.tell(Event::Zoomed(next));
     }
 
     /// Takes a factor, where 1 is normal. Chromium counts in steps of 1.2 times.
     pub fn set_zoom(&self, factor: f64) {
+        let factor = factor.clamp(0.25, 5.0);
+        self.zoom.set(factor);
         if let Some(host) = self.host() {
-            host.set_zoom_level(factor.clamp(0.25, 5.0).ln() / 1.2_f64.ln());
+            host.set_zoom_level(factor.ln() / 1.2_f64.ln());
         }
     }
 
@@ -568,18 +603,38 @@ impl Page {
     /// A clean reading view, toggled by a second call.
     pub fn reader(&self) {
         const SCRIPT: &str = r#"(function () {
+            var finish = function (holder) {
+                var before = window.__breadwebReaderFocus;
+                holder.remove();
+                document.body.inert = false;
+                document.removeEventListener('keydown', onKey, true);
+                window.__breadwebReaderFocus = null;
+                if (before && before.focus && document.contains(before)) before.focus();
+            };
+            var onKey = function (event) {
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    var open = document.getElementById('breadweb-reader');
+                    if (open) finish(open);
+                }
+            };
             var old = document.getElementById('breadweb-reader');
-            if (old) { old.remove(); return; }
+            if (old) { finish(old); return; }
             var source = document.querySelector('article') || document.querySelector('main') || document.body;
+            window.__breadwebReaderFocus = document.activeElement;
             var holder = document.createElement('div');
             holder.id = 'breadweb-reader';
+            holder.tabIndex = -1;
+            holder.setAttribute('role', 'dialog');
+            holder.setAttribute('aria-label', 'Reader mode');
             holder.style.cssText = 'position:fixed;inset:0;z-index:2147483647;overflow:auto;background:#f7f4ee;color:#1f1d1a;font:20px/1.65 Georgia,serif;padding:48px 16px;box-sizing:border-box';
             var col = document.createElement('div');
             col.style.cssText = 'max-width:720px;margin:0 auto';
             var close = document.createElement('button');
             close.textContent = 'Close reader';
             close.style.cssText = 'float:right;font:13px sans-serif;padding:6px 10px;border-radius:8px;border:1px solid #c9c0b2;background:#fff;cursor:pointer';
-            close.onclick = function () { holder.remove(); };
+            close.onclick = function () { finish(holder); };
             col.appendChild(close);
             var title = document.createElement('h1');
             title.textContent = document.title;
@@ -594,9 +649,20 @@ impl Page {
             col.appendChild(body);
             holder.appendChild(col);
             document.documentElement.appendChild(holder);
+            document.body.inert = true;
+            document.addEventListener('keydown', onKey, true);
+            close.focus();
         })();"#;
         if let Some(frame) = self.browser().and_then(|b| b.main_frame()) {
             frame.execute_java_script(Some(&SCRIPT.into()), None, 0);
+        }
+    }
+
+    pub fn sponsor_enabled(&self, on: bool) {
+        let script =
+            format!("window.__breadwebSponsorEnabled && window.__breadwebSponsorEnabled({on});");
+        if let Some(frame) = self.browser().and_then(|b| b.main_frame()) {
+            frame.execute_java_script(Some(&script.as_str().into()), None, 0);
         }
     }
 
@@ -613,19 +679,39 @@ impl Page {
 
     /// Save the page as an MHTML archive into Downloads.
     pub fn save_page(&self) {
+        let title = self
+            .window
+            .upgrade()
+            .map(|window| window.get_page_title().to_string())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "page".to_owned());
+        let name = format!("{}.mhtml", title.trim());
+        let page = PAGES.with_borrow(|all| all.get(&self.number).and_then(|p| p.upgrade()));
         self.devtools_call(
             "Page.captureSnapshot",
             serde_json::json!({"format": "mhtml"}),
-            |result| {
-                let Ok(result) = result else { return };
+            move |result| {
+                let Some(page) = page else { return };
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        page.tell(Event::Notice(format!("Could not save page: {error}")));
+                        return;
+                    }
+                };
                 let Some(data) = result.get("data").and_then(|d| d.as_str()) else {
+                    page.tell(Event::Notice("Could not save page".into()));
                     return;
                 };
                 let folder = saves::folder();
-                let _ = std::fs::create_dir_all(&folder);
-                let path = saves::place(&folder, "page.mhtml", |p| p.exists());
-                if let Err(error) = std::fs::write(&path, data) {
-                    eprintln!("breadweb: could not save page: {error}");
+                if let Err(error) = std::fs::create_dir_all(&folder) {
+                    page.tell(Event::Notice(format!("Could not save page: {error}")));
+                    return;
+                }
+                let path = saves::place(&folder, &name, |p| p.exists());
+                match std::fs::write(&path, data) {
+                    Ok(()) => page.tell(Event::Notice(format!("Saved {}", path.display()))),
+                    Err(error) => page.tell(Event::Notice(format!("Could not save page: {error}"))),
                 }
             },
         );
@@ -647,19 +733,31 @@ impl Page {
 
     /// Paste what the desktop's clipboard holds into the field with the keyboard.
     pub fn paste(&self) {
+        self.paste_from_clipboard(true);
+    }
+
+    pub fn paste_plain(&self) {
+        self.paste_from_clipboard(false);
+    }
+
+    fn paste_from_clipboard(&self, allow_image: bool) {
         let number = self.number;
         std::thread::spawn(move || {
             let Some(clip) = crate::clipboard::read() else {
                 return;
             };
+            if !allow_image && !matches!(clip, crate::clipboard::Clip::Text(_)) {
+                return;
+            }
             let _ = slint::invoke_from_event_loop(move || {
                 let page = PAGES.with_borrow(|all| all.get(&number).and_then(|w| w.upgrade()));
                 if let Some(page) = page {
                     match clip {
                         crate::clipboard::Clip::Text(text) => page.insert(&text),
-                        crate::clipboard::Clip::Image { bytes, mime } => {
+                        crate::clipboard::Clip::Image { bytes, mime } if allow_image => {
                             page.insert_image(&bytes, mime)
                         }
+                        crate::clipboard::Clip::Image { .. } => {}
                     }
                 }
             });
@@ -811,6 +909,7 @@ impl Page {
         };
         match choice {
             Choice::Save(url) => host.start_download(Some(&url.as_str().into())),
+            Choice::SavePage => self.save_page(),
             Choice::Back => browser.go_back(),
             Choice::Forward => browser.go_forward(),
             Choice::Reload => browser.reload(),
@@ -818,7 +917,8 @@ impl Page {
             Choice::Redo => frame.redo(),
             Choice::Cut => self.copy_selection(true),
             Choice::Copy => self.copy_selection(false),
-            Choice::Paste | Choice::PastePlain => self.paste(),
+            Choice::Paste => self.paste(),
+            Choice::PastePlain => self.paste_plain(),
             Choice::SelectAll => frame.select_all(),
             Choice::Spell(word) => host.replace_misspelling(Some(&word.as_str().into())),
             Choice::Learn(word) => host.add_word_to_dictionary(Some(&word.as_str().into())),
@@ -868,7 +968,20 @@ impl Page {
             if let Some(done) = waiting {
                 done(Err("the browser did not take the message".into()));
             }
+            return;
         }
+        let number = self.number;
+        Timer::single_shot(std::time::Duration::from_secs(10), move || {
+            let Some(page) =
+                PAGES.with_borrow(|all| all.get(&number).and_then(|weak| weak.upgrade()))
+            else {
+                return;
+            };
+            let waiting = page.devtools_waiting.borrow_mut().remove(&id);
+            if let Some(done) = waiting {
+                done(Err("the browser did not answer".into()));
+            }
+        });
     }
 
     pub fn attach_devtools(&self, page: std::rc::Weak<Page>) {
@@ -906,13 +1019,13 @@ impl Page {
                 };
                 done(outcome);
             }
-        } else if let Some(method) = message["method"].as_str() {
-            if method.starts_with("WebAuthn.") {
-                self.tell(Event::DevtoolsEvent {
-                    method: method.to_owned(),
-                    params: message["params"].clone(),
-                });
-            }
+        } else if let Some(method) = message["method"].as_str()
+            && method.starts_with("WebAuthn.")
+        {
+            self.tell(Event::Devtools {
+                method: method.to_owned(),
+                params: message["params"].clone(),
+            });
         }
     }
 
@@ -1035,7 +1148,13 @@ impl Page {
         }
     }
 
-    pub fn key(&self, text: &str, modifiers: u32, down: bool) {
+    pub fn key(self: &std::rc::Rc<Self>, text: &str, modifiers: u32, down: bool) {
+        if is_text_commit(text) {
+            if down && modifiers & (keys::CONTROL | keys::ALT) == 0 {
+                self.insert(text);
+            }
+            return;
+        }
         let (Some(host), Some(key)) = (self.host(), keys::pressed(text)) else {
             return;
         };
@@ -1093,132 +1212,142 @@ impl Page {
     }
 }
 
-wrap_client! {
-    struct PageClient {
-        page: std::rc::Rc<Page>,
-        render: RenderHandler,
-        display: DisplayHandler,
-        life: LifeSpanHandler,
-        load: LoadHandler,
-        requests: RequestHandler,
-        dialogs: JsdialogHandler,
-        permissions: PermissionHandler,
-        finds: FindHandler,
-        menus: ContextMenuHandler,
-        files: DialogHandler,
-        saves: DownloadHandler,
-    }
+use page_client::PageClient;
 
-    impl Client {
-        fn on_process_message_received(
-            &self,
-            _browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            _source: ProcessId,
-            message: Option<&mut ProcessMessage>,
-        ) -> i32 {
-            if let Some(video) = message.as_deref().and_then(fields::sponsor) {
-                if frame.is_some_and(|f| f.is_main() != 0) {
-                    sponsor::start(self.page.number, video);
-                }
-                return 1;
-            }
-            if let Some((first, names)) = message.as_deref().and_then(fields::hide) {
-                let page = self.page.address().unwrap_or_default();
-                let css = adblock::hiding(&page, &names, first);
-                if let Some(frame) = frame.filter(|_| !css.is_empty()) {
-                    let css = serde_json::Value::from(css);
-                    let script = format!(
-                        "(()=>{{const s=new CSSStyleSheet();s.replaceSync({css});\
-                         document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}})()"
-                    );
-                    frame.execute_java_script(Some(&script.as_str().into()), None, 0);
-                }
-                return 1;
-            }
-            if let Some(on) = message.as_deref().and_then(fields::audio) {
-                self.page.tell(Event::Audio(on));
-                return 1;
-            }
-            if let Some(icons) = message.as_deref().and_then(fields::icons) {
-                if frame.is_some_and(|f| f.is_main() != 0) {
-                    self.page.tell(Event::Icons(icons.urls));
-                }
-                return 1;
-            }
-            if let Some(passkey) = message.as_deref().and_then(fields::passkey) {
-                if frame.is_some_and(|f| f.is_main() != 0) {
-                    self.page.tell(Event::Passkey(passkey));
-                }
-                return 1;
-            }
-            if let Some(clip) = message.as_deref().and_then(fields::clip) {
-                match clip.kind.as_str() {
-                    // Only a selection that breadweb asked for goes to the clipboard.
-                    "copy" | "cut" => {
-                        if self.page.copying.replace(false) && !clip.text.is_empty() {
-                            self.page.tell(Event::Copied(clip.text));
-                        }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "CEF generates one constructor argument per handler"
+)]
+mod page_client {
+    use super::*;
+
+    wrap_client! {
+        pub(super) struct PageClient {
+            page: std::rc::Rc<Page>,
+            render: RenderHandler,
+            display: DisplayHandler,
+            life: LifeSpanHandler,
+            load: LoadHandler,
+            requests: RequestHandler,
+            dialogs: JsdialogHandler,
+            permissions: PermissionHandler,
+            finds: FindHandler,
+            menus: ContextMenuHandler,
+            files: DialogHandler,
+            saves: DownloadHandler,
+        }
+
+        impl Client {
+            fn on_process_message_received(
+                &self,
+                _browser: Option<&mut Browser>,
+                frame: Option<&mut Frame>,
+                _source: ProcessId,
+                message: Option<&mut ProcessMessage>,
+            ) -> i32 {
+                if let Some(video) = message.as_deref().and_then(fields::sponsor) {
+                    if !self.page.private.get() && frame.is_some_and(|f| f.is_main() != 0) {
+                        sponsor::start(self.page.number, video);
                     }
-                    "api" => self.page.clipboard_api(&clip.text),
-                    _ => {}
+                    return 1;
                 }
-                return 1;
-            }
-            if let Some(used) = message.as_deref().and_then(fields::used) {
-                if frame.is_some_and(|f| f.is_main() != 0) {
-                    self.page.tell(Event::Used(used));
+                if let Some((first, names)) = message.as_deref().and_then(fields::hide) {
+                    let page = self.page.address().unwrap_or_default();
+                    let css = adblock::hiding(&page, &names, first);
+                    if let Some(frame) = frame.filter(|_| !css.is_empty()) {
+                        let css = serde_json::Value::from(css);
+                        let script = format!(
+                            "(()=>{{const s=new CSSStyleSheet();s.replaceSync({css});\
+                             document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}})()"
+                        );
+                        frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+                    }
+                    return 1;
                 }
-                return 1;
+                if let Some(on) = message.as_deref().and_then(fields::audio) {
+                    self.page.tell(Event::Audio(on));
+                    return 1;
+                }
+                if let Some(icons) = message.as_deref().and_then(fields::icons) {
+                    if frame.is_some_and(|f| f.is_main() != 0) {
+                        self.page.tell(Event::Icons(icons.urls));
+                    }
+                    return 1;
+                }
+                if let Some(passkey) = message.as_deref().and_then(fields::passkey) {
+                    if frame.is_some_and(|f| f.is_main() != 0) {
+                        self.page.tell(Event::Passkey(passkey));
+                    }
+                    return 1;
+                }
+                if let Some(clip) = message.as_deref().and_then(fields::clip) {
+                    match clip.kind.as_str() {
+                        // Only a selection that breadweb asked for goes to the clipboard.
+                        "copy" | "cut" => {
+                            if self.page.copying.replace(false) && !clip.text.is_empty() {
+                                self.page.tell(Event::Copied(clip.text));
+                            }
+                        }
+                        "api" => self.page.clipboard_api(&clip.text),
+                        _ => {}
+                    }
+                    return 1;
+                }
+                if let Some(used) = message.as_deref().and_then(fields::used) {
+                    if frame.is_some_and(|f| f.is_main() != 0) {
+                        self.page.tell(Event::Used(used));
+                    }
+                    return 1;
+                }
+                let field = message.and_then(|m| fields::read(m, self.page.scale.get()));
+                let Some(field) = field else { return 0 };
+                self.page.tell(Event::Field(field));
+                1
             }
-            let field = message.and_then(|m| fields::read(m, self.page.scale.get()));
-            let Some(field) = field else { return 0 };
-            self.page.tell(Event::Field(field));
-            1
-        }
 
-        fn render_handler(&self) -> Option<RenderHandler> {
-            Some(self.render.clone())
-        }
+            fn render_handler(&self) -> Option<RenderHandler> {
+                Some(self.render.clone())
+            }
 
-        fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(self.display.clone())
-        }
+            fn display_handler(&self) -> Option<DisplayHandler> {
+                Some(self.display.clone())
+            }
 
-        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(self.life.clone())
-        }
+            fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+                Some(self.life.clone())
+            }
 
-        fn load_handler(&self) -> Option<LoadHandler> {
-            Some(self.load.clone())
-        }
+            fn load_handler(&self) -> Option<LoadHandler> {
+                Some(self.load.clone())
+            }
 
-        fn request_handler(&self) -> Option<RequestHandler> {
-            Some(self.requests.clone())
-        }
+            fn request_handler(&self) -> Option<RequestHandler> {
+                Some(self.requests.clone())
+            }
 
-        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
-            Some(self.dialogs.clone())
-        }
+            fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+                Some(self.dialogs.clone())
+            }
 
-        fn permission_handler(&self) -> Option<PermissionHandler> {
-            Some(self.permissions.clone())
-        }
+            fn permission_handler(&self) -> Option<PermissionHandler> {
+                Some(self.permissions.clone())
+            }
 
-        fn find_handler(&self) -> Option<FindHandler> {
-            Some(self.finds.clone())
-        }
+            fn find_handler(&self) -> Option<FindHandler> {
+                Some(self.finds.clone())
+            }
 
-        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
-            Some(self.menus.clone())
-        }
+            fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+                Some(self.menus.clone())
+            }
 
-        fn dialog_handler(&self) -> Option<DialogHandler> {
-            Some(self.files.clone())
-        }
+            fn dialog_handler(&self) -> Option<DialogHandler> {
+                Some(self.files.clone())
+            }
 
-        fn download_handler(&self) -> Option<DownloadHandler> {
-            Some(self.saves.clone())
+            fn download_handler(&self) -> Option<DownloadHandler> {
+                Some(self.saves.clone())
+            }
         }
     }
 }
@@ -1723,10 +1852,15 @@ wrap_jsdialog_handler! {
                 if reload != 0 { "Reload" } else { "Leave" },
                 "Stay",
                 move |typed| {
-                    if let (None, Some(page)) = (&typed, page.upgrade()) {
-                        page.leaving.set(false);
-                    }
+                    let stayed = typed
+                        .is_none()
+                        .then(|| page.upgrade())
+                        .flatten()
+                        .filter(|page| page.leaving.replace(false) && !page.closing.get());
                     callback.cont(typed.is_some().into(), None);
+                    if let Some(page) = stayed {
+                        page.tell(Event::Stayed);
+                    }
                 },
             ));
             1
@@ -1811,7 +1945,12 @@ fn menu(page: &Page, params: &ContextMenuParams) -> Vec<Line> {
         add("Cut", Choice::Cut, can(2), true);
         add("Copy", Choice::Copy, can(3), false);
         add("Paste", Choice::Paste, can(4), false);
-        add("Paste as plain text", Choice::PastePlain, can(4), false);
+        add(
+            "Paste as plain text",
+            Choice::PastePlain,
+            can(4) && crate::clipboard::has_text(),
+            false,
+        );
         add("Select all", Choice::SelectAll, can(6), false);
     } else if !selected.is_empty() {
         add("Copy", Choice::Copy, true, true);
@@ -1843,7 +1982,7 @@ fn menu(page: &Page, params: &ContextMenuParams) -> Vec<Line> {
         add("Forward", Choice::Forward, forward, false);
         add("Reload", Choice::Reload, true, false);
         add("Copy address", Choice::CopyText(url.clone()), true, true);
-        add("Save page", Choice::Save(url), true, false);
+        add("Save page as archive", Choice::SavePage, true, false);
         add("Select all", Choice::SelectAll, true, false);
     }
     lines
@@ -1952,7 +2091,12 @@ wrap_download_handler! {
             }
             let name = name.map(|n| n.to_string()).unwrap_or_default();
             let path = saves::place(&folder, &name, |p| {
-                p.exists() || SAVING.with_borrow(|all| all.contains_key(p))
+                p.exists()
+                    || SAVING.with_borrow(|all| all.contains_key(p))
+                    || RESERVED.with_borrow(|all| all.contains(p))
+            });
+            RESERVED.with_borrow_mut(|all| {
+                all.insert(path.clone());
             });
             callback.cont(Some(&path.to_string_lossy().as_ref().into()), 0);
             1
@@ -1973,6 +2117,9 @@ wrap_download_handler! {
                 return;
             }
             let path = std::path::PathBuf::from(path);
+            RESERVED.with_borrow_mut(|all| {
+                all.remove(&path);
+            });
             let how = if item.is_complete() != 0 {
                 How::Done
             } else if item.is_canceled() != 0 || item.is_interrupted() != 0 {
@@ -2229,9 +2376,25 @@ wrap_life_span_handler! {
     }
 }
 
+fn is_text_commit(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| chars.next().is_some() || first.len_utf16() > 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emoji_and_multi_character_text_use_the_text_path() {
+        assert!(is_text_commit("😀"));
+        assert!(is_text_commit("e\u{301}"));
+        assert!(!is_text_commit("w"));
+        assert!(!is_text_commit("é"));
+        assert!(!is_text_commit(""));
+    }
 
     #[test]
     fn origins_are_what_pages_see() {
