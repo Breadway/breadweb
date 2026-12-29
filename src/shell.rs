@@ -474,6 +474,12 @@ impl Shell {
 
     /// Show the tab that should be, opening it if it has not been yet.
     fn show(self: &Rc<Self>) {
+        if let Some(window) = self.window.upgrade()
+            && window.get_space_private() != self.state.borrow().space().private
+        {
+            self.close_find();
+            window.set_find_text("".into());
+        }
         let row = |w: &MainWindow| w.get_active_row();
         let old = self.window.upgrade().as_ref().map_or(-1, row);
         let from = self.refresh();
@@ -515,9 +521,9 @@ impl Shell {
                         gpu.clone(),
                         &tab.url,
                         logins.as_mut(),
+                        space.2,
                         self.listener(tab.id),
                     );
-                    page.set_private(space.2);
                     self.pages.borrow_mut().insert(tab.id, page.clone());
                     page
                 });
@@ -820,6 +826,7 @@ impl Shell {
         let muted = tab.muted;
         let url = tab.url.clone();
         let space = state.space();
+        let space_is_private = space.private;
         let active = space.active == Some(id);
         let width = window.get_sidebar_width();
         let across = essential_columns(width) as usize;
@@ -898,13 +905,17 @@ impl Shell {
                 apart: true,
             },
             MenuItem {
-                label: if crate::adblock::active(&url) {
+                label: if space_is_private {
+                    "Site ad exceptions unavailable in Private"
+                } else if crate::adblock::active(&url) {
                     "Allow ads on this site"
                 } else {
                     "Block ads on this site"
                 }
                 .into(),
-                enabled: crate::adblock::enabled() && web::origin(&url).is_some(),
+                enabled: !space_is_private
+                    && crate::adblock::enabled()
+                    && web::origin(&url).is_some(),
                 apart: false,
             },
             MenuItem {
@@ -1872,6 +1883,7 @@ impl Shell {
         const MOST: usize = 8;
         let mut choices = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
+        let private = self.state.borrow().space().private;
         let trimmed = text.trim();
         let target = words::target(text);
         if let Some((url, search)) = &target {
@@ -1883,7 +1895,7 @@ impl Shell {
             choices.push(Choice::Go(url.clone()));
         }
         if trimmed.is_empty() {
-            for prior in self.searches.borrow().terms() {
+            for prior in self.searches.borrow().terms().iter().filter(|_| !private) {
                 if hits.len() >= MOST {
                     break;
                 }
@@ -1902,6 +1914,7 @@ impl Shell {
                 let tabs = state
                     .spaces
                     .iter()
+                    .filter(|space| space.private == private)
                     .flat_map(|s| s.tabs.iter().map(move |t| (s, t)));
                 let found = tabs.filter(|(_, t)| {
                     Some(t.id) != self.shown.get()
@@ -1933,7 +1946,12 @@ impl Shell {
                 });
                 choices.push(Choice::Go(bookmark.url));
             }
-            for visit in self.history.borrow().search(trimmed, 4) {
+            let visits = if private {
+                Vec::new()
+            } else {
+                self.history.borrow().search(trimmed, 4)
+            };
+            for visit in visits {
                 if hits.len() >= MOST {
                     break;
                 }
@@ -1948,7 +1966,7 @@ impl Shell {
                 });
                 choices.push(Choice::Go(visit.url));
             }
-            for prior in self.searches.borrow().terms() {
+            for prior in self.searches.borrow().terms().iter().filter(|_| !private) {
                 if hits.len() >= MOST {
                     break;
                 }
@@ -2486,6 +2504,9 @@ impl Shell {
 
     /// Allow or block ads on the site of this tab.
     fn toggle_ads(self: &Rc<Self>, id: Id) {
+        if self.private(id) {
+            return;
+        }
         let url = self.state.borrow().tab(id).map(|t| t.url.clone());
         let site = crate::adblock::host(&url.unwrap_or_default()).to_owned();
         if site.is_empty() || !crate::adblock::enabled() {
