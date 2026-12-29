@@ -624,7 +624,8 @@ export component MainWindow inherits Window {
                     focus-lost => { root.page-focused(false); }
 
                     area := Rectangle {
-                            background: Theme.raise;
+                        clip: true;
+                        background: Theme.raise;
                         changed width => { root.page-resized(); }
                         changed height => { root.page-resized(); }
 
@@ -1009,6 +1010,7 @@ export component MainWindow inherits Window {
                         height: 50px;
                         border-radius: Theme.radius-control;
                         background: open.has-hover ? Theme.raise2 : Theme.raise;
+                        clip: true;
                             animate background { duration: Theme.fade; }
                         accessible-role: button;
                         accessible-label: save.name + ", " + save.note;
@@ -1048,9 +1050,9 @@ export component MainWindow inherits Window {
                             height: 32px;
                             interactive: true;
                             mouse-drag-pan-enabled: true;
-                            content-width: root.spaces.length * 40px - 8px;
+                            content-width: root.spaces.length * 36px - 4px;
                             content-height: 32px;
-                            content-x: -clamp((root.active-space + 1) * 40px - self.width, 0px, max(0px, self.content-width - self.width));
+                            content-x: -clamp((root.active-space + 1) * 36px - self.width, 0px, max(0px, self.content-width - self.width));
                             HorizontalLayout {
                                 width: parent.content-width;
                                 height: parent.height;
