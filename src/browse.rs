@@ -64,6 +64,10 @@ impl History {
         &self.visits
     }
 
+    pub fn len(&self) -> usize {
+        self.visits.len()
+    }
+
     /// A finished visit. Recounting the same address moves it to the front and
     /// keeps the newest title, without adding a duplicate row.
     pub fn remember(&mut self, url: &str, title: &str) {
@@ -120,13 +124,21 @@ impl History {
             .collect()
     }
 
-    pub fn remove(&mut self, url: &str) {
-        let before = self.visits.len();
-        self.visits.retain(|v| v.url != url);
-        if self.visits.len() != before
-            && let Err(error) = save_json(&self.file, &self.visits)
-        {
+    pub fn remove(&mut self, url: &str) -> Option<(usize, Visit)> {
+        let at = self.visits.iter().position(|v| v.url == url)?;
+        let removed = self.visits.remove(at);
+        if let Err(error) = save_json(&self.file, &self.visits) {
             eprintln!("breadweb: could not save history: {error}");
+        }
+        Some((at, removed))
+    }
+
+    pub fn restore(&mut self, at: usize, visit: Visit) {
+        if !self.visits.iter().any(|v| v.url == visit.url) {
+            self.visits.insert(at.min(self.visits.len()), visit);
+            if let Err(error) = save_json(&self.file, &self.visits) {
+                eprintln!("breadweb: could not save history: {error}");
+            }
         }
     }
 
@@ -196,12 +208,23 @@ impl Bookmarks {
         true
     }
 
-    pub fn remove(&mut self, url: &str) {
-        let before = self.items.len();
-        self.items.retain(|b| b.url != url);
-        if self.items.len() != before {
+    pub fn remove(&mut self, url: &str) -> Option<(usize, Bookmark)> {
+        let at = self.items.iter().position(|b| b.url == url)?;
+        let removed = self.items.remove(at);
+        self.save();
+        Some((at, removed))
+    }
+
+    pub fn restore(&mut self, at: usize, bookmark: Bookmark) {
+        if !self.contains(&bookmark.url) {
+            self.items.insert(at.min(self.items.len()), bookmark);
             self.save();
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.save();
     }
 
     pub fn search(&self, text: &str, most: usize) -> Vec<Bookmark> {
@@ -280,6 +303,32 @@ impl Bookmarks {
         }
         out.push_str("</dl><p>\n");
         out
+    }
+
+    pub fn export_to(&self, folder: &Path) -> std::io::Result<PathBuf> {
+        fs::create_dir_all(folder)?;
+        let html = self.export_html();
+        loop {
+            let path = crate::saves::place(folder, "breadweb-bookmarks.html", |p| {
+                p.symlink_metadata().is_ok()
+            });
+            let mut file = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = file.write_all(html.as_bytes()) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+            return Ok(path);
+        }
     }
 }
 
@@ -364,6 +413,30 @@ mod tests {
         assert!(b.contains("https://c.test/?a=1&b=2"));
         let found = b.search("c.test", 5);
         assert_eq!(found[0].title, "C & D");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_export_preserves_the_previous_backup() {
+        let dir = folder("backup");
+        let mut bookmarks = Bookmarks::load(&dir);
+        let downloads = dir.join("Downloads");
+        bookmarks.toggle("https://first.test/", "First");
+        let first = bookmarks.export_to(&downloads).unwrap();
+        bookmarks.remove("https://first.test/");
+        let second = bookmarks.export_to(&downloads).unwrap();
+        assert_eq!(first, downloads.join("breadweb-bookmarks.html"));
+        assert_eq!(second, downloads.join("breadweb-bookmarks (1).html"));
+        assert!(
+            fs::read_to_string(first)
+                .unwrap()
+                .contains("https://first.test/")
+        );
+        assert!(
+            !fs::read_to_string(second)
+                .unwrap()
+                .contains("https://first.test/")
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

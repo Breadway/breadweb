@@ -108,10 +108,16 @@ impl Downloads {
         }
     }
 
-    pub fn remove(&mut self, path: &str) {
-        let before = self.items.len();
-        self.items.retain(|d| d.path != path);
-        if self.items.len() != before {
+    pub fn remove(&mut self, path: &str) -> Option<(usize, Download)> {
+        let at = self.items.iter().position(|d| d.path == path)?;
+        let removed = self.items.remove(at);
+        self.save();
+        Some((at, removed))
+    }
+
+    pub fn restore(&mut self, at: usize, download: Download) {
+        if !self.items.iter().any(|d| d.path == download.path) {
+            self.items.insert(at.min(self.items.len()), download);
             self.save();
         }
     }

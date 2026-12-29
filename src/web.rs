@@ -189,6 +189,7 @@ pub enum Event {
     /// The page closed itself.
     Closed,
     Zoomed(f64),
+    Stayed,
 }
 
 pub type Listener = std::rc::Rc<dyn Fn(Event)>;
@@ -383,9 +384,11 @@ impl Page {
         gpu: std::rc::Rc<Gpu>,
         url: &str,
         logins: Option<&mut RequestContext>,
+        private: bool,
         listener: Listener,
     ) -> std::rc::Rc<Self> {
         let page = Self::new(window, gpu, false);
+        page.set_private(private);
         page.listen(listener);
         let info = WindowInfo {
             windowless_rendering_enabled: 1,
@@ -1147,7 +1150,7 @@ mod page_client {
                 message: Option<&mut ProcessMessage>,
             ) -> i32 {
                 if let Some(video) = message.as_deref().and_then(fields::sponsor) {
-                    if frame.is_some_and(|f| f.is_main() != 0) {
+                    if !self.page.private.get() && frame.is_some_and(|f| f.is_main() != 0) {
                         sponsor::start(self.page.number, video);
                     }
                     return 1;
@@ -1749,10 +1752,12 @@ wrap_jsdialog_handler! {
                 if reload != 0 { "Reload" } else { "Leave" },
                 "Stay",
                 move |typed| {
-                    if let (None, Some(page)) = (&typed, page.upgrade()) {
-                        page.leaving.set(false);
-                    }
+                    let stayed = typed.is_none().then(|| page.upgrade()).flatten()
+                        .filter(|page| page.leaving.replace(false) && !page.closing.get());
                     callback.cont(typed.is_some().into(), None);
+                    if let Some(page) = stayed {
+                        page.tell(Event::Stayed);
+                    }
                 },
             ));
             1

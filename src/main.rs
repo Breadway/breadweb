@@ -27,6 +27,7 @@ mod words;
 
 use std::{
     cell::{Cell, RefCell},
+    ffi::OsStr,
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
     time::{Duration, Instant},
@@ -165,7 +166,10 @@ wrap_browser_process_handler! {
                 line.arguments(Some(&mut given));
             }
             let folder = PathBuf::from(folder.map(|f| f.to_string()).unwrap_or_default());
-            let given: Vec<String> = given.into_iter().map(|a| given_address(&a, &folder)).collect();
+            let given: Vec<String> = given
+                .into_iter()
+                .map(|argument| given_address(OsStr::new(&argument), &folder))
+                .collect();
             Timer::single_shot(Duration::ZERO, move || {
                 let Some(shell) = SHELL.with_borrow(|s| s.upgrade()) else {
                     return;
@@ -187,12 +191,33 @@ wrap_browser_process_handler! {
 }
 
 /// What to open for an argument, which may be a file.
-fn given_address(given: &str, folder: &std::path::Path) -> String {
+fn given_address(given: &OsStr, folder: &std::path::Path) -> String {
     let file = folder.join(given);
-    if !given.contains("://") && file.exists() {
-        return format!("file://{}", file.display());
+    let text = given.to_string_lossy();
+    if !text.contains("://")
+        && file.exists()
+        && let Ok(url) = url::Url::from_file_path(&file)
+    {
+        return url.into();
     }
-    words::target(given).map_or_else(|| given.into(), |(address, _)| address)
+    words::target(&text).map_or_else(|| text.into_owned(), |(address, _)| address)
+}
+
+fn launch_addresses(
+    arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    folder: &std::path::Path,
+) -> Vec<String> {
+    let mut after_switches = false;
+    let mut addresses = Vec::new();
+    for argument in arguments {
+        let argument = argument.as_ref();
+        if !after_switches && argument == "--" {
+            after_switches = true;
+        } else if after_switches || !argument.as_encoded_bytes().starts_with(b"-") {
+            addresses.push(given_address(argument, folder));
+        }
+    }
+    addresses
 }
 
 fn profile() -> anyhow::Result<PathBuf> {
@@ -347,11 +372,9 @@ fn main() -> anyhow::Result<()> {
         let shell = SHELL.with_borrow(|s| s.upgrade());
         shell.map_or_else(|| serde_json::json!({}), |s| s.answer_outside(request))
     });
-    if let Some(given) = std::env::args().skip(1).find(|a| !a.starts_with('-')) {
-        shell.open(&given_address(
-            &given,
-            &std::env::current_dir().unwrap_or_default(),
-        ));
+    let folder = std::env::current_dir().unwrap_or_default();
+    for address in launch_addresses(std::env::args_os().skip(1), &folder) {
+        shell.open(&address);
     }
     let weak = std::rc::Rc::downgrade(&shell);
     window
@@ -423,4 +446,36 @@ fn main() -> anyhow::Result<()> {
     }
     shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn every_launch_address_is_kept_in_order() {
+        let addresses = launch_addresses(
+            [
+                "--password-store=basic",
+                "https://one.test",
+                "https://two.test",
+            ],
+            std::path::Path::new("/"),
+        );
+        assert_eq!(addresses, ["https://one.test", "https://two.test"]);
+    }
+
+    #[test]
+    fn a_local_path_round_trips_without_becoming_a_fragment() {
+        let root = std::env::temp_dir().join(format!("breadweb-path-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("-chapter #1?50%.html");
+        std::fs::File::create_new(&file).unwrap();
+        let addresses = launch_addresses([OsStr::new("--"), file.file_name().unwrap()], &root);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        let url = url::Url::parse(&addresses[0]).unwrap();
+        assert_eq!(url.to_file_path().unwrap(), file);
+        assert!(url.query().is_none() && url.fragment().is_none());
+    }
 }
