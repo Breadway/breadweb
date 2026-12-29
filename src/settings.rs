@@ -2,9 +2,6 @@
 
 use std::{
     collections::HashMap,
-    fs,
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -67,10 +64,7 @@ impl Default for Settings {
 impl Settings {
     pub fn load(profile: &Path) -> Self {
         let file = profile.join("settings.json");
-        let mut value: Self = fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let mut value: Self = crate::store::load_json(&file).unwrap_or_default();
         value.file = file;
         value
     }
@@ -79,18 +73,7 @@ impl Settings {
         if self.file.as_os_str().is_empty() {
             return;
         }
-        let new = self.file.with_extension("new");
-        let write = || -> std::io::Result<()> {
-            let mut out = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&new)?;
-            out.write_all(&serde_json::to_vec_pretty(self)?)?;
-            fs::rename(new, &self.file)
-        };
-        if let Err(error) = write() {
+        if let Err(error) = crate::store::save_json(&self.file, self) {
             eprintln!("breadweb: could not save settings: {error}");
         }
     }
@@ -113,6 +96,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn zoom_is_kept_per_site() {

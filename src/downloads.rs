@@ -1,9 +1,6 @@
 //! Downloads that finished (and ones still around), kept between runs.
 
 use std::{
-    fs,
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -58,10 +55,7 @@ impl Downloads {
 
     pub fn load(profile: &Path) -> Self {
         let file = profile.join("downloads.json");
-        let items = fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Vec<Download>>(&text).ok())
-            .unwrap_or_default();
+        let items = crate::store::load_json(&file).unwrap_or_default();
         Self { file, items }
     }
 
@@ -128,18 +122,7 @@ impl Downloads {
     }
 
     fn save(&self) {
-        let new = self.file.with_extension("new");
-        let write = || -> std::io::Result<()> {
-            let mut out = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&new)?;
-            out.write_all(&serde_json::to_vec_pretty(&self.items).unwrap_or_default())?;
-            fs::rename(new, &self.file)
-        };
-        if let Err(error) = write() {
+        if let Err(error) = crate::store::save_json(&self.file, &self.items) {
             eprintln!("breadweb: could not save downloads: {error}");
         }
     }
@@ -148,6 +131,7 @@ impl Downloads {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
 
     #[test]

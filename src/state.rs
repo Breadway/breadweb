@@ -1,6 +1,6 @@
 //! Spaces and their tabs, and the file they are kept in.
 
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{fs, path::Path};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -302,16 +302,7 @@ impl State {
         {
             kept.active = first.id;
         }
-        let new = file.with_extension("new");
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&new)?;
-        out.write_all(&serde_json::to_vec_pretty(&kept)?)?;
-        out.sync_all()?;
-        fs::rename(new, file)?;
+        crate::store::save_json(file, &kept)?;
         Ok(())
     }
 }

@@ -173,7 +173,7 @@ impl Shell {
                 state
             }
             Err(error) => {
-                let kept = profile.join("spaces.json.broken");
+                let kept = crate::store::broken_path(&file);
                 eprintln!(
                     "breadweb: spaces.json: {error}. It is kept as {}",
                     kept.display()
@@ -509,6 +509,7 @@ impl Shell {
         if let Err(error) = self.state.borrow().save(&self.profile.join("spaces.json")) {
             eprintln!("breadweb: could not save the spaces: {error}");
         }
+        crate::browse::flush_history();
         let pages: Vec<_> = self.pages.borrow_mut().drain().collect();
         for (_, page) in pages {
             page.close();
