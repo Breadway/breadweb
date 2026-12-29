@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Breadweb
+Name=breadweb
 GenericName=Web Browser
 Comment=The web browser for Bread OS
 Exec=breadweb %U

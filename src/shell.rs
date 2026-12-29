@@ -3369,7 +3369,7 @@ fn install_desktop_entry() -> std::io::Result<()> {
     std::fs::create_dir_all(&apps)?;
     let exe = std::env::current_exe()?;
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Breadweb\nComment=The web browser for Bread OS\nExec=\"{}\" %U\nTerminal=false\nCategories=Network;WebBrowser;\nMimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;\n",
+        "[Desktop Entry]\nType=Application\nName=breadweb\nComment=The web browser for Bread OS\nExec=\"{}\" %U\nTerminal=false\nCategories=Network;WebBrowser;\nMimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;\n",
         exe.display()
     );
     let file = apps.join("breadweb.desktop");
