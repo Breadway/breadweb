@@ -127,6 +127,14 @@ fn cache_dir(profile: &Path) -> PathBuf {
     profile.join("adblock")
 }
 
+fn make_bundled() -> Slot {
+    let mut set = FilterSet::new(false);
+    set.add_filter_list(BUNDLED.to_owned(), ParseOptions::default());
+    Slot {
+        engine: Engine::new_with_filter_set(set),
+    }
+}
+
 fn make_engine(profile: &Path) -> Slot {
     let mut set = FilterSet::new(false);
     set.add_filter_list(BUNDLED.to_owned(), ParseOptions::default());
@@ -166,32 +174,35 @@ pub fn set_profile(profile: &Path) {
     let _ = PROFILE.set(profile.to_path_buf());
 }
 
-/// Load the cached lists and start fetching any that are missing or old.
+/// Install bundled rules now, then parse cached lists and fetch missing or old
+/// ones on a background thread without holding up the first paint.
 pub fn init(profile: &Path) {
     let dir = cache_dir(profile);
     let _ = fs::create_dir_all(&dir);
-    store(make_engine(profile));
-    if std::env::var_os("BREADWEB_ADBLOCK_OFFLINE").is_some() {
-        return;
-    }
-    let missing: Vec<(String, String)> = LISTS
-        .iter()
-        .filter(|(name, _)| {
-            let path = dir.join(name);
-            let ok = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| SystemTime::now().duration_since(t).ok())
-                .is_some_and(|age| age < Duration::from_secs(24 * 3600));
-            !ok
-        })
-        .map(|(name, url)| (name.to_string(), url.to_string()))
-        .collect();
-    if missing.is_empty() {
-        return;
-    }
+    store(make_bundled());
     let profile = profile.to_path_buf();
     std::thread::spawn(move || {
+        store(make_engine(&profile));
+        if std::env::var_os("BREADWEB_ADBLOCK_OFFLINE").is_some() {
+            return;
+        }
+        let dir = cache_dir(&profile);
+        let missing: Vec<(String, String)> = LISTS
+            .iter()
+            .filter(|(name, _)| {
+                let path = dir.join(name);
+                let ok = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age < Duration::from_secs(24 * 3600));
+                !ok
+            })
+            .map(|(name, url)| (name.to_string(), url.to_string()))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(25))
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) Breadweb/0.1")
