@@ -1117,6 +1117,10 @@ impl Shell {
                 crate::clipboard::write(&text, window.as_ref());
             }
             Some(web::Choice::Note { text, link, url }) => {
+                if self.private(tab) {
+                    self.say("Notes are not saved from Private spaces");
+                    return;
+                }
                 let page = self.pages.borrow().get(&tab).cloned();
                 if let Some(page) = page.filter(|_| link) {
                     let shell = Rc::downgrade(self);
@@ -1661,6 +1665,10 @@ impl Shell {
                 }
             }
             Action::Note => {
+                if self.state.borrow().space().private {
+                    self.say("Notes are not saved from Private spaces");
+                    return;
+                }
                 let shown = self.state.borrow().space().active;
                 let tab = shown.and_then(|id| self.state.borrow().tab(id).cloned());
                 let tab = tab.filter(|t| web::origin(&t.url).is_some());

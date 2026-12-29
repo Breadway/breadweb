@@ -4,9 +4,6 @@ use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, time::Syst
 
 use serde_json::json;
 
-/// Nobody wants a whole book in a note.
-const LONGEST: usize = 20_000;
-
 fn folder() -> PathBuf {
     let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
     data.filter(|p| p.is_absolute())
@@ -19,10 +16,7 @@ fn folder() -> PathBuf {
 
 /// What a note says: what was selected, and where it is from.
 pub fn body(selected: &str, title: &str, url: &str) -> String {
-    let mut selected = selected.trim();
-    if let Some((end, _)) = selected.char_indices().nth(LONGEST) {
-        selected = &selected[..end];
-    }
+    let selected = selected.trim();
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let from = match title.as_str() {
         "" => url.to_owned(),
@@ -65,7 +59,7 @@ mod tests {
         assert_eq!(body("", "A\n page", url), "A page\nhttps://a.test/");
         assert_eq!(body(" rye ", "", url), "rye\n\nhttps://a.test/");
         assert_eq!(body("", url, url), url);
-        let long = "é".repeat(LONGEST + 5);
-        assert_eq!(body(&long, "", "u").chars().count(), LONGEST + 3);
+        let long = "é".repeat(25_000);
+        assert_eq!(body(&long, "", "u").chars().count(), 25_003);
     }
 }
