@@ -125,6 +125,8 @@ const STYLES: [(&str, &str); 4] = [
     ("pin", "Digits"),
 ];
 
+type UnlockHooks = (Box<dyn FnOnce()>, Box<dyn FnOnce()>);
+
 pub struct Passwords {
     window: slint::Weak<MainWindow>,
     /// The page that was shown when the panel opened.
@@ -165,6 +167,7 @@ pub struct Passwords {
     hinted: Cell<Option<Instant>>,
     /// A login that could be saved, and the page it was used on.
     offered: RefCell<Option<(Rc<Page>, Value)>>,
+    offer_saving: Cell<bool>,
     offer_left: Timer,
     /// Sites that are never asked about.
     never: PathBuf,
@@ -172,7 +175,7 @@ pub struct Passwords {
     clipboard: RefCell<Option<Child>>,
     clearing: Timer,
     /// What waits for the vault to open, or for the panel to be given up.
-    unlock_hooks: RefCell<Option<(Box<dyn FnOnce()>, Box<dyn FnOnce()>)>>,
+    unlock_hooks: RefCell<Option<UnlockHooks>>,
 }
 
 impl Passwords {
@@ -205,6 +208,7 @@ impl Passwords {
             made: Cell::default(),
             hinted: Cell::default(),
             offered: RefCell::default(),
+            offer_saving: Cell::default(),
             offer_left: Timer::default(),
             never,
             filled: Cell::default(),
@@ -1139,8 +1143,7 @@ impl Passwords {
     }
 
     fn never_saved(&self) -> Vec<String> {
-        let text = std::fs::read(&self.never).unwrap_or_default();
-        serde_json::from_slice(&text).unwrap_or_default()
+        crate::store::load_json(&self.never).unwrap_or_default()
     }
 
     /// A form was sent with a name and password: offer to keep them.
@@ -1193,6 +1196,7 @@ impl Passwords {
                 ui.set_offer_open(true);
             });
             *me.offered.borrow_mut() = Some((page, save));
+            me.offer_saving.set(false);
             let weak = Rc::downgrade(&me);
             me.offer_left
                 .start(TimerMode::SingleShot, OFFERED, move || {
@@ -1205,6 +1209,7 @@ impl Passwords {
 
     pub fn drop_offer(&self) {
         self.offer_left.stop();
+        self.offer_saving.set(false);
         self.offered.borrow_mut().take();
         self.ui(|ui| ui.set_offer_open(false));
     }
@@ -1218,7 +1223,7 @@ impl Passwords {
             let mut all = self.never_saved();
             all.push(site);
             let text = serde_json::Value::from(all).to_string();
-            if let Err(error) = std::fs::write(&self.never, text) {
+            if let Err(error) = crate::store::save_bytes(&self.never, text.as_bytes()) {
                 eprintln!("breadweb: the list of sites was not written: {error}");
             }
         }
@@ -1226,8 +1231,12 @@ impl Passwords {
     }
 
     fn accept_offer(self: &Rc<Self>) {
+        if self.offer_saving.replace(true) {
+            return;
+        }
         self.offer_left.stop();
         let Some((page, save)) = self.offered.borrow().clone() else {
+            self.offer_saving.set(false);
             return;
         };
         let me = Rc::downgrade(self);
@@ -1235,6 +1244,7 @@ impl Passwords {
             let Some(me) = me.upgrade() else {
                 return;
             };
+            me.offer_saving.set(false);
             match reply {
                 Ok(_) => me.drop_offer(),
                 // The panel asks for the master password, and goes on.

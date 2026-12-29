@@ -6,7 +6,8 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
@@ -46,8 +47,8 @@ fn few() -> usize {
     6
 }
 
-/// Takes the socket away again.
-pub struct Serving(PathBuf);
+/// Takes the socket away again, and holds the instance lock until then.
+pub struct Serving(PathBuf, #[allow(dead_code)] std::fs::File);
 
 impl Drop for Serving {
     fn drop(&mut self) {
@@ -55,13 +56,37 @@ impl Drop for Serving {
     }
 }
 
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
+
+fn instance_lock(path: &PathBuf) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .ok()?;
+    // SAFETY: the descriptor belongs to the file for the life of this call.
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+        Some(file)
+    } else {
+        None
+    }
+}
+
 /// `answer` runs on the window's thread.
 pub fn start(answer: fn(Request) -> Value) -> Option<Serving> {
-    let path = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("breadweb.sock");
-    // Another profile may have it. One that nobody answers is left from a crash.
-    if UnixStream::connect(&path).is_ok() {
-        return None;
-    }
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    let path = dir.join("breadweb.sock");
+    // One running copy per desktop session. The kernel releases the lock if it
+    // is killed, so a stale socket left by a crash can be replaced safely.
+    let lock = instance_lock(&dir.join("breadweb.lock"))?;
     let _ = std::fs::remove_file(&path);
     let made = UnixListener::bind(&path).and_then(|socket| {
         std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600))?;
@@ -86,7 +111,7 @@ pub fn start(answer: fn(Request) -> Value) -> Option<Serving> {
             });
         }
     });
-    Some(Serving(path))
+    Some(Serving(path, lock))
 }
 
 fn talk(mut stream: UnixStream, answer: fn(Request) -> Value) -> std::io::Result<()> {

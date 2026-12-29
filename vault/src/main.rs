@@ -586,12 +586,23 @@ fn main() -> Result<()> {
         .block_on(run())
 }
 
+fn instance_lock(path: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    // SAFETY: the descriptor is valid for the life of this call.
+    let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    ensure!(held, "it is already running");
+    Ok(file)
+}
+
 async fn run() -> Result<()> {
     let path = socket()?;
-    ensure!(
-        UnixStream::connect(&path).await.is_err(),
-        "it is already running"
-    );
+    let _lock = instance_lock(&path.with_file_name("vault.lock"))?;
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     let minutes = std::env::var("BREADWEB_VAULT_MINUTES").ok();
