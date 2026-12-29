@@ -2702,6 +2702,12 @@ impl Shell {
                     settings.sponsorblock,
                 ),
                 switch(
+                    "seqta-dark",
+                    "SEQTA dark mode",
+                    "Midnight styling for SEQTA Learn",
+                    settings.seqta_dark,
+                ),
+                switch(
                     "https",
                     "HTTPS only",
                     "Open every page over a secure connection",
@@ -2809,6 +2815,7 @@ impl Shell {
                 "suggestions" => &mut all.suggestions,
                 "ads" => &mut all.block_ads,
                 "sponsor" => &mut all.sponsorblock,
+                "seqta-dark" => &mut all.seqta_dark,
                 "https" => &mut all.https_only,
                 "dnt" => &mut all.do_not_track,
                 "logins" => &mut all.offer_logins,
@@ -2922,6 +2929,7 @@ impl Shell {
         let pages: Vec<_> = self.pages.borrow().values().cloned().collect();
         for page in pages {
             page.follow_look();
+            page.seqta_dark();
         }
     }
 

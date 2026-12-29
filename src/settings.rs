@@ -27,6 +27,7 @@ pub struct Settings {
     pub ads_allowed: Vec<String>,
     pub do_not_track: bool,
     pub sponsorblock: bool,
+    pub seqta_dark: bool,
     /// The name of a search engine in `words`.
     pub engine: String,
     pub suggestions: bool,
@@ -49,6 +50,7 @@ impl Default for Settings {
             ads_allowed: Vec::new(),
             do_not_track: true,
             sponsorblock: true,
+            seqta_dark: false,
             engine: "Google".into(),
             suggestions: true,
             reopen_tabs: true,
