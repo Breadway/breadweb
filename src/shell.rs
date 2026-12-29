@@ -161,7 +161,7 @@ impl Shell {
                 state
             }
             Err(error) => {
-                let kept = profile.join("spaces.json.broken");
+                let kept = crate::store::broken_path(&file);
                 eprintln!(
                     "breadweb: spaces.json: {error}. It is kept as {}",
                     kept.display()

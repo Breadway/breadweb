@@ -46,16 +46,29 @@ pub fn save_json<T: Serialize>(file: &Path, value: &T) -> std::io::Result<()> {
     save_bytes(file, &bytes)
 }
 
+/// A fresh name for an unreadable file, without replacing an earlier copy.
+pub fn broken_path(file: &Path) -> PathBuf {
+    let first = PathBuf::from(format!("{}.broken", file.display()));
+    if !first.exists() {
+        return first;
+    }
+    for number in 1.. {
+        let next = PathBuf::from(format!("{}.broken.{number}", file.display()));
+        if !next.exists() {
+            return next;
+        }
+    }
+    first
+}
+
 /// Loads JSON, keeping a copy of an unreadable file instead of silently losing it.
 pub fn load_json<T: DeserializeOwned>(file: &Path) -> Option<T> {
     let text = fs::read_to_string(file).ok()?;
     match serde_json::from_str(&text) {
         Ok(value) => Some(value),
         Err(error) => {
-            let broken: PathBuf = PathBuf::from(format!("{}.broken", file.display()));
-            if !broken.exists() {
-                let _ = fs::copy(file, &broken);
-            }
+            let broken = broken_path(file);
+            let _ = fs::copy(file, &broken);
             eprintln!(
                 "breadweb: {} could not be read ({error}); a copy is kept as {}",
                 file.display(),
@@ -81,6 +94,12 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.join("test.json.broken")).unwrap(),
             "{not json"
+        );
+        fs::write(&file, "also bad").unwrap();
+        assert_eq!(load_json::<Vec<String>>(&file), None);
+        assert_eq!(
+            fs::read_to_string(dir.join("test.json.broken.1")).unwrap(),
+            "also bad"
         );
         save_json(&file, &vec!["one".to_string()]).unwrap();
         assert_eq!(

@@ -268,13 +268,17 @@ impl PasskeyFlow {
             me.passwords.unlock_for(
                 page,
                 move || {
-                    if let Some(me) = opened.upgrade() {
+                    if let Some(me) = opened.upgrade()
+                        && me.current(serial)
+                    {
                         me.passwords.close();
                         me.after_unlock();
                     }
                 },
                 move || {
-                    if let Some(me) = cancelled.upgrade() {
+                    if let Some(me) = cancelled.upgrade()
+                        && me.current(serial)
+                    {
                         me.abort("NotAllowedError", "The passkey request was cancelled");
                     }
                 },

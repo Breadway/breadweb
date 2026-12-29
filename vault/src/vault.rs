@@ -525,16 +525,20 @@ impl Vault {
             base_url: server(address)?,
             ..Config::default()
         };
-        // rbw reads the server and email from this file. Keep the old account
-        // working if the new login is refused, and only switch on success.
-        let previous = Config::load().ok();
-        config.save()?;
-
         let password = locked(password)?;
         let kind = code
             .map(|(kind, _)| TwoFactorProviderType::try_from(u64::from(kind)))
             .transpose()?;
         let code = code.map(|(_, code)| code.trim());
+        // rbw reads the server and email from this file. Keep the old account
+        // working on every failure, and only switch on success.
+        let previous = Config::load().ok();
+        let restore = || {
+            if let Some(old) = &previous {
+                let _ = old.save();
+            }
+        };
+        config.save()?;
         let answer = rbw::actions::login(&email, password.clone(), code, kind).await;
         let (access, refresh, kdf, iterations, memory, parallelism, key) = match answer {
             Ok(all) => all,
@@ -548,16 +552,17 @@ impl Vault {
                     (TwoFactorProviderType::Yubikey, "your YubiKey"),
                 ];
                 let usable = known.into_iter().find(|(k, _)| providers.contains(k));
-                let (kind, from) = usable.context(
-                    "this account needs a second step that is not supported, such as a passkey",
-                )?;
+                let Some((kind, from)) = usable else {
+                    restore();
+                    anyhow::bail!(
+                        "this account needs a second step that is not supported, such as a passkey"
+                    );
+                };
                 self.config = config;
                 return Ok(LoggedIn::Code(kind as u32, from));
             }
             Err(error) => {
-                if let Some(old) = previous {
-                    let _ = old.save();
-                }
+                restore();
                 return Err(error.into());
             }
         };
@@ -572,16 +577,24 @@ impl Vault {
             ..Db::default()
         };
         if let Err(error) = fetch(&mut db).await {
-            if let Some(old) = previous {
-                let _ = old.save();
-            }
+            restore();
             return Err(error);
         }
-        db.save(&config.server_name(), &email)?;
+        if let Err(error) = db.save(&config.server_name(), &email) {
+            restore();
+            return Err(error.into());
+        }
+        let open = match unlock_with(&db, &email, &password) {
+            Ok(open) => open,
+            Err(error) => {
+                restore();
+                return Err(error);
+            }
+        };
         self.lock();
         self.db = None;
         self.config = config;
-        self.open = Some(unlock_with(&db, &email, &password)?);
+        self.open = Some(open);
         self.db = Some(db);
         self.raw_passkeys = None;
         Ok(LoggedIn::Yes)

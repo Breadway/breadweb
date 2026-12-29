@@ -206,8 +206,7 @@ pub fn init(profile: &Path) {
                 continue;
             }
             let path = cache_dir(&profile).join(&name);
-            let new = path.with_extension("new");
-            if fs::write(&new, text).is_ok() && fs::rename(&new, &path).is_ok() {
+            if crate::store::save_bytes(&path, text.as_bytes()).is_ok() {
                 changed = true;
             }
         }

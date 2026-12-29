@@ -3,6 +3,7 @@
 use std::{
     fs,
     io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -23,32 +24,62 @@ fn usable(url: &str) -> bool {
 }
 
 #[cfg(not(test))]
-enum HistorySave {
-    Write(PathBuf, Vec<Visit>),
-    Flush(std::sync::mpsc::Sender<()>),
+struct HistorySave {
+    latest: Option<(PathBuf, Vec<Visit>)>,
+    generation: u64,
+    saved: u64,
+    waiters: Vec<(u64, std::sync::mpsc::Sender<()>)>,
 }
 
 #[cfg(not(test))]
-fn history_saver() -> &'static std::sync::mpsc::Sender<HistorySave> {
-    use std::sync::{OnceLock, mpsc};
-    static SAVER: OnceLock<mpsc::Sender<HistorySave>> = OnceLock::new();
-    SAVER.get_or_init(|| {
-        let (send, receive) = mpsc::channel::<HistorySave>();
-        std::thread::spawn(move || {
-            while let Ok(message) = receive.recv() {
-                match message {
-                    HistorySave::Write(file, visits) => {
-                        if let Err(error) = save_json(&file, &visits) {
-                            eprintln!("breadweb: could not save history: {error}");
-                        }
+static HISTORY: std::sync::OnceLock<(std::sync::Mutex<HistorySave>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(test))]
+fn history() -> &'static (std::sync::Mutex<HistorySave>, std::sync::Condvar) {
+    HISTORY.get_or_init(|| {
+        let pair = (
+            std::sync::Mutex::new(HistorySave {
+                latest: None,
+                generation: 0,
+                saved: 0,
+                waiters: Vec::new(),
+            }),
+            std::sync::Condvar::new(),
+        );
+        // The thread refers to the same statics once HISTORY is initialized.
+        std::thread::spawn(|| {
+            loop {
+                let Some((lock, wake)) = HISTORY.get() else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                };
+                let (file, visits, generation) = {
+                    let mut state = lock.lock().unwrap();
+                    while state.latest.is_none() {
+                        state = wake.wait(state).unwrap();
                     }
-                    HistorySave::Flush(done) => {
-                        let _ = done.send(());
-                    }
+                    let (file, visits) = state.latest.take().unwrap();
+                    (file, visits, state.generation)
+                };
+                if let Err(error) = save_json(&file, &visits) {
+                    eprintln!("breadweb: could not save history: {error}");
                 }
+                let mut state = lock.lock().unwrap();
+                state.saved = generation;
+                let (ready, waiting): (Vec<_>, Vec<_>) = state
+                    .waiters
+                    .drain(..)
+                    .partition(|(target, _)| *target <= generation);
+                state.waiters = waiting;
+                drop(state);
+                for (_, done) in ready {
+                    let _ = done.send(());
+                }
+                wake.notify_all();
             }
         });
-        send
+        pair
     })
 }
 
@@ -61,11 +92,13 @@ fn write_history(file: &Path, visits: &[Visit]) {
     }
     #[cfg(not(test))]
     {
-        if let Err(error) =
-            history_saver().send(HistorySave::Write(file.to_path_buf(), visits.to_vec()))
+        let (lock, wake) = history();
         {
-            eprintln!("breadweb: could not save history: {error}");
+            let mut state = lock.lock().unwrap();
+            state.latest = Some((file.to_path_buf(), visits.to_vec()));
+            state.generation += 1;
         }
+        wake.notify_all();
     }
 }
 
@@ -73,10 +106,18 @@ fn write_history(file: &Path, visits: &[Visit]) {
 pub fn flush_history() {
     #[cfg(not(test))]
     {
+        let (lock, wake) = history();
         let (done, wait) = std::sync::mpsc::channel();
-        if history_saver().send(HistorySave::Flush(done)).is_ok() {
-            let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
+        {
+            let mut state = lock.lock().unwrap();
+            let target = state.generation;
+            if state.saved >= target && state.latest.is_none() {
+                return;
+            }
+            state.waiters.push((target, done));
         }
+        wake.notify_all();
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
     }
 }
 
@@ -346,6 +387,7 @@ impl Bookmarks {
             let mut file = match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(&path)
             {
                 Ok(file) => file,

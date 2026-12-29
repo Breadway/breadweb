@@ -1024,8 +1024,7 @@ impl Passwords {
     }
 
     fn never_saved(&self) -> Vec<String> {
-        let text = std::fs::read(&self.never).unwrap_or_default();
-        serde_json::from_slice(&text).unwrap_or_default()
+        crate::store::load_json(&self.never).unwrap_or_default()
     }
 
     /// A form was sent with a name and password: offer to keep them.
@@ -1105,7 +1104,7 @@ impl Passwords {
             let mut all = self.never_saved();
             all.push(site);
             let text = serde_json::Value::from(all).to_string();
-            if let Err(error) = std::fs::write(&self.never, text) {
+            if let Err(error) = crate::store::save_bytes(&self.never, text.as_bytes()) {
                 eprintln!("breadweb: the list of sites was not written: {error}");
             }
         }
