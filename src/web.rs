@@ -1108,10 +1108,7 @@ impl Page {
     }
 
     pub fn key(self: &std::rc::Rc<Self>, text: &str, modifiers: u32, down: bool) {
-        let mut chars = text.chars();
-        if let Some(first) = chars.next()
-            && (chars.next().is_some() || first.len_utf16() > 1)
-        {
+        if is_text_commit(text) {
             if down && modifiers & (keys::CONTROL | keys::ALT) == 0 {
                 self.insert(text);
             }
@@ -1128,7 +1125,6 @@ impl Page {
             },
             modifiers,
             windows_key_code: key.code,
-            native_key_code: key.native,
             character: key.types,
             unmodified_character: key.types,
             ..Default::default()
@@ -2272,9 +2268,25 @@ wrap_life_span_handler! {
     }
 }
 
+fn is_text_commit(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| chars.next().is_some() || first.len_utf16() > 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emoji_and_multi_character_text_use_the_text_path() {
+        assert!(is_text_commit("😀"));
+        assert!(is_text_commit("e\u{301}"));
+        assert!(!is_text_commit("w"));
+        assert!(!is_text_commit("é"));
+        assert!(!is_text_commit(""));
+    }
 
     #[test]
     fn origins_are_what_pages_see() {

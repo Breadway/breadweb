@@ -655,8 +655,9 @@ impl Shell {
                 if let Some(origin) = url.as_deref().and_then(web::origin) {
                     if self.private(id) {
                         self.private_zooms.borrow_mut().insert(origin, factor);
-                    } else {
-                        self.settings.borrow_mut().set_zoom(&origin, factor);
+                    } else if let Err(error) = self.settings.borrow_mut().set_zoom(&origin, factor)
+                    {
+                        self.say(&error);
                     }
                 }
             }
@@ -1763,8 +1764,8 @@ impl Shell {
                     let shown = self.shown.get();
                     if shown.is_some_and(|id| self.private(id)) {
                         self.private_zooms.borrow_mut().insert(origin, next);
-                    } else {
-                        self.settings.borrow_mut().set_zoom(&origin, next);
+                    } else if let Err(error) = self.settings.borrow_mut().set_zoom(&origin, next) {
+                        self.say(&error);
                     }
                     page.set_zoom(next);
                     self.refresh();
@@ -2027,13 +2028,10 @@ impl Shell {
                 *self.suggestions.borrow_mut() = list;
                 let text = self.suggest_text.borrow().clone();
                 self.render_hits(&text);
-                if let Some(choice) = selected
-                    && let Some(at) = self.choices.borrow().iter().position(|c| *c == choice)
-                {
-                    self.choice.set(at);
-                    if let Some(window) = self.window.upgrade() {
-                        window.set_hit(at as i32);
-                    }
+                let at = kept_hit(&self.choices.borrow(), selected.as_ref());
+                self.choice.set(at);
+                if let Some(window) = self.window.upgrade() {
+                    window.set_hit(at as i32);
                 }
             }
         }
@@ -3322,6 +3320,12 @@ fn update_rows(rows: &VecModel<TabItem>, wanted: Vec<TabItem>) -> bool {
     leaving
 }
 
+fn kept_hit(choices: &[Choice], previous: Option<&Choice>) -> usize {
+    previous
+        .and_then(|choice| choices.iter().position(|c| c == choice))
+        .unwrap_or(0)
+}
+
 fn name<'a>(title: &'a str, url: &'a str) -> &'a str {
     if title.is_empty() {
         words::short(url)
@@ -3393,5 +3397,21 @@ mod tests {
         assert!(!update_rows(&rows, vec![tab(3), tab(1), tab(2)]));
         let same = [(3, false, false), (1, false, false), (2, false, false)];
         assert_eq!(told(&rows), same);
+    }
+
+    #[test]
+    fn a_late_suggestion_keeps_the_selected_result() {
+        let local = Choice::Go("https://local.test/".into());
+        let choices = vec![
+            Choice::Go("https://search.test/".into()),
+            Choice::Go("https://other.test/".into()),
+            local.clone(),
+        ];
+        assert_eq!(kept_hit(&choices, Some(&local)), 2);
+        assert_eq!(
+            kept_hit(&choices, Some(&Choice::Go("https://gone.test/".into()))),
+            0
+        );
+        assert_eq!(kept_hit(&choices, None), 0);
     }
 }

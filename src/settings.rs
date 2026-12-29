@@ -100,14 +100,14 @@ impl Settings {
         self.zooms.get(origin).copied().unwrap_or(1.0)
     }
 
-    pub fn set_zoom(&mut self, origin: &str, zoom: f64) {
+    pub fn set_zoom(&mut self, origin: &str, zoom: f64) -> Result<(), String> {
         if (zoom - 1.0).abs() < 0.001 {
             self.zooms.remove(origin);
         } else {
             self.zooms
                 .insert(origin.to_owned(), (zoom * 100.0).round() / 100.0);
         }
-        let _ = self.save();
+        self.save()
     }
 }
 
@@ -123,7 +123,7 @@ mod tests {
         let mut s = Settings::load(&dir);
         assert_eq!(s.zoom("https://a.test"), 1.0);
         assert!(s.block_ads);
-        s.set_zoom("https://a.test", 1.25);
+        assert!(s.set_zoom("https://a.test", 1.25).is_ok());
         s.https_only = true;
         assert!(s.save().is_ok());
         let back = Settings::load(&dir);
@@ -134,6 +134,27 @@ mod tests {
         fs::write(dir.join("settings.json"), r#"{"block_ads":false}"#).unwrap();
         let old = Settings::load(&dir);
         assert!(!old.block_ads && old.reopen_tabs && old.engine == "Google");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_save_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("breadweb-settings-error-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        let file = locked.join("settings.json");
+        let mut s = Settings::load(&dir);
+        s.file = file.clone();
+        s.engine = "DuckDuckGo".into();
+        assert!(s.save().is_err());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(s.save().is_ok());
+        let loaded: Settings = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(loaded.engine, "DuckDuckGo");
         fs::remove_dir_all(dir).unwrap();
     }
 }
