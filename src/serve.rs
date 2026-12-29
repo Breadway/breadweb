@@ -56,7 +56,6 @@ impl Drop for Serving {
     }
 }
 
-#[link(name = "c")]
 unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
 }
