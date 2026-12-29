@@ -8,6 +8,7 @@ mod gpu;
 mod history;
 mod icons;
 mod keys;
+mod notes;
 mod passkey;
 mod passkeys;
 mod passwords;

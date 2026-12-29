@@ -101,7 +101,7 @@ pub fn passkey(message: &ProcessMessage) -> Option<PasskeyMsg> {
     Some(PasskeyMsg { event, data })
 }
 
-fn token() -> String {
+pub fn token() -> String {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     if let Ok(mut source) = std::fs::File::open("/dev/urandom")

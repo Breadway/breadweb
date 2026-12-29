@@ -412,6 +412,7 @@ export component MainWindow inherits Window {
 
     // Files that pages save
     in property <[SaveItem]> saves;
+    // Something to tell for a moment.
     in property <string> said;
     in property <bool> saying;
     callback save-opened(index: int);

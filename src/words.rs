@@ -45,6 +45,8 @@ pub enum Action {
     Print,
     Reader,
     SavePage,
+    /// Keep the page, or what is selected on it, as a note.
+    Note,
 }
 
 pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Action> {
@@ -74,6 +76,7 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
         (true, false, true) if c == 'r' => Some(Action::ReloadHard),
         (true, false, true) if c == 't' => Some(Action::ReopenTab),
         (true, false, true) if c == 'n' => Some(Action::PrivateSpace),
+        (true, false, true) if c == 'u' => Some(Action::Note),
         (true, false, true) if c == 'b' => Some(Action::AdsHere),
         (true, false, true) if c == 'd' => Some(Action::BookmarkPage),
         (true, false, true) if c == 'o' => Some(Action::Bookmarks),

@@ -16,6 +16,7 @@ buf = io.BytesIO(); w = wave.open(buf, "wb"); w.setnchannels(1); w.setsampwidth(
 w.writeframes(b"".join(struct.pack("<h", int(3000*math.sin(i/3))) for i in range(8000*20))); w.close()
 PAGES = {
  "/zoom": "<title>z</title><script>const f=()=>document.title='ratio '+devicePixelRatio.toFixed(2);onresize=f;f()</script>",
+ "/words": "<title>Rye loaf</title><body style='margin:0;font:40px sans-serif'><div style='height:60px'>sourdough</div><a href=/other style='position:absolute;top:150px;left:0;width:300px;height:100px'>a recipe</a>",
  "/geo": "<title>geo</title><body style='margin:0'><button style='width:300px;height:100px' onclick=\"navigator.geolocation.getCurrentPosition(()=>document.title='place ok',e=>document.title='place '+e.code)\">x</button>",
  "/sound": "<title>quiet</title><body style='margin:0'><audio id=a loop src=/tone.wav></audio><button style='width:300px;height:100px' onclick=\"a.play().then(()=>document.title='playing',e=>document.title='no '+e)\">x</button>",
 }
@@ -58,6 +59,21 @@ try:
     for _ in range(5): pointer.tap("down")
     pointer.tap("enter"); time.sleep(1); shot("muted")
     check("the tab menu mutes a tab", read("spaces")["spaces"][0]["tabs"][-1].get("muted") is True, read("spaces")["spaces"][0]["tabs"])
+    def notes():
+        f = os.environ["HOME"]+"/.local/share/breadpad/notes.jsonl"
+        return [json.loads(l) for l in open(f)] if os.path.exists(f) else []
+    SHIFT = scope["SHIFT"]
+    go(here+"/words"); expect("a page to keep", r"^Rye loaf", 8); time.sleep(.5)
+    pointer.tap("u",CTRL,SHIFT); time.sleep(.8); shot("note")
+    kept = notes(); check("a page is kept as a note", len(kept)==1 and kept[0]["body"]==f"Rye loaf\n{here}/words" and kept[0]["type"]=="note", kept)
+    pointer.click(*at(60,30)); time.sleep(.05); pointer.click(*at(60,30)); time.sleep(.4)
+    pointer.tap("u",CTRL,SHIFT); time.sleep(.8)
+    check("what is selected is kept with it", notes()[-1]["body"]==f"sourdough\n\nRye loaf\n{here}/words", notes()[-1])
+    pointer.click(*at(60,200),RIGHT); time.sleep(.5); shot("note-menu")
+    for _ in range(5): pointer.tap("down")
+    pointer.tap("enter"); time.sleep(.8)
+    check("a link is kept from its menu", notes()[-1]["body"]==f"a recipe\n{here}/other", notes()[-1])
+    time.sleep(3); shot("note-said")
     go(here+"/slow.bin"); time.sleep(2); shot("downloading")
     pointer.click(240-104+16, 1145-0-25); time.sleep(1.2); shot("paused")
     d = read("downloads"); check("a download can be paused", isinstance(d,list) and d and d[0]["paused"], d)
