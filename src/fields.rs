@@ -104,10 +104,10 @@ pub fn passkey(message: &ProcessMessage) -> Option<PasskeyMsg> {
 fn token() -> String {
     use std::io::Read;
     let mut bytes = [0u8; 16];
-    if let Ok(mut source) = std::fs::File::open("/dev/urandom") {
-        if source.read_exact(&mut bytes).is_ok() {
-            return bytes.iter().map(|b| format!("{b:02x}")).collect();
-        }
+    if let Ok(mut source) = std::fs::File::open("/dev/urandom")
+        && source.read_exact(&mut bytes).is_ok()
+    {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
