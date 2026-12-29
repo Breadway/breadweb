@@ -475,10 +475,10 @@ impl PasskeyFlow {
             get.choices.get(row).cloned()
         };
         let Some(choice) = choice else { return };
-        if let Some(active) = self.active.borrow_mut().as_mut() {
-            if let Spec::Get(get) = &mut active.spec {
-                get.chosen = Some((choice.cipher_id.clone(), choice.index));
-            }
+        if let Some(active) = self.active.borrow_mut().as_mut()
+            && let Spec::Get(get) = &mut active.spec
+        {
+            get.chosen = Some((choice.cipher_id.clone(), choice.index));
         }
         self.ui(|ui| {
             ui.set_mode("working".into());
@@ -587,10 +587,10 @@ impl PasskeyFlow {
             "backupEligibility": true,
             "backupState": true,
         });
-        if let Some(handle) = user_handle {
-            if discoverable || !handle.is_empty() {
-                credential["userHandle"] = handle.into();
-            }
+        if let Some(handle) = user_handle
+            && (discoverable || !handle.is_empty())
+        {
+            credential["userHandle"] = handle.into();
         }
         // The counter is in a second step, once the call returns.
         let weak = Rc::downgrade(self);
@@ -603,7 +603,7 @@ impl PasskeyFlow {
                 active.auth_id = Some(id.clone());
                 active.page.clone()
             };
-            let weak2 = Rc::downgrade(&me);
+            let weak2 = Rc::downgrade(me);
             page.devtools_call(
                 "WebAuthn.addCredential",
                 json!({ "authenticatorId": id, "credential": credential }),
@@ -791,10 +791,10 @@ impl PasskeyFlow {
             }
             return;
         }
-        if let Some(counter) = asserted {
-            if ok {
-                self.remember_counter(&counter);
-            }
+        if let Some(counter) = asserted
+            && ok
+        {
+            self.remember_counter(&counter);
         }
         if let Some(active) = self.active.borrow_mut().as_mut() {
             active.done_ok = Some(ok);

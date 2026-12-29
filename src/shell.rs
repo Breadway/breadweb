@@ -661,7 +661,7 @@ impl Shell {
                 }
                 return;
             }
-            Event::DevtoolsEvent { method, params } => {
+            Event::Devtools { method, params } => {
                 let page = self.pages.borrow().get(&id).cloned();
                 if let Some(page) = page {
                     self.passkeys.devtools_event(&page, &method, params);
@@ -2136,16 +2136,14 @@ impl Shell {
                     self.history.borrow_mut().remove(&url);
                 }
             }
-            Some(LibraryChoice::Path(path)) => {
-                if mode == "downloads" {
-                    self.downloads.borrow_mut().remove(&path.to_string_lossy());
-                    let active = self.saves.borrow().iter().position(|s| s.path == path);
-                    if let Some(at) = active {
-                        self.dismiss_save(at);
-                    }
+            Some(LibraryChoice::Path(path)) if mode == "downloads" => {
+                self.downloads.borrow_mut().remove(&path.to_string_lossy());
+                let active = self.saves.borrow().iter().position(|s| s.path == path);
+                if let Some(at) = active {
+                    self.dismiss_save(at);
                 }
             }
-            None => {}
+            Some(LibraryChoice::Path(_)) | None => {}
         }
         self.refresh_library();
     }
