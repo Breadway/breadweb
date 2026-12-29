@@ -164,10 +164,16 @@ impl History {
             .collect()
     }
 
-    pub fn remove(&mut self, url: &str) {
-        let before = self.visits.len();
-        self.visits.retain(|v| v.url != url);
-        if self.visits.len() != before {
+    pub fn remove(&mut self, url: &str) -> Option<(usize, Visit)> {
+        let at = self.visits.iter().position(|v| v.url == url)?;
+        let removed = self.visits.remove(at);
+        write_history(&self.file, &self.visits);
+        Some((at, removed))
+    }
+
+    pub fn restore(&mut self, at: usize, visit: Visit) {
+        if !self.visits.iter().any(|v| v.url == visit.url) {
+            self.visits.insert(at.min(self.visits.len()), visit);
             write_history(&self.file, &self.visits);
         }
     }
@@ -233,10 +239,16 @@ impl Bookmarks {
         true
     }
 
-    pub fn remove(&mut self, url: &str) {
-        let before = self.items.len();
-        self.items.retain(|b| b.url != url);
-        if self.items.len() != before {
+    pub fn remove(&mut self, url: &str) -> Option<(usize, Bookmark)> {
+        let at = self.items.iter().position(|b| b.url == url)?;
+        let removed = self.items.remove(at);
+        self.save();
+        Some((at, removed))
+    }
+
+    pub fn restore(&mut self, at: usize, bookmark: Bookmark) {
+        if !self.contains(&bookmark.url) {
+            self.items.insert(at.min(self.items.len()), bookmark);
             self.save();
         }
     }
