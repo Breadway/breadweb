@@ -221,6 +221,16 @@ fn launch_addresses(
     addresses
 }
 
+/// Where CEF's resource files are: beside the executable in a build tree, or
+/// in bakery's data directory (`$prefix/share/breadweb`).
+fn cef_resources(exe_dir: &std::path::Path) -> Option<PathBuf> {
+    if exe_dir.join("resources.pak").is_file() {
+        return Some(exe_dir.to_path_buf());
+    }
+    let share = exe_dir.parent()?.join("share").join("breadweb");
+    share.join("resources.pak").is_file().then_some(share)
+}
+
 fn profile() -> anyhow::Result<PathBuf> {
     if let Some(folder) = std::env::var_os("BREADWEB_PROFILE") {
         return Ok(std::path::absolute(folder)?);
@@ -322,13 +332,23 @@ fn main() -> anyhow::Result<()> {
     let folder = profile
         .to_str()
         .context("the profile's path is not UTF-8")?;
-    let settings = Settings {
+    let mut settings = Settings {
         windowless_rendering_enabled: 1,
         external_message_pump: 1,
         root_cache_path: folder.into(),
         cache_path: folder.into(),
         ..Default::default()
     };
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(cef_resources))
+        .flatten()
+    {
+        let resources = dir.to_string_lossy().into_owned();
+        let locales = dir.join("locales").to_string_lossy().into_owned();
+        settings.resources_dir_path = resources.as_str().into();
+        settings.locales_dir_path = locales.as_str().into();
+    }
 
     let mut graphics = WGPUSettings::default();
     graphics.backends = wgpu::Backends::VULKAN;
@@ -453,6 +473,23 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn cef_resources_are_found_beside_the_binary_or_in_bakery_share() {
+        let root = std::env::temp_dir().join(format!("breadweb-cef-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(cef_resources(&bin), None);
+        std::fs::write(bin.join("resources.pak"), b"pak").unwrap();
+        assert_eq!(cef_resources(&bin), Some(bin.clone()));
+        std::fs::remove_file(bin.join("resources.pak")).unwrap();
+        let share = root.join("share/breadweb");
+        std::fs::create_dir_all(&share).unwrap();
+        std::fs::write(share.join("resources.pak"), b"pak").unwrap();
+        assert_eq!(cef_resources(&bin), Some(share));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn every_launch_address_is_kept_in_order() {
