@@ -269,6 +269,7 @@ impl Shell {
         on!(on_go_back, |shell| shell.act(Action::Back));
         on!(on_go_forward, |shell| shell.act(Action::Forward));
         on!(on_reload, |shell| shell.act(Action::Reload));
+        on!(on_stop_loading, |shell| shell.act(Action::Stop));
         on!(on_new_tab, |shell| shell.act(Action::NewTab));
         on!(on_edit_address, |shell| shell.act(Action::Address));
         on!(on_new_space, |shell| shell.act(Action::NewSpace));
@@ -338,6 +339,14 @@ impl Shell {
             lib.on_chosen(move |i| {
                 if let Some(shell) = shell.upgrade() {
                     shell.library_chosen(i.max(0) as usize);
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_chosen_new(move |i, background| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.library_chosen_new(i.max(0) as usize, background);
                 }
             });
         }
@@ -1613,6 +1622,18 @@ impl Shell {
                     page.reload();
                 }
             }
+            Action::ReloadHard => {
+                if let Some(page) = page {
+                    page.reload_hard();
+                }
+            }
+            Action::OpenFile => {
+                self.choose_file(crate::files::Want::One, "Open file", &[], |shell, path| {
+                    if let Ok(url) = url::Url::from_file_path(&path) {
+                        shell.open(url.as_str());
+                    }
+                });
+            }
             Action::Back => {
                 if let Some(page) = page {
                     page.back();
@@ -2151,6 +2172,11 @@ impl Shell {
             return true;
         }
         let count = self.library_choices.borrow().len();
+        if is(Key::Return) && control {
+            let hit = ui.get_hit().max(0) as usize;
+            self.library_chosen_new(hit, shift);
+            return true;
+        }
         if is(Key::Return) {
             let hit = ui.get_hit().max(0) as usize;
             self.library_chosen(hit);
@@ -2296,6 +2322,19 @@ impl Shell {
                 }
             }
             None => {}
+        }
+    }
+
+    fn library_chosen_new(self: &Rc<Self>, i: usize, background: bool) {
+        let choice = self.library_choices.borrow().get(i).cloned();
+        if let Some(LibraryChoice::Open(url)) = choice {
+            self.close_library();
+            let from = {
+                let state = self.state.borrow();
+                state.space().active.filter(|_| !background)
+            };
+            self.state.borrow_mut().add_tab(&url, from, !background);
+            self.show();
         }
     }
 

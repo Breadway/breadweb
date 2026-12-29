@@ -375,6 +375,7 @@ export component MainWindow inherits Window {
     callback go-back();
     callback go-forward();
     callback reload();
+    callback stop-loading();
     callback show-tab(id: int);
     callback close-tab(id: int);
     callback new-tab();
@@ -874,7 +875,17 @@ export component MainWindow inherits Window {
                             spacing: Theme.space-tight;
                             IconButton { icon: "back"; label: "Back"; nudge: -5px; enabled: root.can-go-back; clicked => { root.go-back(); } }
                             IconButton { icon: "forward"; label: "Forward"; nudge: 5px; enabled: root.can-go-forward; clicked => { root.go-forward(); } }
-                            IconButton { property <int> turns; icon: "reload"; label: "Reload"; enabled: root.has-page; turn: turns * 360deg; clicked => { self.turns += 1; root.reload(); } }
+                            IconButton {
+                                property <int> turns;
+                                icon: root.page-loading ? "x" : "reload";
+                                label: root.page-loading ? "Stop loading" : "Reload";
+                                enabled: root.has-page;
+                                turn: root.page-loading ? 0deg : turns * 360deg;
+                                clicked => {
+                                    if (root.page-loading) { root.stop-loading(); }
+                                    else { self.turns += 1; root.reload(); }
+                                }
+                            }
                         }
                         HorizontalLayout {
                             IconButton { icon: "settings"; label: "Settings"; clicked => { root.open-settings(); } }
