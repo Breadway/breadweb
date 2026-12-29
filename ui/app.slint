@@ -998,6 +998,11 @@ export component MainWindow inherits Window {
                     list := Flickable {
                         vertical-stretch: 1;
                         content-height: rows.preferred-height;
+                        property <int> selected: root.active-row;
+                        changed selected => {
+                            // Keep the chosen tab in view when switching by keyboard.
+                            self.scroll-to({ x: 0px, y: max(0px, (selected + 1) * 38px - self.height) }, ScrollBehavior.instant);
+                        }
                         Rectangle {
                             x: root.list-shift * 60px;
                             y: 0;
@@ -1055,7 +1060,7 @@ export component MainWindow inherits Window {
                         border-radius: Theme.radius-control;
                         background: open.has-hover ? Theme.raise2 : Theme.raise;
                         clip: true;
-                        animate background { duration: Theme.fade; }
+                            animate background { duration: Theme.fade; }
                         accessible-role: button;
                         accessible-label: save.name + ", " + save.note;
                         accessible-action-default => { root.save-opened(i); }
@@ -1087,19 +1092,32 @@ export component MainWindow inherits Window {
                     }
 
                     HorizontalLayout {
-                        horizontal-stretch: 1;
+                        height: 32px;
                         spacing: Theme.space-tight;
-                        alignment: center;
-                        for space[i] in root.spaces: SpaceButton {
-                            space: space;
-                            index: i;
-                            dragging: root.space-drag-from == i;
-                            drop: (root.space-drag-moved) && (root.space-drag-at == i) && (root.space-drag-from != i);
-                            show => { root.show-space(space.id); }
-                            pressed(x) => { root.space-pressed(i, x); }
-                            dragged(x) => { root.space-dragged(i, x); }
-                            released => { root.space-released(i); }
-                            menu => { root.edit-space(space.id); }
+                        strip := Flickable {
+                            horizontal-stretch: 1;
+                            height: 32px;
+                            interactive: true;
+                            mouse-drag-pan-enabled: true;
+                            content-width: root.spaces.length * 36px - 4px;
+                            content-height: 32px;
+                            content-x: -clamp((root.active-space + 1) * 36px - self.width, 0px, max(0px, self.content-width - self.width));
+                            HorizontalLayout {
+                                width: parent.content-width;
+                                height: parent.height;
+                                spacing: Theme.space-tight;
+                                for space[i] in root.spaces: SpaceButton {
+                                    space: space;
+                                    index: i;
+                                    dragging: root.space-drag-from == i;
+                                    drop: (root.space-drag-moved) && (root.space-drag-at == i) && (root.space-drag-from != i);
+                                    show => { root.show-space(space.id); }
+                                    pressed(x) => { root.space-pressed(i, x); }
+                                    dragged(x) => { root.space-dragged(i, x); }
+                                    released => { root.space-released(i); }
+                                    menu => { root.edit-space(space.id); }
+                                }
+                            }
                         }
                         IconButton { icon: "plus"; label: "New space"; glyph: 18px; clicked => { root.new-space(); } }
                     }
@@ -1163,7 +1181,7 @@ export component MainWindow inherits Window {
                 y: parent.height * 22% - (1 - root.ask-amount) * 16px;
                 transform-scale: 0.95 + root.ask-amount * 0.05;
                 width: min(640px, parent.width - 48px);
-                height: 2 * Theme.space-wider + Theme.size-field + root.hits.length * 44px;
+                height: min(2 * Theme.space-wider + Theme.size-field + root.hits.length * 44px, parent.height - parent.height * 22% - 24px);
                 animate height { duration: Theme.fade; easing: ease-out; }
                 clip: true;
                 border-radius: Theme.radius-panel;
@@ -1171,55 +1189,66 @@ export component MainWindow inherits Window {
                 border-width: 1px;
                 border-color: Theme.line-rest;
                 TouchArea { }
-                if root.hits.length > 0: Rectangle {
+                ask := Field {
                     x: Theme.space-wider;
-                    y: Theme.space-wider + Theme.size-field + 2px + root.hit * 44px;
+                    y: Theme.space-wider;
                     width: parent.width - 2 * Theme.space-wider;
-                    height: Theme.size-row;
-                    border-radius: Theme.radius-row;
-                    background: Theme.raise2;
-                    animate y { duration: Theme.fade; easing: ease-out; }
+                    height: Theme.size-field;
+                    background: transparent;
+                    font-size: Theme.text-input;
+                    hint: "Search or go to";
+                    text <=> root.ask-text;
+                    edited(text) => { root.ask-edited(text); }
                 }
-                VerticalLayout {
-                    y: 0;
-                    height: self.preferred-height;
-                    padding: Theme.space-wider;
-                    spacing: 2px;
-                    ask := Field {
-                        height: Theme.size-field;
-                        background: transparent;
-                        font-size: Theme.text-input;
-                        hint: "Search or go to";
-                        text <=> root.ask-text;
-                        edited(text) => { root.ask-edited(text); }
-                    }
-                    for hit[i] in root.hits: Rectangle {
-                        property <bool> here;
-                        property <float> amount: here ? 1 : 0;
-                        animate amount { delay: Theme.motion * 0.12 * i; duration: Theme.motion; easing: ease-out-quint; }
-                        init => {
-                            if (self.amount < 1) {
-                                self.here = true;
-                            }
-                        }
-                        opacity: amount;
+                hits-list := Flickable {
+                    x: Theme.space-wider;
+                    y: Theme.space-wider + Theme.size-field + 2px;
+                    width: parent.width - 2 * Theme.space-wider;
+                    height: max(0px, parent.height - self.y - Theme.space-wider);
+                    interactive: true;
+                    content-height: hits-rows.preferred-height;
+                    content-y: -clamp(root.hit * 44px - 44px, 0px, max(0px, hits-rows.preferred-height - hits-list.height));
+                    if root.hits.length > 0: Rectangle {
+                        x: 0;
+                        y: root.hit * 44px;
+                        width: parent.width;
                         height: Theme.size-row;
                         border-radius: Theme.radius-row;
-                        background: i != root.hit && over.has-hover ? Theme.raise : transparent;
-                        accessible-role: button;
-                        accessible-label: hit.title;
-                        accessible-action-default => { root.ask-chosen(i); }
-                        Glyph { x: Theme.space-wider - (1 - parent.amount) * 20px; name: hit.icon; tint: i == root.hit ? Theme.accent : Theme.mute; }
-                        HorizontalLayout {
-                            x: 40px - (1 - parent.amount) * 20px;
-                            width: parent.width - 52px;
-                            spacing: Theme.space-wider;
-                            Words { text: hit.title; overflow: elide; horizontal-stretch: 1; }
-                            Words { text: hit.note; color: Theme.mute; font-size: Theme.text-note; overflow: elide; max-width: 220px; }
-                        }
-                        over := TouchArea {
-                            mouse-cursor: MouseCursor.pointer;
-                            clicked => { root.ask-chosen(i); }
+                        background: Theme.raise2;
+                        animate y { duration: Theme.fade; easing: ease-out; }
+                    }
+                    hits-rows := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        spacing: 2px;
+                        for hit[i] in root.hits: Rectangle {
+                            property <bool> here;
+                            property <float> amount: here ? 1 : 0;
+                            animate amount { delay: Theme.motion * 0.12 * i; duration: Theme.motion; easing: ease-out-quint; }
+                            init => {
+                                if (self.amount < 1) {
+                                    self.here = true;
+                                }
+                            }
+                            opacity: amount;
+                            height: Theme.size-row;
+                            border-radius: Theme.radius-row;
+                            background: i != root.hit && over.has-hover ? Theme.raise : transparent;
+                            accessible-role: button;
+                            accessible-label: hit.title;
+                            accessible-action-default => { root.ask-chosen(i); }
+                            Glyph { x: Theme.space-wider - (1 - parent.amount) * 20px; name: hit.icon; tint: i == root.hit ? Theme.accent : Theme.mute; }
+                            HorizontalLayout {
+                                x: 40px - (1 - parent.amount) * 20px;
+                                width: parent.width - 52px;
+                                spacing: Theme.space-wider;
+                                Words { text: hit.title; overflow: elide; horizontal-stretch: 1; }
+                                Words { text: hit.note; color: Theme.mute; font-size: Theme.text-note; overflow: elide; max-width: 220px; }
+                            }
+                            over := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { root.ask-chosen(i); }
+                            }
                         }
                     }
                 }

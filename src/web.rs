@@ -1,11 +1,11 @@
 //! One page: CEF draws it, and what the user does is sent to it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use cef::{rc::Rc, *};
 
-use slint::{ComponentHandle, winit_030::WinitWindowAccessor};
+use slint::{ComponentHandle, Timer, winit_030::WinitWindowAccessor};
 
 use crate::adblock;
 use crate::fields::{self, Field, PasskeyMsg, Used};
@@ -42,6 +42,8 @@ pub fn frames() -> u64 {
 thread_local! {
     /// How to stop the files that are being saved.
     static SAVING: RefCell<HashMap<std::path::PathBuf, DownloadItemCallback>> = RefCell::default();
+    /// Files whose name is chosen, before CEF tells us the item has started.
+    static RESERVED: RefCell<HashSet<std::path::PathBuf>> = RefCell::default();
 }
 
 pub fn stop_saving(path: &std::path::Path) {
@@ -946,7 +948,20 @@ impl Page {
             if let Some(done) = waiting {
                 done(Err("the browser did not take the message".into()));
             }
+            return;
         }
+        let number = self.number;
+        Timer::single_shot(std::time::Duration::from_secs(10), move || {
+            let Some(page) =
+                PAGES.with_borrow(|all| all.get(&number).and_then(|weak| weak.upgrade()))
+            else {
+                return;
+            };
+            let waiting = page.devtools_waiting.borrow_mut().remove(&id);
+            if let Some(done) = waiting {
+                done(Err("the browser did not answer".into()));
+            }
+        });
     }
 
     pub fn attach_devtools(&self, page: std::rc::Weak<Page>) {
@@ -2027,7 +2042,12 @@ wrap_download_handler! {
             }
             let name = name.map(|n| n.to_string()).unwrap_or_default();
             let path = saves::place(&folder, &name, |p| {
-                p.exists() || SAVING.with_borrow(|all| all.contains_key(p))
+                p.exists()
+                    || SAVING.with_borrow(|all| all.contains_key(p))
+                    || RESERVED.with_borrow(|all| all.contains(p))
+            });
+            RESERVED.with_borrow_mut(|all| {
+                all.insert(path.clone());
             });
             callback.cont(Some(&path.to_string_lossy().as_ref().into()), 0);
             1
@@ -2048,6 +2068,9 @@ wrap_download_handler! {
                 return;
             }
             let path = std::path::PathBuf::from(path);
+            RESERVED.with_borrow_mut(|all| {
+                all.remove(&path);
+            });
             let how = if item.is_complete() != 0 {
                 How::Done
             } else if item.is_canceled() != 0 || item.is_interrupted() != 0 {

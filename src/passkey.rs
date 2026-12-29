@@ -57,12 +57,22 @@ enum Spec {
 struct Active {
     page: Rc<Page>,
     id: String,
+    serial: u64,
     spec: Spec,
     auth_id: Option<String>,
     replied_go: bool,
     done_ok: Option<bool>,
     saved: bool,
     asserted: Option<Value>,
+}
+
+fn remove_authenticator(page: &Page, id: &str) {
+    page.devtools_call(
+        "WebAuthn.removeVirtualAuthenticator",
+        json!({ "authenticatorId": id }),
+        |_| {},
+    );
+    page.devtools_call("WebAuthn.disable", json!({}), |_| {});
 }
 
 pub struct PasskeyFlow {
@@ -133,15 +143,15 @@ impl PasskeyFlow {
 
     fn cleanup(&self, active: &Active) {
         if let Some(auth) = &active.auth_id {
-            let page = active.page.clone();
-            let id = auth.clone();
-            page.devtools_call(
-                "WebAuthn.removeVirtualAuthenticator",
-                json!({ "authenticatorId": id }),
-                |_| {},
-            );
-            page.devtools_call("WebAuthn.disable", json!({}), |_| {});
+            remove_authenticator(&active.page, auth);
         }
+    }
+
+    fn current(&self, serial: u64) -> bool {
+        self.active
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.serial == serial)
     }
 
     fn finish(&self) {
@@ -214,10 +224,12 @@ impl PasskeyFlow {
                         chosen: None,
                     })
                 };
-                self.serial.set(self.serial.get() + 1);
+                let serial = self.serial.get() + 1;
+                self.serial.set(serial);
                 *self.active.borrow_mut() = Some(Active {
                     page: page.clone(),
                     id,
+                    serial,
                     spec,
                     auth_id: None,
                     replied_go: false,
@@ -233,10 +245,13 @@ impl PasskeyFlow {
     }
 
     fn ensure_open(self: &Rc<Self>) {
+        let Some(serial) = self.active.borrow().as_ref().map(|active| active.serial) else {
+            return;
+        };
         let weak = Rc::downgrade(self);
         vault::ask(json!({ "do": "status" }), move |reply| {
             let Some(me) = weak.upgrade() else { return };
-            if me.active.borrow().is_none() {
+            if !me.current(serial) {
                 return;
             }
             let state = reply
@@ -253,13 +268,17 @@ impl PasskeyFlow {
             me.passwords.unlock_for(
                 page,
                 move || {
-                    if let Some(me) = opened.upgrade() {
+                    if let Some(me) = opened.upgrade()
+                        && me.current(serial)
+                    {
                         me.passwords.close();
                         me.after_unlock();
                     }
                 },
                 move || {
-                    if let Some(me) = cancelled.upgrade() {
+                    if let Some(me) = cancelled.upgrade()
+                        && me.current(serial)
+                    {
                         me.abort("NotAllowedError", "The passkey request was cancelled");
                     }
                 },
@@ -268,11 +287,11 @@ impl PasskeyFlow {
     }
 
     fn after_unlock(self: &Rc<Self>) {
-        let Some((page, spec)) = self
+        let Some((page, spec, serial)) = self
             .active
             .borrow()
             .as_ref()
-            .map(|a| (a.page.clone(), a.spec.clone()))
+            .map(|a| (a.page.clone(), a.spec.clone(), a.serial))
         else {
             return;
         };
@@ -282,6 +301,9 @@ impl PasskeyFlow {
                 let weak = Rc::downgrade(self);
                 vault::ask(json!({ "do": "list", "page": address }), move |reply| {
                     let Some(me) = weak.upgrade() else { return };
+                    if !me.current(serial) {
+                        return;
+                    }
                     let Ok(reply) = reply else {
                         me.abort("NotAllowedError", "The vault could not be read");
                         return;
@@ -297,6 +319,9 @@ impl PasskeyFlow {
                     json!({ "do": "passkey_list", "rp_id": rp_id }),
                     move |reply| {
                         let Some(me) = weak.upgrade() else { return };
+                        if !me.current(serial) {
+                            return;
+                        }
                         let Ok(reply) = reply else {
                             me.abort("NotAllowedError", "The passkeys could not be read");
                             return;
@@ -466,13 +491,13 @@ impl PasskeyFlow {
     }
 
     fn chosen(self: &Rc<Self>, row: usize) {
-        let choice = {
+        let (choice, serial) = {
             let active = self.active.borrow();
             let Some(active) = active.as_ref() else {
                 return;
             };
             let Spec::Get(get) = &active.spec else { return };
-            get.choices.get(row).cloned()
+            (get.choices.get(row).cloned(), active.serial)
         };
         let Some(choice) = choice else { return };
         if let Some(active) = self.active.borrow_mut().as_mut()
@@ -501,6 +526,9 @@ impl PasskeyFlow {
             json!({ "do": "passkey_get", "id": choice.cipher_id, "index": choice.index }),
             move |reply| {
                 let Some(me) = weak.upgrade() else { return };
+                if !me.current(serial) {
+                    return;
+                }
                 match reply.ok() {
                     Some(secret) => me.use_passkey(&secret),
                     None => me.abort("NotAllowedError", "The passkey could not be used"),
@@ -509,12 +537,20 @@ impl PasskeyFlow {
         );
     }
 
-    fn make_authenticator(self: &Rc<Self>, then: impl FnOnce(&Rc<Self>, String) + 'static) {
+    fn make_authenticator(
+        self: &Rc<Self>,
+        serial: u64,
+        then: impl FnOnce(&Rc<Self>, String) + 'static,
+    ) {
+        if !self.current(serial) {
+            return;
+        }
         let Some(page) = self.active.borrow().as_ref().map(|a| a.page.clone()) else {
             return;
         };
         page.devtools_call("WebAuthn.enable", json!({ "enableUI": false }), |_| {});
         let weak = Rc::downgrade(self);
+        let reply_page = page.clone();
         page.devtools_call(
             "WebAuthn.addVirtualAuthenticator",
             json!({ "options": {
@@ -529,11 +565,22 @@ impl PasskeyFlow {
                 "defaultBackupState": true,
             }}),
             move |reply| {
-                let Some(me) = weak.upgrade() else { return };
-                let Some(id) = reply
+                let id = reply
                     .ok()
-                    .and_then(|r| r["authenticatorId"].as_str().map(str::to_owned))
-                else {
+                    .and_then(|r| r["authenticatorId"].as_str().map(str::to_owned));
+                let Some(me) = weak.upgrade() else {
+                    if let Some(id) = id {
+                        remove_authenticator(&reply_page, &id);
+                    }
+                    return;
+                };
+                if !me.current(serial) {
+                    if let Some(id) = id {
+                        remove_authenticator(&reply_page, &id);
+                    }
+                    return;
+                }
+                let Some(id) = id else {
                     me.abort("NotAllowedError", "The browser could not provide a passkey");
                     return;
                 };
@@ -543,13 +590,18 @@ impl PasskeyFlow {
     }
 
     fn create_go(self: &Rc<Self>) {
+        let Some(serial) = self.active.borrow().as_ref().map(|active| active.serial) else {
+            return;
+        };
         self.ui(|ui| {
             ui.set_mode("working".into());
             ui.set_title("Creating a passkey".into());
             ui.set_error("".into());
         });
-        let weak = Rc::downgrade(self);
-        self.make_authenticator(move |me, id| {
+        self.make_authenticator(serial, move |me, id| {
+            if !me.current(serial) {
+                return;
+            }
             let (page, request) = {
                 let mut active = me.active.borrow_mut();
                 let Some(active) = active.as_mut() else {
@@ -561,7 +613,6 @@ impl PasskeyFlow {
             };
             page.passkey_reply(json!({ "action": "go", "id": request }));
         });
-        let _ = weak;
     }
 
     fn use_passkey(self: &Rc<Self>, secret: &Value) {
@@ -592,9 +643,11 @@ impl PasskeyFlow {
         {
             credential["userHandle"] = handle.into();
         }
+        let Some(serial) = self.active.borrow().as_ref().map(|active| active.serial) else {
+            return;
+        };
         // The counter is in a second step, once the call returns.
-        let weak = Rc::downgrade(self);
-        self.make_authenticator(move |me, id| {
+        self.make_authenticator(serial, move |me, id| {
             let page = {
                 let mut active = me.active.borrow_mut();
                 let Some(active) = active.as_mut() else {
@@ -609,6 +662,9 @@ impl PasskeyFlow {
                 json!({ "authenticatorId": id, "credential": credential }),
                 move |reply| {
                     let Some(me) = weak2.upgrade() else { return };
+                    if !me.current(serial) {
+                        return;
+                    }
                     if reply.is_err() {
                         me.abort("NotAllowedError", "The passkey could not be used");
                         return;
@@ -627,7 +683,6 @@ impl PasskeyFlow {
                 },
             );
         });
-        let _ = weak;
     }
 
     pub fn devtools_event(self: &Rc<Self>, page: &Rc<Page>, method: &str, params: Value) {
@@ -670,8 +725,8 @@ impl PasskeyFlow {
     }
 
     fn save_created(self: &Rc<Self>, credential: Value, page: &Rc<Page>) {
-        let Some(create) = self.active.borrow().as_ref().and_then(|a| match &a.spec {
-            Spec::Create(create) => Some(create.clone()),
+        let Some((create, serial)) = self.active.borrow().as_ref().and_then(|a| match &a.spec {
+            Spec::Create(create) => Some((create.clone(), a.serial)),
             _ => None,
         }) else {
             return;
@@ -740,6 +795,9 @@ impl PasskeyFlow {
         let weak = Rc::downgrade(self);
         vault::ask(request, move |reply| {
             let Some(me) = weak.upgrade() else { return };
+            if !me.current(serial) {
+                return;
+            }
             match reply {
                 Ok(_) => {
                     if let Some(active) = me.active.borrow_mut().as_mut() {
@@ -823,17 +881,19 @@ impl PasskeyFlow {
             return false;
         }
         let mode = self.ui(|ui| ui.get_mode()).unwrap_or_default();
+        let is = |key: Key| text.starts_with(char::from(key));
         if mode == "error" {
-            let is = |key: Key| text.starts_with(char::from(key));
             if is(Key::Escape) || is(Key::Return) {
                 self.finish_error();
             }
             return true;
         }
         if mode == "working" {
+            if is(Key::Escape) {
+                self.cancelled();
+            }
             return true;
         }
-        let is = |key: Key| text.starts_with(char::from(key));
         if is(Key::Escape) {
             self.cancelled();
             return true;
@@ -868,9 +928,6 @@ impl PasskeyFlow {
         let mode = self.ui(|ui| ui.get_mode()).unwrap_or_default();
         if mode == "error" {
             self.finish_error();
-            return;
-        }
-        if mode == "working" {
             return;
         }
         self.abort("NotAllowedError", "The passkey request was cancelled");
