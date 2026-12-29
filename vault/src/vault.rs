@@ -756,7 +756,7 @@ impl Vault {
                 });
             }
         }
-        found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        found.sort_by_cached_key(|a| a.name.to_lowercase());
         Ok(found)
     }
 
