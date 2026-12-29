@@ -17,8 +17,8 @@ use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 use crate::{
     BrowserItem, Hit, Icons, Keyboard, Library, MainWindow, MenuItem, SaveItem, SettingItem,
     SpaceItem, TabItem, Theme,
-    browse::{Bookmarks, History},
-    downloads::Downloads,
+    browse::{Bookmark, Bookmarks, History, Visit},
+    downloads::{Download, Downloads},
     gpu::Gpu,
     history::Searches,
     passkey::PasskeyFlow,
@@ -42,6 +42,12 @@ enum Choice {
 enum LibraryChoice {
     Open(String),
     Path(PathBuf),
+}
+
+enum RemovedEntry {
+    Bookmark(usize, Bookmark),
+    Visit(usize, Visit),
+    Download(usize, Download),
 }
 
 /// What a tab's right-click menu can do.
@@ -115,6 +121,7 @@ pub struct Shell {
     library_rows: Rc<VecModel<BrowserItem>>,
     setting_rows: Rc<VecModel<SettingItem>>,
     library_choices: RefCell<Vec<LibraryChoice>>,
+    library_undo: RefCell<Option<RemovedEntry>>,
     /// Search suggestions from Google for the text in the address field.
     suggestions: RefCell<Vec<String>>,
     suggest_text: RefCell<String>,
@@ -209,6 +216,7 @@ impl Shell {
             library_rows: Rc::default(),
             setting_rows: Rc::default(),
             library_choices: RefCell::default(),
+            library_undo: RefCell::default(),
             suggestions: RefCell::default(),
             suggest_text: RefCell::default(),
             suggest_turn: Cell::default(),
@@ -337,6 +345,14 @@ impl Shell {
             lib.on_cleared(move || {
                 if let Some(shell) = shell.upgrade() {
                     shell.library_cleared();
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_undo(move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.undo_library_removal();
                 }
             });
         }
@@ -2077,12 +2093,11 @@ impl Shell {
             ui.set_hit(((hit + step) % count) as i32);
             return true;
         }
-        if is(Key::Delete) {
+        if is(Key::Delete) && shift && !control {
             let hit = ui.get_hit().max(0) as usize;
             self.library_removed(hit);
             return true;
         }
-        let _ = (shift, control);
         false
     }
 
@@ -2169,7 +2184,7 @@ impl Shell {
                     url: item.path.clone().into(),
                     note: item.note().into(),
                     icon: "download".into(),
-                    marked: item.done,
+                    marked: false,
                 });
                 choices.push(LibraryChoice::Path(PathBuf::from(&item.path)));
             }
@@ -2221,26 +2236,58 @@ impl Shell {
         };
         let ui = window.global::<Library>();
         ui.set_armed("".into());
-        let mode = ui.get_mode().to_string();
+        let mode = ui.get_mode();
         let choice = self.library_choices.borrow().get(i).cloned();
-        match choice {
-            Some(LibraryChoice::Open(url)) => {
-                if mode == "bookmarks" {
-                    self.bookmarks.borrow_mut().remove(&url);
-                    self.update_bookmarked();
-                } else if mode == "history" {
-                    self.history.borrow_mut().remove(&url);
-                }
-            }
+        let removed = match choice {
+            Some(LibraryChoice::Open(url)) if mode == "bookmarks" => self
+                .bookmarks
+                .borrow_mut()
+                .remove(&url)
+                .map(|(at, bookmark)| RemovedEntry::Bookmark(at, bookmark)),
+            Some(LibraryChoice::Open(url)) if mode == "history" => self
+                .history
+                .borrow_mut()
+                .remove(&url)
+                .map(|(at, visit)| RemovedEntry::Visit(at, visit)),
             Some(LibraryChoice::Path(path)) if mode == "downloads" => {
-                self.downloads.borrow_mut().remove(&path.to_string_lossy());
-                let active = self.saves.borrow().iter().position(|s| s.path == path);
-                if let Some(at) = active {
-                    self.dismiss_save(at);
+                let active = self
+                    .saves
+                    .borrow()
+                    .iter()
+                    .any(|save| save.path == path && save.how == How::Running);
+                if active {
+                    ui.set_status("Cancel the active download before removing its record".into());
+                    return;
                 }
+                self.downloads
+                    .borrow_mut()
+                    .remove(&path.to_string_lossy())
+                    .map(|(at, download)| RemovedEntry::Download(at, download))
             }
-            Some(LibraryChoice::Path(_)) | None => {}
+            _ => None,
+        };
+        if let Some(removed) = removed {
+            self.library_undo.replace(Some(removed));
+            ui.set_can_undo(true);
+            ui.set_status("Item removed".into());
         }
+        self.update_bookmarked();
+        self.refresh_library();
+    }
+
+    fn undo_library_removal(&self) {
+        match self.library_undo.take() {
+            Some(RemovedEntry::Bookmark(at, item)) => self.bookmarks.borrow_mut().restore(at, item),
+            Some(RemovedEntry::Visit(at, item)) => self.history.borrow_mut().restore(at, item),
+            Some(RemovedEntry::Download(at, item)) => self.downloads.borrow_mut().restore(at, item),
+            None => return,
+        }
+        if let Some(window) = self.window.upgrade() {
+            let library = window.global::<Library>();
+            library.set_can_undo(false);
+            library.set_status("Removal undone".into());
+        }
+        self.update_bookmarked();
         self.refresh_library();
     }
 
@@ -2249,6 +2296,9 @@ impl Shell {
             return;
         };
         let ui = window.global::<Library>();
+        self.library_undo.take();
+        ui.set_can_undo(false);
+        ui.set_status("".into());
         let mode = ui.get_mode();
         if matches!(mode.as_str(), "history" | "bookmarks") {
             if !ui.get_search().is_empty() || ui.get_total() == 0 {
@@ -2560,6 +2610,10 @@ impl Shell {
     }
 
     fn clear_data(&self, what: &str) {
+        self.library_undo.take();
+        if let Some(window) = self.window.upgrade() {
+            window.global::<Library>().set_can_undo(false);
+        }
         let mut done = Vec::new();
         if matches!(what, "history" | "all") {
             self.history.borrow_mut().clear();
