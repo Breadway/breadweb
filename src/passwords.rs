@@ -108,6 +108,8 @@ const STYLES: [(&str, &str); 4] = [
     ("pin", "Digits"),
 ];
 
+type UnlockHooks = (Box<dyn FnOnce()>, Box<dyn FnOnce()>);
+
 pub struct Passwords {
     window: slint::Weak<MainWindow>,
     /// The page that was shown when the panel opened.
@@ -152,7 +154,7 @@ pub struct Passwords {
     clipboard: RefCell<Option<Child>>,
     clearing: Timer,
     /// What waits for the vault to open, or for the panel to be given up.
-    unlock_hooks: RefCell<Option<(Box<dyn FnOnce()>, Box<dyn FnOnce()>)>>,
+    unlock_hooks: RefCell<Option<UnlockHooks>>,
 }
 
 impl Passwords {
