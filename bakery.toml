@@ -1,0 +1,39 @@
+name = "breadweb"
+description = "The web browser for Bread OS"
+binaries = ["breadweb", "breadweb-vault", "icudtl.dat", "v8_context_snapshot.bin"]
+system_deps = [
+    "alsa-lib",
+    "at-spi2-core",
+    "cairo",
+    "cups",
+    "dbus",
+    "expat",
+    "fontconfig",
+    "freetype2",
+    "glib2",
+    "gtk3",
+    "libdrm",
+    "libglvnd",
+    "libx11",
+    "libxcomposite",
+    "libxdamage",
+    "libxext",
+    "libxfixes",
+    "libxrandr",
+    "libxkbcommon",
+    "mesa",
+    "nss",
+    "pango",
+    "systemd-libs",
+    "wayland",
+    "wl-clipboard",
+    "xdg-desktop-portal",
+]
+optional_system_deps = ["pipewire"]
+bread_deps = []
+license_file = "LICENSE"
+desktop_file = "breadweb.desktop"
+data_archive = "breadweb-data.tar.gz"
+
+[install]
+post_install = []
