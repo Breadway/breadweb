@@ -1085,7 +1085,7 @@ mod page_client {
                 message: Option<&mut ProcessMessage>,
             ) -> i32 {
                 if let Some(video) = message.as_deref().and_then(fields::sponsor) {
-                    if frame.is_some_and(|f| f.is_main() != 0) {
+                    if !self.page.private.get() && frame.is_some_and(|f| f.is_main() != 0) {
                         sponsor::start(self.page.number, video);
                     }
                     return 1;
