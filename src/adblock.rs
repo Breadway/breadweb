@@ -5,7 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock, RwLock,
+        OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
@@ -118,12 +118,21 @@ struct Slot {
     engine: Engine,
 }
 
-static ENGINE: OnceLock<Mutex<Slot>> = OnceLock::new();
+static ENGINE: OnceLock<RwLock<Slot>> = OnceLock::new();
+static PROFILE: OnceLock<PathBuf> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static DNT: AtomicBool = AtomicBool::new(true);
 
 fn cache_dir(profile: &Path) -> PathBuf {
     profile.join("adblock")
+}
+
+fn make_bundled() -> Slot {
+    let mut set = FilterSet::new(false);
+    set.add_filter_list(BUNDLED.to_owned(), ParseOptions::default());
+    Slot {
+        engine: Engine::new_with_filter_set(set),
+    }
 }
 
 fn make_engine(profile: &Path) -> Slot {
@@ -151,41 +160,49 @@ fn make_engine(profile: &Path) -> Slot {
 
 fn store(slot: Slot) {
     if let Some(existing) = ENGINE.get() {
-        match existing.lock() {
+        match existing.write() {
             Ok(mut guard) => *guard = slot,
             Err(poisoned) => *poisoned.into_inner() = slot,
         }
     } else {
-        let _ = ENGINE.set(Mutex::new(slot));
+        let _ = ENGINE.set(RwLock::new(slot));
     }
 }
 
-/// Load the cached lists and start fetching any that are missing or old.
+/// The profile whose cached lists are used when the add-on is switched on later.
+pub fn set_profile(profile: &Path) {
+    let _ = PROFILE.set(profile.to_path_buf());
+}
+
+/// Install bundled rules now, then parse cached lists and fetch missing or old
+/// ones on a background thread without holding up the first paint.
 pub fn init(profile: &Path) {
     let dir = cache_dir(profile);
     let _ = fs::create_dir_all(&dir);
-    store(make_engine(profile));
-    if std::env::var_os("BREADWEB_ADBLOCK_OFFLINE").is_some() {
-        return;
-    }
-    let missing: Vec<(String, String)> = LISTS
-        .iter()
-        .filter(|(name, _)| {
-            let path = dir.join(name);
-            let ok = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| SystemTime::now().duration_since(t).ok())
-                .is_some_and(|age| age < Duration::from_secs(24 * 3600));
-            !ok
-        })
-        .map(|(name, url)| (name.to_string(), url.to_string()))
-        .collect();
-    if missing.is_empty() {
-        return;
-    }
+    store(make_bundled());
     let profile = profile.to_path_buf();
     std::thread::spawn(move || {
+        store(make_engine(&profile));
+        if std::env::var_os("BREADWEB_ADBLOCK_OFFLINE").is_some() {
+            return;
+        }
+        let dir = cache_dir(&profile);
+        let missing: Vec<(String, String)> = LISTS
+            .iter()
+            .filter(|(name, _)| {
+                let path = dir.join(name);
+                let ok = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age < Duration::from_secs(24 * 3600));
+                !ok
+            })
+            .map(|(name, url)| (name.to_string(), url.to_string()))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(25))
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) Breadweb/0.1")
@@ -219,6 +236,12 @@ pub fn init(profile: &Path) {
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
+    if on
+        && ENGINE.get().is_none()
+        && let Some(profile) = PROFILE.get()
+    {
+        init(profile);
+    }
 }
 
 pub fn enabled() -> bool {
@@ -265,7 +288,7 @@ pub fn hiding(page: &str, names: &[String], first: bool) -> String {
     let Some(slot) = ENGINE.get() else {
         return String::new();
     };
-    let slot = slot.lock().unwrap_or_else(|broken| broken.into_inner());
+    let slot = slot.read().unwrap_or_else(|broken| broken.into_inner());
     let site = slot.engine.url_cosmetic_resources(page);
     let mut all = Vec::new();
     if !site.generichide {
@@ -331,7 +354,7 @@ pub fn should_block(page: &str, url: &str, source: &str, method: &str, resource:
     let Ok(request) = Request::new(url, source, resource, method) else {
         return false;
     };
-    let blocked = match slot.lock() {
+    let blocked = match slot.read() {
         Ok(guard) => guard.engine.check_network_request(&request).should_block(),
         Err(poisoned) => poisoned
             .into_inner()
@@ -348,6 +371,7 @@ pub fn should_block(page: &str, url: &str, source: &str, method: &str, resource:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     const PAGE: &str = "https://www.example.com/a";
     /// The engine is shared, so its tests take turns.
