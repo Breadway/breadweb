@@ -154,7 +154,7 @@ pub fn target(text: &str) -> Option<(String, bool)> {
     if let Some(url) = address(text) {
         return Some((url, false));
     }
-    Some((search_url(&text), true))
+    Some((search_url(text), true))
 }
 
 fn query_part(text: &str) -> String {
