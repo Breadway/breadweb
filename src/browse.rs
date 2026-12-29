@@ -281,6 +281,32 @@ impl Bookmarks {
         out.push_str("</dl><p>\n");
         out
     }
+
+    pub fn export_to(&self, folder: &Path) -> std::io::Result<PathBuf> {
+        fs::create_dir_all(folder)?;
+        let html = self.export_html();
+        loop {
+            let path = crate::saves::place(folder, "breadweb-bookmarks.html", |p| {
+                p.symlink_metadata().is_ok()
+            });
+            let mut file = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = file.write_all(html.as_bytes()) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+            return Ok(path);
+        }
+    }
 }
 
 fn strip_tags(text: &str) -> String {
@@ -364,6 +390,30 @@ mod tests {
         assert!(b.contains("https://c.test/?a=1&b=2"));
         let found = b.search("c.test", 5);
         assert_eq!(found[0].title, "C & D");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_export_preserves_the_previous_backup() {
+        let dir = folder("backup");
+        let mut bookmarks = Bookmarks::load(&dir);
+        let downloads = dir.join("Downloads");
+        bookmarks.toggle("https://first.test/", "First");
+        let first = bookmarks.export_to(&downloads).unwrap();
+        bookmarks.remove("https://first.test/");
+        let second = bookmarks.export_to(&downloads).unwrap();
+        assert_eq!(first, downloads.join("breadweb-bookmarks.html"));
+        assert_eq!(second, downloads.join("breadweb-bookmarks (1).html"));
+        assert!(
+            fs::read_to_string(first)
+                .unwrap()
+                .contains("https://first.test/")
+        );
+        assert!(
+            !fs::read_to_string(second)
+                .unwrap()
+                .contains("https://first.test/")
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

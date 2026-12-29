@@ -2475,9 +2475,8 @@ impl Shell {
     }
 
     fn export_bookmarks(&self) {
-        let path = saves::folder().join("breadweb-bookmarks.html");
-        let message = match std::fs::write(&path, self.bookmarks.borrow().export_html()) {
-            Ok(()) => format!("Saved {}", path.display()),
+        let message = match self.bookmarks.borrow().export_to(&saves::folder()) {
+            Ok(path) => format!("Saved {}", path.display()),
             Err(error) => format!("Could not save bookmarks: {error}"),
         };
         if let Some(window) = self.window.upgrade() {
