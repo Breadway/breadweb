@@ -373,9 +373,11 @@ impl Page {
         gpu: std::rc::Rc<Gpu>,
         url: &str,
         logins: Option<&mut RequestContext>,
+        private: bool,
         listener: Listener,
     ) -> std::rc::Rc<Self> {
         let page = Self::new(window, gpu, false);
+        page.set_private(private);
         page.listen(listener);
         let info = WindowInfo {
             windowless_rendering_enabled: 1,
@@ -1073,7 +1075,7 @@ wrap_client! {
             message: Option<&mut ProcessMessage>,
         ) -> i32 {
             if let Some(video) = message.as_deref().and_then(fields::sponsor) {
-                if frame.is_some_and(|f| f.is_main() != 0) {
+                if !self.page.private.get() && frame.is_some_and(|f| f.is_main() != 0) {
                     sponsor::start(self.page.number, video);
                 }
                 return 1;
