@@ -6,6 +6,7 @@
   }
 
   var BLOCK_ADS = __BREADWEB_ADS__;
+  var sponsorEnabled = __BREADWEB_SPONSOR__;
 
   // The player is told which ads to show along with the video. Taking them out
   // before it reads that means there is nothing to skip.
@@ -215,12 +216,32 @@
     setTimeout(function () { el.remove(); }, 2000);
   }
 
+  var attempts = new Map();
+  var mutedBySegment = false;
+  var savedMuted = false;
+  var lastMuteKey = "";
+
+  function playerVideo() {
+    return document.querySelector("video.html5-main-video") || document.querySelector("video");
+  }
+
+  function restoreSegmentMute(video) {
+    if (!mutedBySegment) return;
+    if (video) {
+      try { video.muted = savedMuted; } catch (e) {}
+    }
+    mutedBySegment = false;
+  }
+
   function activeSegments(id) {
-    if (!id) return [];
+    if (!id || !sponsorEnabled) return [];
     if (!segments.has(id)) {
-      if (!asked.has(id) && typeof window.breadwebSponsorRequest === "function") {
+      if (!asked.has(id) && (attempts.get(id) || 0) < 3 && typeof window.breadwebSponsorRequest === "function") {
         asked.add(id);
+        attempts.set(id, (attempts.get(id) || 0) + 1);
         try { window.breadwebSponsorRequest(id); } catch (e) {}
+        // A failed lookup gets no reply, so let a later tick try again.
+        setTimeout(function () { asked.delete(id); }, 15000);
       }
       return [];
     }
@@ -233,23 +254,48 @@
     checkSegments();
   };
 
+  window.__breadwebSponsorEnabled = function (on) {
+    sponsorEnabled = !!on;
+    if (!sponsorEnabled) {
+      segments.clear();
+      asked.clear();
+      restoreSegmentMute(playerVideo());
+      stopTimers();
+    } else {
+      asked.clear();
+      attempts.clear();
+      startTimers();
+    }
+    tick();
+  };
+
   function checkSegments() {
     var id = videoId();
     if (!id) return;
     lastVideo = id;
     var list = activeSegments(id);
-    if (!list.length) return;
+    var video = playerVideo();
+    if (!list.length) {
+      restoreSegmentMute(video);
+      lastMuteKey = "";
+      return;
+    }
     if (document.querySelector(".ad-showing")) return;
-    var video = document.querySelector("video.html5-main-video") || document.querySelector("video");
     if (!video || video.readyState < 1 || !isFinite(video.currentTime)) return;
     var t = video.currentTime;
     var now = Date.now();
+    var muting = null;
     for (var i = 0; i < list.length; i++) {
       var seg = list[i];
       if (!seg || seg.category === "poi_highlight" || typeof seg.start !== "number" || typeof seg.end !== "number") continue;
       if (seg.actionType && seg.actionType !== "skip" && seg.actionType !== "mute") continue;
-      if (t >= seg.start && t < seg.end - 0.08) {
-        var key = id + ":" + (seg.UUID || seg.category + "@" + seg.start);
+      if (t < seg.start || t >= seg.end - 0.08) continue;
+      var key = id + ":" + (seg.UUID || seg.category + "@" + seg.start);
+      if (seg.actionType === "mute") {
+        muting = { key: key, seg: seg };
+      } else {
+        restoreSegmentMute(video);
+        lastMuteKey = "";
         if (lastSkip.key === key && now - lastSkip.at < 1200) return;
         lastSkip = { key: key, at: now };
         try {
@@ -259,12 +305,27 @@
         return;
       }
     }
+    if (muting) {
+      if (!mutedBySegment) {
+        savedMuted = video.muted;
+        mutedBySegment = true;
+      }
+      try { video.muted = true; } catch (e) {}
+      if (lastMuteKey !== muting.key) {
+        lastMuteKey = muting.key;
+        toast(LABELS[muting.seg.category] || "Muted segment");
+      }
+    } else {
+      restoreSegmentMute(video);
+      lastMuteKey = "";
+    }
   }
 
   var pending = null;
   var observed = false;
   function tick() {
     pending = null;
+    if (!BLOCK_ADS && !sponsorEnabled) return;
     installStyle();
     if (BLOCK_ADS) {
       try { skipAds(); } catch (e) {}
@@ -307,14 +368,25 @@
     document.addEventListener("loadedmetadata", schedule, true);
     document.addEventListener("timeupdate", schedule, true);
   } catch (e) {}
-  // Run early and keep checking; YouTube is a single page app and changes its
-  // player DOM long after DOMContentLoaded.
-  setInterval(tick, 500);
-  setInterval(observe, 500);
-  if (document.readyState === "loading") {
-    try { document.addEventListener("DOMContentLoaded", ready); } catch (e) {}
-  } else {
+  // Run early and keep checking only while an add-on needs it. YouTube is a
+  // single page app and changes its player DOM long after DOMContentLoaded.
+  var timer = null;
+  function startTimers() {
+    if (timer !== null || !(BLOCK_ADS || sponsorEnabled)) return;
     ready();
+    timer = setInterval(tick, 500);
   }
-  setTimeout(ready, 200);
+  function stopTimers() {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+  window.__breadwebSponsorStart = startTimers;
+  if (document.readyState === "loading") {
+    try { document.addEventListener("DOMContentLoaded", startTimers); } catch (e) {}
+  } else {
+    startTimers();
+  }
+  setTimeout(startTimers, 200);
 })();

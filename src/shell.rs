@@ -76,6 +76,8 @@ pub struct Shell {
     for_new_tab: Cell<bool>,
     /// The space that is being edited, if it is not a new one.
     editing: Cell<Option<Id>>,
+    /// Where to return if a freshly made private space is left empty.
+    new_private_from: Cell<Option<Id>>,
     saving: Timer,
     /// What the sidebar shows. Rows stay the same ones, so that they can move.
     pinned: Rc<VecModel<TabItem>>,
@@ -105,6 +107,8 @@ pub struct Shell {
     bookmarks: RefCell<Bookmarks>,
     downloads: RefCell<Downloads>,
     settings: RefCell<Settings>,
+    /// Zoom while a private space is open. Never saved to disk.
+    private_zooms: RefCell<HashMap<String, f64>>,
     library_rows: Rc<VecModel<BrowserItem>>,
     setting_rows: Rc<VecModel<SettingItem>>,
     library_choices: RefCell<Vec<LibraryChoice>>,
@@ -178,6 +182,7 @@ impl Shell {
             choice: Cell::default(),
             for_new_tab: Cell::default(),
             editing: Cell::default(),
+            new_private_from: Cell::default(),
             saving: Timer::default(),
             pinned: Rc::default(),
             tabs: Rc::default(),
@@ -198,6 +203,7 @@ impl Shell {
             bookmarks: RefCell::new(bookmarks),
             downloads: RefCell::new(downloads),
             settings: RefCell::new(settings),
+            private_zooms: RefCell::default(),
             library_rows: Rc::default(),
             setting_rows: Rc::default(),
             library_choices: RefCell::default(),
@@ -265,7 +271,10 @@ impl Shell {
         on!(on_edit_space, |shell, id| shell.edit(Some(id)));
         on!(on_ask_edited, |shell, text| shell.suggest(&text));
         on!(on_ask_chosen, |shell, i| shell.choose(i as usize));
-        on!(on_ask_closed, |shell| shell.close_panels());
+        on!(on_ask_closed, |shell| {
+            shell.close_panels();
+            shell.abandon_empty_private();
+        });
         on!(on_editor_icon_moved, |shell, by| shell.next_icon(by));
         on!(on_editor_saved, |shell| shell.save_space());
         on!(on_editor_deleted, |shell| shell.delete_space());
@@ -461,6 +470,7 @@ impl Shell {
             page.close();
         }
         self.logins.borrow_mut().clear();
+        self.private_zooms.borrow_mut().clear();
     }
 
     /// Show the tab that should be, opening it if it has not been yet.
@@ -574,7 +584,15 @@ impl Shell {
                 if let Some(origin) = web::origin(&url)
                     && let Some(page) = self.pages.borrow().get(&id).cloned()
                 {
-                    let zoom = self.settings.borrow().zoom(&origin);
+                    let zoom = if self.private(id) {
+                        self.private_zooms
+                            .borrow()
+                            .get(&origin)
+                            .copied()
+                            .unwrap_or(1.0)
+                    } else {
+                        self.settings.borrow().zoom(&origin)
+                    };
                     page.set_zoom(zoom);
                 }
                 if self.shown.get() == Some(id) {
@@ -584,6 +602,16 @@ impl Shell {
             Event::Icons(urls) => {
                 self.icon_candidates.borrow_mut().insert(id, urls);
                 self.advance_icons(id);
+            }
+            Event::Zoomed(factor) => {
+                let url = self.state.borrow().tab(id).map(|t| t.url.clone());
+                if let Some(origin) = url.as_deref().and_then(web::origin) {
+                    if self.private(id) {
+                        self.private_zooms.borrow_mut().insert(origin, factor);
+                    } else {
+                        self.settings.borrow_mut().set_zoom(&origin, factor);
+                    }
+                }
             }
             Event::Audio(on) => {
                 let mut playing = self.playing.borrow_mut();
@@ -747,6 +775,7 @@ impl Shell {
             if empty {
                 self.state.borrow_mut().remove_space(home);
                 self.logins.borrow_mut().remove(&home);
+                self.private_zooms.borrow_mut().clear();
             }
         } else if let (Some(home), Some(tab)) = (home, gone) {
             let mut closed = self.closed.borrow_mut();
@@ -1367,10 +1396,17 @@ impl Shell {
                 self.end_page_fullscreen();
                 return true;
             }
+            if let Some(page) = self.page().filter(|p| p.loading()) {
+                page.stop();
+                return true;
+            }
         }
         if asking || window.get_editor_open() {
             if is(Key::Escape) {
                 self.close_panels();
+                if asking {
+                    self.abandon_empty_private();
+                }
                 return true;
             }
             if is(Key::Return) && asking {
@@ -1513,7 +1549,7 @@ impl Shell {
                         .address()
                         .and_then(|url| web::origin(&url))
                         .unwrap_or_default();
-                    let current = self.settings.borrow().zoom(&origin);
+                    let current = page.zoom_level();
                     let next = if by == 0 {
                         1.0
                     } else if by > 0 {
@@ -1522,7 +1558,9 @@ impl Shell {
                         (current / 1.1).max(0.25)
                     };
                     let shown = self.shown.get();
-                    if !shown.is_some_and(|id| self.private(id)) {
+                    if shown.is_some_and(|id| self.private(id)) {
+                        self.private_zooms.borrow_mut().insert(origin, next);
+                    } else {
                         self.settings.borrow_mut().set_zoom(&origin, next);
                     }
                     page.set_zoom(next);
@@ -1546,7 +1584,13 @@ impl Shell {
                 }
             }
             Action::PrivateSpace => {
-                self.state.borrow_mut().show_private();
+                {
+                    let mut state = self.state.borrow_mut();
+                    if !state.spaces.iter().any(|s| s.private) {
+                        self.new_private_from.set(Some(state.active));
+                    }
+                    state.show_private();
+                }
                 self.show();
                 self.ask(true);
             }
@@ -1565,11 +1609,6 @@ impl Shell {
             Action::SavePage => {
                 if let Some(page) = page {
                     page.save_page();
-                }
-            }
-            Action::Stop => {
-                if let Some(page) = page.filter(|p| p.loading()) {
-                    page.stop();
                 }
             }
         }
@@ -1913,7 +1952,26 @@ impl Shell {
         }
     }
 
+    fn abandon_empty_private(self: &Rc<Self>) {
+        let Some(back) = self.new_private_from.take() else {
+            return;
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            let active = state.active;
+            if let Some(space) = state.find_space(active)
+                && space.private
+                && space.tabs.is_empty()
+                && state.find_space(back).is_some()
+            {
+                state.active = back;
+            }
+        }
+        self.show();
+    }
+
     fn choose(self: &Rc<Self>, i: usize) {
+        self.new_private_from.take();
         let choice = self.choices.borrow().get(i).cloned();
         match choice {
             None => {}
@@ -2573,7 +2631,8 @@ impl Shell {
         window.set_editor_new(space.is_none());
         window.set_editor_name(space.as_ref().map_or("", |s| s.name.as_str()).into());
         window.set_editor_icon(space.as_ref().map_or(unused, |s| s.icon.as_str().into()));
-        window.set_editor_own_logins(space.is_some_and(|s| s.own_logins));
+        window.set_editor_own_logins(space.as_ref().is_some_and(|s| s.own_logins));
+        window.set_editor_private(space.as_ref().is_some_and(|s| s.private));
         window.set_panel_turn(window.get_panel_turn().wrapping_add(1));
         window.set_editor_open(true);
     }

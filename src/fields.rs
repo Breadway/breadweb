@@ -521,7 +521,10 @@ wrap_render_process_handler! {
                 let page = CefString::from(&frame.url()).to_string();
                 let ads = BLOCK_ADS.load(std::sync::atomic::Ordering::Relaxed)
                     && crate::adblock::active(&page);
-                let script = include_str!("youtube.js").replace("__BREADWEB_ADS__", &ads.to_string());
+                let sponsor = crate::sponsor::enabled();
+                let script = include_str!("youtube.js")
+                    .replace("__BREADWEB_ADS__", &ads.to_string())
+                    .replace("__BREADWEB_SPONSOR__", &sponsor.to_string());
                 frame.execute_java_script(Some(&script.as_str().into()), None, 0);
             }
             if let (Some(global), Some(mut send)) = (

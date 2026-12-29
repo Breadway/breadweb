@@ -118,7 +118,8 @@ struct Slot {
     engine: Engine,
 }
 
-static ENGINE: OnceLock<Mutex<Slot>> = OnceLock::new();
+static ENGINE: OnceLock<RwLock<Slot>> = OnceLock::new();
+static PROFILE: OnceLock<PathBuf> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static DNT: AtomicBool = AtomicBool::new(true);
 
@@ -151,13 +152,18 @@ fn make_engine(profile: &Path) -> Slot {
 
 fn store(slot: Slot) {
     if let Some(existing) = ENGINE.get() {
-        match existing.lock() {
+        match existing.write() {
             Ok(mut guard) => *guard = slot,
             Err(poisoned) => *poisoned.into_inner() = slot,
         }
     } else {
-        let _ = ENGINE.set(Mutex::new(slot));
+        let _ = ENGINE.set(RwLock::new(slot));
     }
+}
+
+/// The profile whose cached lists are used when the add-on is switched on later.
+pub fn set_profile(profile: &Path) {
+    let _ = PROFILE.set(profile.to_path_buf());
 }
 
 /// Load the cached lists and start fetching any that are missing or old.
@@ -219,6 +225,12 @@ pub fn init(profile: &Path) {
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
+    if on
+        && ENGINE.get().is_none()
+        && let Some(profile) = PROFILE.get()
+    {
+        init(profile);
+    }
 }
 
 pub fn enabled() -> bool {
@@ -265,7 +277,7 @@ pub fn hiding(page: &str, names: &[String], first: bool) -> String {
     let Some(slot) = ENGINE.get() else {
         return String::new();
     };
-    let slot = slot.lock().unwrap_or_else(|broken| broken.into_inner());
+    let slot = slot.read().unwrap_or_else(|broken| broken.into_inner());
     let site = slot.engine.url_cosmetic_resources(page);
     let mut all = Vec::new();
     if !site.generichide {
@@ -331,7 +343,7 @@ pub fn should_block(page: &str, url: &str, source: &str, method: &str, resource:
     let Ok(request) = Request::new(url, source, resource, method) else {
         return false;
     };
-    let blocked = match slot.lock() {
+    let blocked = match slot.read() {
         Ok(guard) => guard.engine.check_network_request(&request).should_block(),
         Err(poisoned) => poisoned
             .into_inner()
