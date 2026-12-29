@@ -357,6 +357,7 @@ fn main() -> anyhow::Result<()> {
         .backend_name("winit".into())
         .require_wgpu_30(WGPUConfiguration::Automatic(graphics))
         .select()?;
+    slint::set_xdg_app_id("breadweb")?;
     let window = MainWindow::new()?;
 
     let running = initialize(

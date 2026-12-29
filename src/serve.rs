@@ -12,6 +12,7 @@ use std::{
     },
     path::PathBuf,
     sync::{
+        Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -41,6 +42,43 @@ pub enum Request {
     Show {
         tab: i32,
     },
+    /// Be told of the downloads, now and each time they change.
+    Follow,
+    /// Pause every download, or go on with them.
+    Pause {
+        on: bool,
+    },
+}
+
+/// What was told last, and who is told.
+static TOLD: Mutex<(String, Vec<mpsc::Sender<String>>)> = Mutex::new((String::new(), Vec::new()));
+
+/// Tell the desktop about the downloads. This never waits for anyone.
+pub fn tell(news: &Value) {
+    let line = news.to_string();
+    if let Ok(mut told) = TOLD.lock()
+        && told.0 != line
+    {
+        told.1.retain(|to| to.send(line.clone()).is_ok());
+        told.0 = line;
+    }
+}
+
+fn follow(mut stream: UnixStream) -> std::io::Result<()> {
+    let (send, news) = mpsc::channel();
+    if let Ok(mut told) = TOLD.lock() {
+        if told.0.is_empty() {
+            told.0 = json!({ "downloads": [] }).to_string();
+        }
+        told.1.push(send);
+        // To everyone, as that is how one that has left is noticed.
+        let line = told.0.clone();
+        told.1.retain(|to| to.send(line.clone()).is_ok());
+    }
+    for line in news {
+        writeln!(stream, "{line}")?;
+    }
+    Ok(())
 }
 
 fn few() -> usize {
@@ -121,6 +159,7 @@ fn talk(mut stream: UnixStream, answer: fn(Request) -> Value) -> std::io::Result
     BufReader::new((&stream).take(LONGEST_LINE)).read_line(&mut line)?;
     let reply = match serde_json::from_str::<Request>(&line) {
         Err(error) => json!({ "error": error.to_string() }),
+        Ok(Request::Follow) => return follow(stream),
         Ok(request) => {
             let (send, receive) = mpsc::channel();
             let asked = slint::invoke_from_event_loop(move || {
@@ -151,6 +190,7 @@ mod tests {
             read(r#"{"type":"show","tab":3}"#),
             Some(Request::Show { tab: 3 })
         );
+        assert_eq!(read(r#"{"type":"follow"}"#), Some(Request::Follow));
         assert_eq!(read(r#"{"type":"run","command":"a"}"#), None);
     }
 }

@@ -47,6 +47,14 @@ thread_local! {
     static RESERVED: RefCell<HashSet<std::path::PathBuf>> = RefCell::default();
 }
 
+/// Close the pages that only stay for their downloads.
+pub fn close_leftovers() {
+    let all: Vec<_> = PAGES.with_borrow(|all| all.values().filter_map(|p| p.upgrade()).collect());
+    for page in all.into_iter().filter(|p| p.closing.get()) {
+        page.close_now();
+    }
+}
+
 pub fn stop_saving(path: &std::path::Path) {
     let stop = SAVING.with_borrow_mut(|all| all.remove(path));
     if let Some(stop) = stop {
@@ -231,6 +239,8 @@ pub struct Page {
     passkey_token: RefCell<String>,
     shown: Cell<bool>,
     closing: Cell<bool>,
+    /// What it is still downloading, which ends when the page does.
+    saving: RefCell<HashMap<std::path::PathBuf, Save>>,
     /// Told to stop drawing, because the window cannot be seen.
     paused: Cell<bool>,
     muted: Cell<bool>,
@@ -288,6 +298,7 @@ impl Page {
             clicks: Cell::default(),
             shown: Cell::default(),
             closing: Cell::default(),
+            saving: RefCell::default(),
             paused: Cell::default(),
             muted: Cell::default(),
             private: Cell::default(),
@@ -379,6 +390,10 @@ impl Page {
     }
 
     fn tell(&self, event: Event) {
+        // Only its downloads still matter once its tab is gone.
+        if self.closing.get() && !matches!(event, Event::Saving(_)) {
+            return;
+        }
         let listener = self.listener.borrow().clone();
         match listener {
             Some(listener) => listener(event),
@@ -564,6 +579,10 @@ impl Page {
         if let Some(browser) = self.browser() {
             browser.stop_load();
         }
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.private.get()
     }
 
     pub fn set_private(&self, private: bool) {
@@ -1184,9 +1203,34 @@ impl Page {
         }
     }
 
+    /// Close it, once its downloads are done.
     pub fn close(&self) {
+        if self.saving.borrow().is_empty() {
+            return self.close_now();
+        }
         self.closing.set(true);
         drop(self.questions.take());
+        self.set_muted(true);
+        // The page itself is not needed for that.
+        self.go("about:blank");
+    }
+
+    /// Chromium says nothing about downloads that end with their page.
+    fn end_saving(&self) {
+        for (path, save) in self.saving.take() {
+            stop_saving(&path);
+            self.tell(Event::Saving(Save {
+                how: How::Failed,
+                ..save
+            }));
+        }
+    }
+
+    /// Close it, and stop its downloads.
+    pub fn close_now(&self) {
+        self.closing.set(true);
+        drop(self.questions.take());
+        self.end_saving();
         if let Some(host) = self.host() {
             host.close_browser(1);
         }
@@ -1832,6 +1876,10 @@ wrap_jsdialog_handler! {
             callback: Option<&mut JsdialogCallback>,
         ) -> i32 {
             let Some(callback) = callback.cloned() else { return 0 };
+            if self.page.closing.get() {
+                callback.cont(1, None);
+                return 1;
+            }
             let page = std::rc::Rc::downgrade(&self.page);
             self.page.ask(Question::new(
                 Kind::Script,
@@ -2120,14 +2168,31 @@ wrap_download_handler! {
                 _ => all.remove(&path),
             });
             let url = CefString::from(&item.url()).to_string();
-            self.page.tell(Event::Saving(Save {
-                path,
+            let save = Save {
+                path: path.clone(),
                 url,
                 received: item.received_bytes(),
                 total: item.total_bytes(),
                 how,
                 paused: item.is_paused() != 0,
-            }));
+            };
+            let last = {
+                let mut saving = self.page.saving.borrow_mut();
+                match how {
+                    How::Running => saving.insert(path, save.clone()),
+                    _ => saving.remove(&path),
+                };
+                saving.is_empty()
+            };
+            self.page.tell(Event::Saving(save));
+            if last && self.page.closing.get() {
+                let page = std::rc::Rc::downgrade(&self.page);
+                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                    if let Some(page) = page.upgrade() {
+                        page.close_now();
+                    }
+                });
+            }
         }
     }
 }
@@ -2323,7 +2388,20 @@ wrap_life_span_handler! {
             }
         }
 
+        /// The page agreed to go. Its downloads would end with it, so then
+        /// only its tab does. Nothing private goes on out of sight.
+        fn do_close(&self, _browser: Option<&mut Browser>) -> i32 {
+            if self.page.private.get() || self.page.saving.borrow().is_empty() {
+                return 0;
+            }
+            if !self.page.closing.get() {
+                self.page.tell(Event::Closed);
+            }
+            1
+        }
+
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            self.page.end_saving();
             let gone = self.page.browser.borrow_mut().take();
             drop(gone);
             OPEN.set(OPEN.get().saturating_sub(1));

@@ -19,6 +19,18 @@ ALT = scope["ALT"]
 
 class Site(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.endswith(".bin"):
+            self.send_response(200)
+            self.send_header("Content-Disposition", "attachment")
+            self.send_header("Content-Length", "20000000")
+            self.end_headers()
+            try:
+                for _ in range(200):
+                    self.wfile.write(b"x" * 100_000)
+                    time.sleep(.1)
+            except OSError:
+                pass
+            return
         known = "breadcookie" in (self.headers.get("Cookie") or "")
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -99,6 +111,39 @@ try:
         code = "still running"
         second.kill()
     check("and the second start ends", code == 0, code)
+    told = []
+    def listen():
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(os.environ["XDG_RUNTIME_DIR"] + "/breadweb.sock")
+        c.sendall(b'{"type":"follow"}\n')
+        for line in c.makefile():
+            told.append(json.loads(line)["downloads"])
+    threading.Thread(target=listen, daemon=True).start()
+    time.sleep(.5)
+    check("a follower hears at once", told == [[]], told)
+    ask(type="open", url=here + "/open.bin")
+    time.sleep(3)
+    last = told[-1]
+    check("and of a download as it goes", len(told) > 2 and last[0]["name"] == "open.bin" and 0 < last[0]["received"] < last[0]["total"] == 20000000, last)
+    ask(type="pause", on=True)
+    time.sleep(1.5)
+    last = told[-1]
+    count = len(told)
+    time.sleep(1.5)
+    check("it can be paused", last[0]["paused"] and len(told) == count, (last, count, len(told)))
+    ask(type="pause", on=False)
+    time.sleep(1.5)
+    check("and go on", not told[-1][0]["paused"] and told[-1][0]["received"] > last[0]["received"], told[-1])
+    pointer.tap("w", CTRL)
+    time.sleep(1)
+    at = told[-1][0]["received"]
+    time.sleep(2)
+    check("a download goes on when its tab is closed", told[-1] and told[-1][0]["received"] > at, (at, told[-1]))
+    end = time.monotonic() + 30
+    while told[-1] and time.monotonic() < end:
+        time.sleep(.2)
+    whole = os.environ["HOME"] + "/Downloads/open.bin"
+    check("and is whole at the end", os.path.exists(whole) and os.path.getsize(whole) == 20000000 and told[-1] == [], told[-1])
     pointer.tap("n", CTRL, SHIFT)
     time.sleep(0.8)
     shot("private-new")
@@ -117,14 +162,30 @@ try:
     pointer.type(here + "/get-secretpage")
     pointer.tap("enter")
     expect("it has its own while it is open", r"^known /get-secretpage", 8)
+    pointer.tap("l", CTRL)
+    time.sleep(.3)
+    pointer.type(here + "/secretpage.bin")
+    pointer.tap("enter")
+    time.sleep(3)
+    shot("private")
+    check("nor is a private download told of", not any("secretpage" in d["name"] for all in told for d in all))
     pointer.tap("b", CTRL, SHIFT)
     with open(profile + "/settings.json") as f:
         check(
             "private ad exception does not change the shared settings",
             json.load(f)["ads_allowed"] == [],
         )
+    pointer.tap("n", CTRL, SHIFT)
+    time.sleep(.8)
+    pointer.type(here + "/other-secretpage.bin")
+    pointer.tap("enter")
     time.sleep(2)
-    shot("private")
+    pointer.tap("w", CTRL)
+    time.sleep(3)
+    shot("private-closed")
+    left = os.listdir(os.environ["HOME"] + "/Downloads")
+    check("a private download stops with its tab", not any("other" in name for name in left), left)
+    check("also not once its tab is closed", not any("secretpage" in d["name"] for all in told for d in all), told[-1])
     hits = ask(type="query", query="secretpage")["hits"]
     check("the desktop's search is not told about it", hits == [], hits)
     hits = ask(type="query", query="outside")["hits"]
@@ -165,7 +226,12 @@ try:
     pointer.type(here + "/again-secretpage")
     pointer.tap("enter")
     expect("a new private space knows nothing", r"^stranger /again-secretpage", 8)
+    time.sleep(1)
+    ask(type="open", url=here + "/late.bin")
     time.sleep(2)
+    pointer.tap("w", CTRL)
+    time.sleep(1)
+    check("one is going on without a tab", any(d["name"] == "late.bin" for d in told[-1]), told[-1])
 finally:
     scope["stop"](app)
 found = []
