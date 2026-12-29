@@ -44,6 +44,14 @@ enum LibraryChoice {
     Path(PathBuf),
 }
 
+struct ClosedTab {
+    space: Id,
+    url: String,
+    pinned: bool,
+    muted: bool,
+    at: usize,
+}
+
 enum RemovedEntry {
     Bookmark(usize, Bookmark),
     Visit(usize, Visit),
@@ -81,7 +89,7 @@ pub struct Shell {
     /// Where the spaces with their own logins keep them.
     logins: RefCell<HashMap<Id, RequestContext>>,
     shown: Cell<Option<Id>>,
-    closed: RefCell<Vec<(Id, String)>>,
+    closed: RefCell<Vec<ClosedTab>>,
     closing_tabs: RefCell<Option<ClosingTabs>>,
     choices: RefCell<Vec<Choice>>,
     choice: Cell<usize>,
@@ -812,7 +820,19 @@ impl Shell {
 
     fn close_tab(self: &Rc<Self>, id: Id) {
         let private = self.private(id);
-        let home = self.state.borrow().home_of(id).map(|s| s.id);
+        let (home, at) = self
+            .state
+            .borrow()
+            .home_of(id)
+            .map(|space| {
+                let at = space
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == id)
+                    .unwrap_or(usize::MAX);
+                (space.id, at)
+            })
+            .unzip();
         let gone = self.state.borrow_mut().remove_tab(id);
         if private && let Some(home) = home {
             let empty = {
@@ -828,7 +848,13 @@ impl Shell {
             }
         } else if let (Some(home), Some(tab)) = (home, gone) {
             let mut closed = self.closed.borrow_mut();
-            closed.push((home, tab.url));
+            closed.push(ClosedTab {
+                space: home,
+                url: tab.url,
+                pinned: tab.pinned,
+                muted: tab.muted,
+                at: at.unwrap_or(usize::MAX),
+            });
             if closed.len() > 50 {
                 closed.remove(0);
             }
@@ -1152,8 +1178,9 @@ impl Shell {
     fn choose_line(self: &Rc<Self>, i: usize) {
         let picked = self.tab_menu.borrow_mut().take();
         if let Some((id, actions)) = picked {
+            let enabled = self.menu_rows.row_data(i).is_some_and(|item| item.enabled);
             self.close_menu();
-            if let Some(action) = actions.get(i).cloned() {
+            if enabled && let Some(action) = actions.get(i).cloned() {
                 self.tab_action(id, action);
             }
             return;
@@ -1196,9 +1223,18 @@ impl Shell {
             -1 if !down => count,
             hit => hit,
         };
+        let is_tab_menu = self.tab_menu.borrow().is_some();
         let to = (1..=count)
             .map(|n| (from + n * by).rem_euclid(count))
-            .find(|i| menu.1.get(*i as usize).is_none_or(|l| l.enabled));
+            .find(|i| {
+                if is_tab_menu {
+                    self.menu_rows
+                        .row_data(*i as usize)
+                        .is_some_and(|item| item.enabled)
+                } else {
+                    menu.1.get(*i as usize).is_none_or(|l| l.enabled)
+                }
+            });
         window.set_menu_hit(to.unwrap_or(-1));
     }
 
@@ -1575,13 +1611,15 @@ impl Shell {
             }
             Action::ReopenTab => {
                 let last = self.closed.borrow_mut().pop();
-                if let Some((space, url)) = last {
+                if let Some(tab) = last {
                     {
                         let mut state = self.state.borrow_mut();
-                        if state.find_space(space).is_some() {
-                            state.active = space;
+                        if state
+                            .reopen_tab(tab.space, tab.url.clone(), tab.pinned, tab.muted, tab.at)
+                            .is_none()
+                        {
+                            state.add_tab(&tab.url, None, true);
                         }
-                        state.add_tab(&url, None, true);
                     }
                     self.show();
                 }
@@ -1651,6 +1689,30 @@ impl Shell {
             }
             Action::Space(i) => {
                 let id = self.state.borrow().spaces.get(i).map(|s| s.id);
+                if let Some(id) = id {
+                    self.show_space(id);
+                }
+            }
+            Action::PreviousSpace | Action::NextSpace => {
+                let id = {
+                    let state = self.state.borrow();
+                    let count = state.spaces.len();
+                    if count == 0 {
+                        None
+                    } else {
+                        let now = state
+                            .spaces
+                            .iter()
+                            .position(|space| space.id == state.active)
+                            .unwrap_or(0) as i32;
+                        let step = if matches!(action, Action::NextSpace) {
+                            1
+                        } else {
+                            -1
+                        };
+                        Some(state.spaces[(now + step).rem_euclid(count as i32) as usize].id)
+                    }
+                };
                 if let Some(id) = id {
                     self.show_space(id);
                 }
@@ -2923,7 +2985,7 @@ impl Shell {
             for tab in tabs {
                 self.close_page(tab);
             }
-            self.closed.borrow_mut().retain(|(space, _)| *space != id);
+            self.closed.borrow_mut().retain(|tab| tab.space != id);
             // Its folder is still in use, so it goes at the next start.
             self.logins.borrow_mut().remove(&id);
             self.private_zooms.borrow_mut().clear();

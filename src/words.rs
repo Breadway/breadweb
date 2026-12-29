@@ -23,6 +23,8 @@ pub enum Action {
     Back,
     Forward,
     Space(usize),
+    PreviousSpace,
+    NextSpace,
     NewSpace,
     EditSpace,
     Sidebar,
@@ -95,6 +97,8 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
         },
         (false, true, false) if is(Key::LeftArrow) => Some(Action::Back),
         (false, true, false) if is(Key::RightArrow) => Some(Action::Forward),
+        (false, true, false) if is(Key::PageUp) => Some(Action::PreviousSpace),
+        (false, true, false) if is(Key::PageDown) => Some(Action::NextSpace),
         (false, true, false) => match c {
             '1'..='9' => Some(Action::Space(c as usize - '1' as usize)),
             'n' => Some(Action::NewSpace),
