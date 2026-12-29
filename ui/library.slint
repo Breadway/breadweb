@@ -213,7 +213,7 @@ export component LibraryPanel inherits Rectangle {
                             border-radius: Theme.radius-row;
                             background: i == Library.hit ? Theme.raise2 : over.has-hover ? Theme.raise : transparent;
                             accessible-role: button;
-                            accessible-label: item.title + ", " + item.url;
+                            accessible-label: item.title + ", " + item.url + (item.note != "" ? ", " + item.note : "");
                             accessible-action-default => { Library.chosen(i); }
                             over := TouchArea {
                                 mouse-cursor: pointer;
