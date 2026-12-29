@@ -64,6 +64,10 @@ impl History {
         &self.visits
     }
 
+    pub fn len(&self) -> usize {
+        self.visits.len()
+    }
+
     /// A finished visit. Recounting the same address moves it to the front and
     /// keeps the newest title, without adding a duplicate row.
     pub fn remember(&mut self, url: &str, title: &str) {
@@ -202,6 +206,11 @@ impl Bookmarks {
         if self.items.len() != before {
             self.save();
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.save();
     }
 
     pub fn search(&self, text: &str, most: usize) -> Vec<Bookmark> {
