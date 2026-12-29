@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// What a line under the address field does.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Choice {
     Go(String),
     Show(Id),
@@ -42,6 +42,12 @@ enum Choice {
 enum LibraryChoice {
     Open(String),
     Path(PathBuf),
+}
+
+struct PendingLogins {
+    name: String,
+    icon: String,
+    own_logins: bool,
 }
 
 struct ClosedTab {
@@ -90,6 +96,9 @@ pub struct Shell {
     logins: RefCell<HashMap<Id, RequestContext>>,
     shown: Cell<Option<Id>>,
     closed: RefCell<Vec<ClosedTab>>,
+    unload_queue: RefCell<VecDeque<Id>>,
+    unload_waiting: Cell<Option<Id>>,
+    pending_logins: RefCell<Option<PendingLogins>>,
     closing_tabs: RefCell<Option<ClosingTabs>>,
     choices: RefCell<Vec<Choice>>,
     choice: Cell<usize>,
@@ -153,6 +162,7 @@ pub struct Shell {
     /// The newest is first.
     saves: RefCell<Vec<Save>>,
     save_rows: Rc<VecModel<SaveItem>>,
+    said: Timer,
 }
 
 impl Shell {
@@ -200,6 +210,9 @@ impl Shell {
             logins: RefCell::default(),
             shown: Cell::default(),
             closed: RefCell::default(),
+            unload_queue: RefCell::default(),
+            unload_waiting: Cell::default(),
+            pending_logins: RefCell::default(),
             choices: RefCell::default(),
             choice: Cell::default(),
             for_new_tab: Cell::default(),
@@ -246,6 +259,7 @@ impl Shell {
             icon_timer: Timer::default(),
             saves: RefCell::default(),
             save_rows: Rc::default(),
+            said: Timer::default(),
             find_first: Cell::default(),
         });
         window.set_menu_items(shell.menu_rows.clone().into());
@@ -659,8 +673,9 @@ impl Shell {
                 if let Some(origin) = url.as_deref().and_then(web::origin) {
                     if self.private(id) {
                         self.private_zooms.borrow_mut().insert(origin, factor);
-                    } else {
-                        self.settings.borrow_mut().set_zoom(&origin, factor);
+                    } else if let Err(error) = self.settings.borrow_mut().set_zoom(&origin, factor)
+                    {
+                        self.say(&error);
                     }
                 }
             }
@@ -796,9 +811,31 @@ impl Shell {
                 }
             }
             Event::Stayed => {
-                self.advance_bulk_close(id);
+                if self.unload_waiting.get() == Some(id) {
+                    self.unload_waiting.set(None);
+                    if self.pending_logins.borrow().is_some() {
+                        self.pending_logins.take();
+                        self.unload_queue.borrow_mut().clear();
+                        self.show();
+                    } else {
+                        self.next_unload();
+                    }
+                } else {
+                    self.advance_bulk_close(id);
+                }
             }
+            Event::Notice(text) => self.say(&text),
             Event::Closed => {
+                if self.unload_waiting.get() == Some(id) {
+                    self.unload_waiting.set(None);
+                    self.close_page(id);
+                    let waiting_to_apply = self.pending_logins.borrow().is_some();
+                    if !waiting_to_apply {
+                        self.show();
+                    }
+                    self.next_unload();
+                    return;
+                }
                 self.close_tab(id);
                 self.advance_bulk_close(id);
                 return;
@@ -1022,6 +1059,46 @@ impl Shell {
         window.set_menu_open(true);
     }
 
+    fn ask_unload(self: &Rc<Self>, ids: Vec<Id>) {
+        {
+            let mut queue = self.unload_queue.borrow_mut();
+            for id in ids {
+                if !queue.contains(&id) {
+                    queue.push_back(id);
+                }
+            }
+        }
+        if self.unload_waiting.get().is_none() {
+            self.next_unload();
+        }
+    }
+
+    fn next_unload(self: &Rc<Self>) {
+        loop {
+            let Some(id) = self.unload_queue.borrow_mut().pop_front() else {
+                if let Some(pending) = self.pending_logins.take() {
+                    self.apply_space_edit(&pending.name, &pending.icon, pending.own_logins);
+                    self.show();
+                } else {
+                    self.refresh();
+                }
+                return;
+            };
+            if !self.pages.borrow().contains_key(&id) || self.state.borrow().tab(id).is_none() {
+                continue;
+            }
+            let page = self.pages.borrow().get(&id).cloned();
+            self.unload_waiting.set(Some(id));
+            if let Some(page) = page
+                && (page.leaving() || page.leave())
+            {
+                return;
+            }
+            self.unload_waiting.set(None);
+            self.unload_page(id);
+        }
+    }
+
     /// Lets go of the page, and keeps its tab and icon.
     fn unload_page(&self, id: Id) {
         self.playing.borrow_mut().remove(&id);
@@ -1090,26 +1167,26 @@ impl Shell {
             }
             TabAction::Unload => {
                 let active = self.state.borrow().space().active == Some(id);
-                if !active {
-                    self.unload_page(id);
-                    self.refresh();
+                if !active && self.pages.borrow().contains_key(&id) {
+                    self.ask_unload(vec![id]);
                 }
             }
             TabAction::UnloadOthers => {
                 let others: Vec<Id> = {
                     let state = self.state.borrow();
+                    let pages = self.pages.borrow();
                     state
                         .space()
                         .tabs
                         .iter()
                         .map(|t| t.id)
-                        .filter(|other| *other != id)
+                        .filter(|other| *other != id && pages.contains_key(other))
                         .collect()
                 };
-                for other in others {
-                    self.unload_page(other);
-                }
                 self.show_tab(id);
+                if !others.is_empty() {
+                    self.ask_unload(others);
+                }
             }
             TabAction::AdsHere => self.toggle_ads(id),
             TabAction::MuteSite => {
@@ -1361,6 +1438,21 @@ impl Shell {
             }
             self.fullscreen(false);
         }
+    }
+
+    /// Tell the user something for a moment.
+    fn say(&self, text: &str) {
+        if let Some(window) = self.window.upgrade() {
+            window.set_said(text.into());
+            window.set_saying(true);
+        }
+        let window = self.window.clone();
+        self.said
+            .start(TimerMode::SingleShot, Duration::from_secs(3), move || {
+                if let Some(window) = window.upgrade() {
+                    window.set_saying(false);
+                }
+            });
     }
 
     /// Close a tab, if its page lets it.
@@ -1761,8 +1853,8 @@ impl Shell {
                     let shown = self.shown.get();
                     if shown.is_some_and(|id| self.private(id)) {
                         self.private_zooms.borrow_mut().insert(origin, next);
-                    } else {
-                        self.settings.borrow_mut().set_zoom(&origin, next);
+                    } else if let Err(error) = self.settings.borrow_mut().set_zoom(&origin, next) {
+                        self.say(&error);
                     }
                     page.set_zoom(next);
                     self.refresh();
@@ -2021,9 +2113,15 @@ impl Shell {
         let current = self.suggest_turn.get();
         for (turn, list) in done {
             if turn == current {
+                let selected = self.choices.borrow().get(self.choice.get()).cloned();
                 *self.suggestions.borrow_mut() = list;
                 let text = self.suggest_text.borrow().clone();
                 self.render_hits(&text);
+                let at = kept_hit(&self.choices.borrow(), selected.as_ref());
+                self.choice.set(at);
+                if let Some(window) = self.window.upgrade() {
+                    window.set_hit(at as i32);
+                }
             }
         }
         if self.suggest_pending.get() == 0 {
@@ -2312,7 +2410,8 @@ impl Shell {
         let mut rows = Vec::new();
         let mut choices = Vec::new();
         if mode == "history" {
-            for visit in self.history.borrow().search(&search, 200) {
+            let limit = self.history.borrow().len().max(1);
+            for visit in self.history.borrow().search(&search, limit) {
                 rows.push(BrowserItem {
                     title: name(&visit.title, &visit.url).into(),
                     url: words::short(&visit.url).into(),
@@ -2323,7 +2422,8 @@ impl Shell {
                 choices.push(LibraryChoice::Open(visit.url));
             }
         } else if mode == "bookmarks" {
-            for bookmark in self.bookmarks.borrow().search(&search, 400) {
+            let limit = self.bookmarks.borrow().items().len().max(1);
+            for bookmark in self.bookmarks.borrow().search(&search, limit) {
                 rows.push(BrowserItem {
                     title: name(&bookmark.title, &bookmark.url).into(),
                     url: words::short(&bookmark.url).into(),
@@ -2362,6 +2462,15 @@ impl Shell {
             ui.set_armed("".into());
         }
         ui.set_total(total as i32);
+        ui.set_list_note(
+            match mode.as_str() {
+                "history" | "bookmarks" if search.trim().is_empty() => format!("{total} saved"),
+                "history" | "bookmarks" => format!("{total} saved, {count} match"),
+                "downloads" => format!("{count} downloads"),
+                _ => String::new(),
+            }
+            .into(),
+        );
         *self.library_choices.borrow_mut() = choices;
         self.library_rows.set_vec(rows);
         let hit = if count == 0 {
@@ -2447,6 +2556,9 @@ impl Shell {
             ui.set_can_undo(true);
             ui.set_status("Item removed".into());
         }
+        if let Some(error) = self.bookmarks.borrow_mut().take_error() {
+            self.say(&error);
+        }
         self.update_bookmarked();
         self.refresh_library();
     }
@@ -2457,6 +2569,9 @@ impl Shell {
             Some(RemovedEntry::Visit(at, item)) => self.history.borrow_mut().restore(at, item),
             Some(RemovedEntry::Download(at, item)) => self.downloads.borrow_mut().restore(at, item),
             None => return,
+        }
+        if let Some(error) = self.bookmarks.borrow_mut().take_error() {
+            self.say(&error);
         }
         if let Some(window) = self.window.upgrade() {
             let library = window.global::<Library>();
@@ -2496,6 +2611,9 @@ impl Shell {
             for _ in 0..count {
                 self.dismiss_save(0);
             }
+        }
+        if let Some(error) = self.bookmarks.borrow_mut().take_error() {
+            self.say(&error);
         }
         self.refresh_library();
         self.update_bookmarked();
@@ -2702,7 +2820,11 @@ impl Shell {
                 }
             };
             *flag = !*flag;
-            settings.save();
+            let saved = settings.save();
+            drop(settings);
+            if let Err(error) = saved {
+                self.say(&error);
+            }
         }
         self.apply_settings();
         self.draw_settings();
@@ -2718,18 +2840,34 @@ impl Shell {
         if site.is_empty() || !crate::adblock::enabled() {
             return;
         }
-        {
+        let saved = {
             let mut settings = self.settings.borrow_mut();
             if settings.ads_allowed.contains(&site) {
                 settings.ads_allowed.retain(|s| *s != site);
             } else {
-                settings.ads_allowed.push(site);
+                settings.ads_allowed.push(site.clone());
             }
-            settings.save();
+            settings.save()
+        };
+        if let Err(error) = saved {
+            self.say(&error);
         }
         self.apply_settings();
-        // A page's process learns this only when it starts.
-        self.unload_page(id);
+        // Reload matching pages so they use the new rule, while keeping any
+        // page that has unsaved work open if the user chooses Stay.
+        let pages: Vec<_> = self
+            .pages
+            .borrow()
+            .iter()
+            .filter_map(|(tab, page)| {
+                let url = self.state.borrow().tab(*tab).map(|t| t.url.clone());
+                url.filter(|url| crate::adblock::host(url) == site)
+                    .map(|_| page.clone())
+            })
+            .collect();
+        for page in pages {
+            page.reload();
+        }
         self.show();
     }
 
@@ -2740,7 +2878,9 @@ impl Shell {
             &[],
             |shell, folder| {
                 shell.settings.borrow_mut().downloads = Some(folder);
-                shell.settings.borrow().save();
+                if let Err(error) = shell.settings.borrow().save() {
+                    shell.say(&error);
+                }
                 shell.apply_settings();
                 shell.draw_settings();
             },
@@ -2851,11 +2991,21 @@ impl Shell {
             |shell, path| {
                 let message = match std::fs::read_to_string(&path) {
                     Ok(text) => {
-                        let count = shell.bookmarks.borrow_mut().import_html(&text);
-                        format!("Imported {count} bookmarks")
+                        let done = shell.bookmarks.borrow_mut().import_html(&text);
+                        let mut message = format!("Imported {} bookmarks", done.added);
+                        if done.duplicates > 0 {
+                            message.push_str(&format!(", {} duplicates", done.duplicates));
+                        }
+                        if done.skipped > 0 {
+                            message.push_str(&format!(", {} skipped", done.skipped));
+                        }
+                        message
                     }
                     Err(error) => format!("It could not be read: {error}"),
                 };
+                if let Some(error) = shell.bookmarks.borrow_mut().take_error() {
+                    shell.say(&error);
+                }
                 shell.update_bookmarked();
                 if let Some(window) = shell.window.upgrade() {
                     window.global::<Library>().set_status(message.into());
@@ -2882,8 +3032,11 @@ impl Shell {
         };
         let Some((url, title)) = tab else { return };
         let added = self.bookmarks.borrow_mut().toggle(&url, &title);
+        let error = self.bookmarks.borrow_mut().take_error();
         self.update_bookmarked();
-        if let Some(window) = self.window.upgrade() {
+        if let Some(error) = error {
+            self.say(&error);
+        } else if let Some(window) = self.window.upgrade() {
             window.global::<Library>().set_status(
                 if added {
                     "Bookmark added"
@@ -2956,28 +3109,50 @@ impl Shell {
         };
         let icon = window.get_editor_icon();
         let own = window.get_editor_own_logins();
-        let mut reopen = Vec::new();
-        {
-            let mut state = self.state.borrow_mut();
-            match self.editing.get().and_then(|id| state.find_space(id)) {
-                Some(space) => {
-                    space.name = name.into();
-                    space.icon = icon.into();
-                    if space.own_logins != own && !space.private {
-                        space.own_logins = own;
-                        reopen = space.tabs.iter().map(|t| t.id).collect();
-                    }
-                }
-                None => {
-                    state.add_space(name, &icon, own);
-                }
+        let loaded: Vec<Id> = if let Some(id) = self.editing.get() {
+            let state = self.state.borrow();
+            let pages = self.pages.borrow();
+            match state.spaces.iter().find(|space| space.id == id) {
+                Some(space) if !space.private && space.own_logins != own => space
+                    .tabs
+                    .iter()
+                    .filter(|tab| pages.contains_key(&tab.id))
+                    .map(|tab| tab.id)
+                    .collect(),
+                _ => Vec::new(),
             }
+        } else {
+            Vec::new()
+        };
+        if !loaded.is_empty() {
+            self.pending_logins.replace(Some(PendingLogins {
+                name: name.to_owned(),
+                icon: icon.to_string(),
+                own_logins: own,
+            }));
+            self.close_panels();
+            self.ask_unload(loaded);
+            return;
         }
-        for id in reopen {
-            self.close_page(id);
-        }
+        self.apply_space_edit(name, &icon, own);
         self.close_panels();
         self.show();
+    }
+
+    fn apply_space_edit(&self, name: &str, icon: &str, own: bool) {
+        let mut state = self.state.borrow_mut();
+        match self.editing.get().and_then(|id| state.find_space(id)) {
+            Some(space) => {
+                space.name = name.into();
+                space.icon = icon.into();
+                if !space.private {
+                    space.own_logins = own;
+                }
+            }
+            None => {
+                state.add_space(name, icon, own);
+            }
+        }
     }
 
     fn delete_space(self: &Rc<Self>) {
@@ -3252,6 +3427,12 @@ fn update_rows(rows: &VecModel<TabItem>, wanted: Vec<TabItem>) -> bool {
     leaving
 }
 
+fn kept_hit(choices: &[Choice], previous: Option<&Choice>) -> usize {
+    previous
+        .and_then(|choice| choices.iter().position(|c| c == choice))
+        .unwrap_or(0)
+}
+
 fn name<'a>(title: &'a str, url: &'a str) -> &'a str {
     if title.is_empty() {
         words::short(url)
@@ -3323,5 +3504,21 @@ mod tests {
         assert!(!update_rows(&rows, vec![tab(3), tab(1), tab(2)]));
         let same = [(3, false, false), (1, false, false), (2, false, false)];
         assert_eq!(told(&rows), same);
+    }
+
+    #[test]
+    fn a_late_suggestion_keeps_the_selected_result() {
+        let local = Choice::Go("https://local.test/".into());
+        let choices = vec![
+            Choice::Go("https://search.test/".into()),
+            Choice::Go("https://other.test/".into()),
+            local.clone(),
+        ];
+        assert_eq!(kept_hit(&choices, Some(&local)), 2);
+        assert_eq!(
+            kept_hit(&choices, Some(&Choice::Go("https://gone.test/".into()))),
+            0
+        );
+        assert_eq!(kept_hit(&choices, None), 0);
     }
 }

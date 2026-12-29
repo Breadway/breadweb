@@ -69,27 +69,28 @@ impl Settings {
         value
     }
 
-    pub fn save(&self) {
+    pub fn save(&self) -> Result<(), String> {
         if self.file.as_os_str().is_empty() {
-            return;
+            return Ok(());
         }
-        if let Err(error) = crate::store::save_json(&self.file, self) {
+        crate::store::save_json(&self.file, self).map_err(|error| {
             eprintln!("breadweb: could not save settings: {error}");
-        }
+            format!("Could not save settings: {error}")
+        })
     }
 
     pub fn zoom(&self, origin: &str) -> f64 {
         self.zooms.get(origin).copied().unwrap_or(1.0)
     }
 
-    pub fn set_zoom(&mut self, origin: &str, zoom: f64) {
+    pub fn set_zoom(&mut self, origin: &str, zoom: f64) -> Result<(), String> {
         if (zoom - 1.0).abs() < 0.001 {
             self.zooms.remove(origin);
         } else {
             self.zooms
                 .insert(origin.to_owned(), (zoom * 100.0).round() / 100.0);
         }
-        self.save();
+        self.save()
     }
 }
 
@@ -106,9 +107,9 @@ mod tests {
         let mut s = Settings::load(&dir);
         assert_eq!(s.zoom("https://a.test"), 1.0);
         assert!(s.block_ads);
-        s.set_zoom("https://a.test", 1.25);
+        assert!(s.set_zoom("https://a.test", 1.25).is_ok());
         s.https_only = true;
-        s.save();
+        assert!(s.save().is_ok());
         let back = Settings::load(&dir);
         assert_eq!(back.zoom("https://a.test"), 1.25);
         assert_eq!(back.zoom("https://b.test"), 1.0);
@@ -117,6 +118,27 @@ mod tests {
         fs::write(dir.join("settings.json"), r#"{"block_ads":false}"#).unwrap();
         let old = Settings::load(&dir);
         assert!(!old.block_ads && old.reopen_tabs && old.engine == "Google");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_save_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("breadweb-settings-error-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        let file = locked.join("settings.json");
+        let mut s = Settings::load(&dir);
+        s.file = file.clone();
+        s.engine = "DuckDuckGo".into();
+        assert!(s.save().is_err());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(s.save().is_ok());
+        let loaded: Settings = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(loaded.engine, "DuckDuckGo");
         fs::remove_dir_all(dir).unwrap();
     }
 }

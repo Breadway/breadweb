@@ -170,7 +170,7 @@ pub fn target(text: &str) -> Option<(String, bool)> {
     Some((search_url(text), true))
 }
 
-fn query_part(text: &str) -> String {
+pub(crate) fn query_part(text: &str) -> String {
     text.trim()
         .bytes()
         .map(|b| match b {

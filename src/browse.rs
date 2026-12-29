@@ -237,13 +237,22 @@ pub struct Bookmark {
 pub struct Bookmarks {
     file: PathBuf,
     items: Vec<Bookmark>,
+    error: Option<String>,
 }
 
 impl Bookmarks {
     pub fn load(profile: &Path) -> Self {
         let file = profile.join("bookmarks.json");
         let items = load_json(&file).unwrap_or_default();
-        Self { file, items }
+        Self {
+            file,
+            items,
+            error: None,
+        }
+    }
+
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
     }
 
     pub fn items(&self) -> &[Bookmark] {
@@ -315,51 +324,65 @@ impl Bookmarks {
             .collect()
     }
 
-    fn save(&self) {
-        if let Err(error) = save_json(&self.file, &self.items) {
-            eprintln!("breadweb: could not save bookmarks: {error}");
+    fn save(&mut self) {
+        match save_json(&self.file, &self.items) {
+            Ok(()) => self.error = None,
+            Err(error) => {
+                eprintln!("breadweb: could not save bookmarks: {error}");
+                self.error = Some(format!("Could not save bookmarks: {error}"));
+            }
         }
     }
 
     /// Add bookmarks from a Netscape bookmark file, as other browsers export.
-    pub fn import_html(&mut self, html: &str) -> usize {
-        let mut added = 0;
-        for line in html.lines() {
-            let at = line.find("HREF=\"").or_else(|| line.find("href=\""));
-            let Some(at) = at else { continue };
-            let rest = &line[at + 6..];
-            let Some(end) = rest.find('"') else { continue };
-            let url = unescape_html(rest[..end].trim());
-            let url = url.as_str();
-            let after = &rest[end + 1..];
-            let Some(gt) = after.find('>') else { continue };
-            let rest = &after[gt + 1..];
-            let lower = rest.to_ascii_lowercase();
-            let title = match lower.find("</a>") {
-                Some(end) => strip_tags(&rest[..end]),
-                None => rest.trim().to_string(),
-            };
-            let title = unescape_html(&title);
-            if !usable(url) {
+    pub fn import_html(&mut self, html: &str) -> ImportSummary {
+        let mut summary = ImportSummary::default();
+        let mut rest = html;
+        while let Some(start) = find_fold(rest, "<a") {
+            let after_name = &rest[start + 2..];
+            if !after_name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '>')
+            {
+                rest = &rest[start + 2..];
                 continue;
             }
-            if !self.contains(url) {
+            let Some(end) = tag_end(after_name) else {
+                break;
+            };
+            let attrs = &after_name[..end];
+            let content = &after_name[end + 1..];
+            let (title, next) = match find_fold(content, "</a>") {
+                Some(close) => (strip_tags(&content[..close]), &content[close + 4..]),
+                None => (strip_tags(content), ""),
+            };
+            rest = next;
+            let Some(url) = attribute(attrs, "href") else {
+                summary.skipped += 1;
+                continue;
+            };
+            let url = unescape_html(url.trim());
+            if !usable(&url) {
+                summary.skipped += 1;
+                continue;
+            }
+            if !self.contains(&url) {
+                let title = unescape_html(&title);
                 self.items.push(Bookmark {
-                    url: url.to_owned(),
-                    title: if title.is_empty() {
-                        url.to_owned()
-                    } else {
-                        title
-                    },
+                    url: url.clone(),
+                    title: if title.is_empty() { url } else { title },
                     time: now(),
                 });
-                added += 1;
+                summary.added += 1;
+            } else {
+                summary.duplicates += 1;
             }
         }
-        if added > 0 {
+        if summary.added > 0 {
             self.save();
         }
-        added
+        summary
     }
 
     /// Netscape bookmark file, as other browsers import and export.
@@ -402,6 +425,92 @@ impl Bookmarks {
             return Ok(path);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub added: usize,
+    pub duplicates: usize,
+    pub skipped: usize,
+}
+
+/// The end of an opening tag, ignoring `>` inside quoted attribute values.
+fn tag_end(text: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (at, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_fold(haystack: &str, needle: &str) -> Option<usize> {
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn attribute<'a>(attrs: &'a str, wanted: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        while at < bytes.len() && (bytes[at].is_ascii_whitespace() || bytes[at] == b'/') {
+            at += 1;
+        }
+        let name_start = at;
+        while at < bytes.len()
+            && !bytes[at].is_ascii_whitespace()
+            && bytes[at] != b'='
+            && bytes[at] != b'>'
+        {
+            at += 1;
+        }
+        let name = &attrs[name_start..at];
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at >= bytes.len() || bytes[at] != b'=' {
+            continue;
+        }
+        at += 1;
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at >= bytes.len() {
+            return None;
+        }
+        let (value_start, value_end) = match bytes[at] {
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                let start = at;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += 1;
+                }
+                (start, at)
+            }
+            _ => {
+                let start = at;
+                while at < bytes.len() && !bytes[at].is_ascii_whitespace() {
+                    at += 1;
+                }
+                (start, at)
+            }
+        };
+        if name.eq_ignore_ascii_case(wanted) {
+            return Some(&attrs[value_start..value_end]);
+        }
+        if at < bytes.len() {
+            at += 1;
+        }
+    }
+    None
 }
 
 fn strip_tags(text: &str) -> String {
@@ -480,11 +589,36 @@ mod tests {
         assert!(!b.toggle("https://a.test/?x=1&y=2", "A"));
         assert!(!Bookmarks::load(&dir).contains("https://a.test/?x=1&y=2"));
         let html = "<DL><p>\n<DT><A HREF=\"https://c.test/?a=1&amp;b=2\">C &amp; D</A>\n                    <DT><A HREF=\"https://a.test/\">A</A>\n";
-        assert_eq!(b.import_html(html), 2);
-        assert_eq!(b.import_html(html), 0);
+        assert_eq!(
+            b.import_html(html),
+            ImportSummary {
+                added: 2,
+                duplicates: 0,
+                skipped: 0
+            }
+        );
+        assert_eq!(
+            b.import_html(html),
+            ImportSummary {
+                added: 0,
+                duplicates: 2,
+                skipped: 0
+            }
+        );
         assert!(b.contains("https://c.test/?a=1&b=2"));
         let found = b.search("c.test", 5);
         assert_eq!(found[0].title, "C & D");
+        let mixed = "<dt><a href='https://one.test/' title=\"1 > 0\">One</a><A HREF=https://two.test/>Two</A><a href=\"https://one.test/\">Again</a><a name=nope>no link</a>";
+        assert_eq!(
+            b.import_html(mixed),
+            ImportSummary {
+                added: 2,
+                duplicates: 1,
+                skipped: 1
+            }
+        );
+        assert!(b.contains("https://one.test/"));
+        assert!(b.contains("https://two.test/"));
         fs::remove_dir_all(dir).unwrap();
     }
 

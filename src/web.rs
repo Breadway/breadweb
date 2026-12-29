@@ -112,6 +112,7 @@ pub enum Choice {
     },
     CopyText(String),
     Save(String),
+    SavePage,
     Back,
     Forward,
     Reload,
@@ -188,10 +189,12 @@ pub enum Event {
     },
     /// It has something to ask, or no longer does.
     Asks,
+    /// The user chose to stay on the page.
+    Stayed,
+    Notice(String),
     /// The page closed itself.
     Closed,
     Zoomed(f64),
-    Stayed,
 }
 
 pub type Listener = std::rc::Rc<dyn Fn(Event)>;
@@ -657,19 +660,39 @@ impl Page {
 
     /// Save the page as an MHTML archive into Downloads.
     pub fn save_page(&self) {
+        let title = self
+            .window
+            .upgrade()
+            .map(|window| window.get_page_title().to_string())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "page".to_owned());
+        let name = format!("{}.mhtml", title.trim());
+        let page = PAGES.with_borrow(|all| all.get(&self.number).and_then(|p| p.upgrade()));
         self.devtools_call(
             "Page.captureSnapshot",
             serde_json::json!({"format": "mhtml"}),
-            |result| {
-                let Ok(result) = result else { return };
+            move |result| {
+                let Some(page) = page else { return };
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        page.tell(Event::Notice(format!("Could not save page: {error}")));
+                        return;
+                    }
+                };
                 let Some(data) = result.get("data").and_then(|d| d.as_str()) else {
+                    page.tell(Event::Notice("Could not save page".into()));
                     return;
                 };
                 let folder = saves::folder();
-                let _ = std::fs::create_dir_all(&folder);
-                let path = saves::place(&folder, "page.mhtml", |p| p.exists());
-                if let Err(error) = std::fs::write(&path, data) {
-                    eprintln!("breadweb: could not save page: {error}");
+                if let Err(error) = std::fs::create_dir_all(&folder) {
+                    page.tell(Event::Notice(format!("Could not save page: {error}")));
+                    return;
+                }
+                let path = saves::place(&folder, &name, |p| p.exists());
+                match std::fs::write(&path, data) {
+                    Ok(()) => page.tell(Event::Notice(format!("Saved {}", path.display()))),
+                    Err(error) => page.tell(Event::Notice(format!("Could not save page: {error}"))),
                 }
             },
         );
@@ -866,6 +889,7 @@ impl Page {
         };
         match choice {
             Choice::Save(url) => host.start_download(Some(&url.as_str().into())),
+            Choice::SavePage => self.save_page(),
             Choice::Back => browser.go_back(),
             Choice::Forward => browser.go_forward(),
             Choice::Reload => browser.reload(),
@@ -1104,7 +1128,13 @@ impl Page {
         }
     }
 
-    pub fn key(&self, text: &str, modifiers: u32, down: bool) {
+    pub fn key(self: &std::rc::Rc<Self>, text: &str, modifiers: u32, down: bool) {
+        if is_text_commit(text) {
+            if down && modifiers & (keys::CONTROL | keys::ALT) == 0 {
+                self.insert(text);
+            }
+            return;
+        }
         let (Some(host), Some(key)) = (self.host(), keys::pressed(text)) else {
             return;
         };
@@ -1773,7 +1803,10 @@ wrap_jsdialog_handler! {
                 if reload != 0 { "Reload" } else { "Leave" },
                 "Stay",
                 move |typed| {
-                    let stayed = typed.is_none().then(|| page.upgrade()).flatten()
+                    let stayed = typed
+                        .is_none()
+                        .then(|| page.upgrade())
+                        .flatten()
                         .filter(|page| page.leaving.replace(false) && !page.closing.get());
                     callback.cont(typed.is_some().into(), None);
                     if let Some(page) = stayed {
@@ -1900,7 +1933,7 @@ fn menu(page: &Page, params: &ContextMenuParams) -> Vec<Line> {
         add("Forward", Choice::Forward, forward, false);
         add("Reload", Choice::Reload, true, false);
         add("Copy address", Choice::CopyText(url.clone()), true, true);
-        add("Save page", Choice::Save(url), true, false);
+        add("Save page as archive", Choice::SavePage, true, false);
         add("Select all", Choice::SelectAll, true, false);
     }
     lines
@@ -2264,9 +2297,25 @@ wrap_life_span_handler! {
     }
 }
 
+fn is_text_commit(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| chars.next().is_some() || first.len_utf16() > 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emoji_and_multi_character_text_use_the_text_path() {
+        assert!(is_text_commit("😀"));
+        assert!(is_text_commit("e\u{301}"));
+        assert!(!is_text_commit("w"));
+        assert!(!is_text_commit("é"));
+        assert!(!is_text_commit(""));
+    }
 
     #[test]
     fn origins_are_what_pages_see() {

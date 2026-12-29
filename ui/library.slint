@@ -26,6 +26,7 @@ export global Library {
     in-out property <string> search;
     in-out property <int> hit;
     in-out property <int> total;
+    in property <string> list-note;
     in property <[BrowserItem]> items;
     in-out property <[string]> sections: ["General", "Search", "Privacy", "Your data"];
     in-out property <int> section;
@@ -303,6 +304,7 @@ export component LibraryPanel inherits Rectangle {
                     if Library.mode == "history" || Library.mode == "bookmarks": Words { text: "Ctrl+Enter opens a new tab"; color: Theme.mute; font-size: Theme.text-note; }
                     Words { text: "Shift+Delete removes"; color: Theme.mute; font-size: Theme.text-note; }
                     Words { text: "Esc closes"; color: Theme.mute; font-size: Theme.text-note; }
+                    if Library.list-note != "": Words { text: Library.list-note; color: Theme.mute; font-size: Theme.text-note; }
                     Rectangle { horizontal-stretch: 1; }
                     if Library.mode == "history" || Library.mode == "bookmarks": Button { text: "Open in new tab"; clicked => { Library.chosen-new(Library.hit, false); } }
                     if (Library.mode == "history" || Library.mode == "bookmarks") && Library.total > 0: Words {
