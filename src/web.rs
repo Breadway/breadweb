@@ -1837,7 +1837,12 @@ fn menu(page: &Page, params: &ContextMenuParams) -> Vec<Line> {
         add("Cut", Choice::Cut, can(2), true);
         add("Copy", Choice::Copy, can(3), false);
         add("Paste", Choice::Paste, can(4), false);
-        add("Paste as plain text", Choice::PastePlain, can(4), false);
+        add(
+            "Paste as plain text",
+            Choice::PastePlain,
+            can(4) && crate::clipboard::has_text(),
+            false,
+        );
         add("Select all", Choice::SelectAll, can(6), false);
     } else if !selected.is_empty() {
         add("Copy", Choice::Copy, true, true);
