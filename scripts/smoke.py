@@ -173,7 +173,7 @@ def title():
             yield from names(child)
 
     tree = json.loads(subprocess.check_output(["swaymsg", "-r", "-t", "get_tree"]))
-    return next((n for n in names(tree) if n.endswith("Breadweb")), "")
+    return next((n for n in names(tree) if n.endswith("breadweb")), "")
 
 
 failures = []
@@ -450,7 +450,7 @@ def files():
     shot("chosen")
     expect("a file is sent through the desktop's chooser", r"^sent dough.txt rising", 6)
     # Whatever the chooser woke must not get the keys of the next tests.
-    sway('[title="Breadweb$"] focus')
+    sway('[title="breadweb$"] focus')
     time.sleep(0.5)
 
 

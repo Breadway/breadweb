@@ -63,11 +63,9 @@ breadweb has no ad blocker and stores no passwords. Add-ons do that, and each
 can be left out. CEF cannot run Chrome extensions in pages drawn inside Slint,
 so these are our own, and extensions from the Chrome store do not work.
 
-- **Ad blocker**: uses Brave's `adblock` library, with the filter lists that
-  uBlock Origin uses
-- **Bitwarden**: a panel in Slint that opens at once and searches as you type,
-  all from the keyboard. A small background program keeps the vault ready, so
-  nothing waits for the network. It works with Bitwarden and Vaultwarden
+**SEQTA dark mode** is an optional midnight theme for SEQTA Learn. Enable it in
+Settings under Privacy. It uses SEQTA's own theme variables, restores the page's
+previous theme when switched off, and leaves other sites untouched.
 
 ### Memory
 

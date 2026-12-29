@@ -71,7 +71,7 @@ fn deliver(page: u64, video_id: &str, segments: Value) {
 fn fetch(video_id: &str) -> Option<Value> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(6000))
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) Breadweb/0.1")
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) breadweb/0.1")
         .build()
         .ok()?;
     let categories = serde_json::to_string(CATEGORIES).ok()?;

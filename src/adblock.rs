@@ -55,7 +55,7 @@ const LISTS: &[(&str, &str)] = &[
 /// Starter rules so the add-on protects from the first frame, before the full
 /// lists have been fetched, and in offline installs.
 const BUNDLED: &str = r#"[Adblock Plus 2.0]
-! Title: Breadweb starter filters
+! Title: breadweb starter filters
 ||doubleclick.net^
 ||googlesyndication.com^
 ||googleadservices.com^
@@ -205,7 +205,7 @@ pub fn init(profile: &Path) {
         }
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(25))
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) Breadweb/0.1")
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) breadweb/0.1")
             .build();
         let Ok(client) = client else { return };
         let mut changed = false;
