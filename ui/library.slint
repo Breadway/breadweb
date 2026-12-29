@@ -137,40 +137,50 @@ export component LibraryPanel inherits Rectangle {
                         height: 0px;
                         init => { self.focus(); }
                     }
-                    for item[i] in Library.settings: Rectangle {
-                        height: 54px;
-                        border-radius: Theme.radius-row;
-                        background: i == Library.hit ? Theme.raise2 : row.has-hover ? Theme.raise : transparent;
-                        animate background { duration: Theme.fade; }
-                        accessible-role: button;
-                        accessible-label: item.kind == "switch" ? item.title + (item.on ? ", on" : ", off") : item.title;
-                        accessible-action-default => { Library.setting-chosen(i); }
-                        row := TouchArea { mouse-cursor: pointer; clicked => { Library.setting-chosen(i); } }
-                        Words { x: 12px; y: 8px; width: parent.width - 140px; text: item.title; overflow: elide; }
-                        Words { x: 12px; y: 29px; width: parent.width - 140px; text: item.note; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
-                        if item.kind == "switch": Rectangle {
-                            x: parent.width - 54px;
-                            width: 42px;
-                            height: 24px;
-                            border-radius: Theme.radius-row;
-                            background: item.on ? Theme.accent : Theme.button-hover;
-                            animate background { duration: Theme.fade; }
-                            Rectangle {
-                                x: item.on ? 21px : 3px;
-                                width: 18px;
-                                height: 18px;
-                                border-radius: Theme.radius-chip;
-                                background: item.on ? Theme.on : Theme.fg;
-                                animate x { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
+                    settings-list := Flickable {
+                        horizontal-stretch: 1;
+                            content-height: settings-rows.preferred-height;
+                        content-y: -clamp(Library.hit * 54px - 54px, 0px, max(0px, settings-rows.preferred-height - settings-list.height));
+                        settings-rows := VerticalLayout {
+                            alignment: start;
+                            width: parent.width;
+                            spacing: Theme.space-tight;
+                            for item[i] in Library.settings: Rectangle {
+                                height: 54px;
+                                border-radius: Theme.radius-row;
+                                background: i == Library.hit ? Theme.raise2 : row.has-hover ? Theme.raise : transparent;
+                                animate background { duration: Theme.fade; }
+                                accessible-role: button;
+                                accessible-label: item.kind == "switch" ? item.title + (item.on ? ", on" : ", off") : item.title;
+                                accessible-action-default => { Library.setting-chosen(i); }
+                                row := TouchArea { mouse-cursor: pointer; clicked => { Library.setting-chosen(i); } }
+                                Words { x: 12px; y: 8px; width: parent.width - 140px; text: item.title; overflow: elide; }
+                                Words { x: 12px; y: 29px; width: parent.width - 140px; text: item.note; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
+                                if item.kind == "switch": Rectangle {
+                                    x: parent.width - 54px;
+                                    width: 42px;
+                                    height: 24px;
+                                    border-radius: Theme.radius-row;
+                                    background: item.on ? Theme.accent : Theme.button-hover;
+                                    animate background { duration: Theme.fade; }
+                                    Rectangle {
+                                        x: item.on ? 21px : 3px;
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: Theme.radius-chip;
+                                        background: item.on ? Theme.on : Theme.fg;
+                                        animate x { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
+                                    }
+                                }
+                                if item.kind == "button": Words {
+                                    x: parent.width - 124px;
+                                    width: 112px;
+                                    horizontal-alignment: right;
+                                    overflow: elide;
+                                    text: Library.armed == item.id ? "Press again" : item.value;
+                                    color: Library.armed == item.id ? Theme.red : Theme.accent;
+                                }
                             }
-                        }
-                        if item.kind == "button": Words {
-                            x: parent.width - 124px;
-                            width: 112px;
-                            horizontal-alignment: right;
-                            overflow: elide;
-                            text: Library.armed == item.id ? "Press again" : item.value;
-                            color: Library.armed == item.id ? Theme.red : Theme.accent;
                         }
                     }
                     if Library.status != "": Words { text: Library.status; color: Theme.accent; wrap: word-wrap; }
@@ -202,6 +212,10 @@ export component LibraryPanel inherits Rectangle {
                 list := Flickable {
                     vertical-stretch: 1;
                     content-height: rows.preferred-height;
+                    property <int> selected: Library.hit;
+                    changed selected => {
+                        self.scroll-to({ x: 0px, y: max(0px, (selected + 1) * 52px - self.height) }, ScrollBehavior.instant);
+                    }
                     rows := VerticalLayout {
                         alignment: start;
                         for item[i] in Library.items: Rectangle {

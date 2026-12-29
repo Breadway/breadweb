@@ -230,6 +230,33 @@ impl State {
         }
     }
 
+    /// Put a closed tab back in its space and place.
+    pub fn reopen_tab(
+        &mut self,
+        space: Id,
+        url: String,
+        pinned: bool,
+        muted: bool,
+        at: usize,
+    ) -> Option<Id> {
+        let id = self.id();
+        let tab = self.find_space(space)?;
+        let at = at.min(tab.tabs.len());
+        tab.tabs.insert(
+            at,
+            Tab {
+                id,
+                url,
+                title: String::new(),
+                pinned,
+                muted,
+            },
+        );
+        tab.active = Some(id);
+        self.active = space;
+        Some(id)
+    }
+
     /// Removes a tab and shows its neighbour.
     pub fn remove_tab(&mut self, id: Id) -> Option<Tab> {
         let home = self.home_of(id)?.id;
@@ -299,6 +326,21 @@ mod tests {
             .map(|i| state.add_tab(&format!("https://{i}.test"), None, true))
             .collect();
         (state, ids)
+    }
+
+    #[test]
+    fn a_reopened_tab_keeps_its_space_place_and_settings() {
+        let (mut state, ids) = with_tabs(3);
+        state.tab_mut(ids[1]).unwrap().pinned = true;
+        state.tab_mut(ids[1]).unwrap().muted = true;
+        let space = state.active;
+        let reopened = state
+            .reopen_tab(space, "https://restored.test".into(), true, true, 1)
+            .unwrap();
+        assert_eq!(state.space().active, Some(reopened));
+        assert_eq!(state.space().tabs[1].url, "https://restored.test");
+        assert!(state.space().tabs[1].pinned);
+        assert!(state.space().tabs[1].muted);
     }
 
     #[test]
