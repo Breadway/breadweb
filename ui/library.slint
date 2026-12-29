@@ -25,6 +25,8 @@ export global Library {
     in-out property <string> mode: "history";
     in-out property <string> search;
     in-out property <int> hit;
+    in-out property <int> total;
+    in property <string> list-note;
     in property <[BrowserItem]> items;
     in-out property <[string]> sections: ["General", "Search", "Privacy", "Your data"];
     in-out property <int> section;
@@ -32,13 +34,16 @@ export global Library {
     // The one that is done if it is pressed again.
     in-out property <string> armed;
     in-out property <string> status;
+    in-out property <bool> can-undo;
     in-out property <bool> current-bookmarked;
 
     callback closed();
     callback mode-changed(mode: string);
     callback edited(text: string);
     callback chosen(index: int);
+    callback chosen-new(index: int, background: bool);
     callback removed(index: int);
+    callback undo();
     callback cleared();
     callback section-changed(section: int);
     callback setting-chosen(index: int);
@@ -137,40 +142,50 @@ export component LibraryPanel inherits Rectangle {
                         height: 0px;
                         init => { self.focus(); }
                     }
-                    for item[i] in Library.settings: Rectangle {
-                        height: 54px;
-                        border-radius: Theme.radius-row;
-                        background: i == Library.hit ? Theme.raise2 : row.has-hover ? Theme.raise : transparent;
-                        animate background { duration: Theme.fade; }
-                        accessible-role: button;
-                        accessible-label: item.kind == "switch" ? item.title + (item.on ? ", on" : ", off") : item.title;
-                        accessible-action-default => { Library.setting-chosen(i); }
-                        row := TouchArea { mouse-cursor: pointer; clicked => { Library.setting-chosen(i); } }
-                        Words { x: 12px; y: 8px; width: parent.width - 140px; text: item.title; overflow: elide; }
-                        Words { x: 12px; y: 29px; width: parent.width - 140px; text: item.note; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
-                        if item.kind == "switch": Rectangle {
-                            x: parent.width - 54px;
-                            width: 42px;
-                            height: 24px;
-                            border-radius: Theme.radius-row;
-                            background: item.on ? Theme.accent : Theme.button-hover;
-                            animate background { duration: Theme.fade; }
-                            Rectangle {
-                                x: item.on ? 21px : 3px;
-                                width: 18px;
-                                height: 18px;
-                                border-radius: Theme.radius-chip;
-                                background: item.on ? Theme.on : Theme.fg;
-                                animate x { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
+                    settings-list := Flickable {
+                        horizontal-stretch: 1;
+                            content-height: settings-rows.preferred-height;
+                        content-y: -clamp(Library.hit * 54px - 54px, 0px, max(0px, settings-rows.preferred-height - settings-list.height));
+                        settings-rows := VerticalLayout {
+                            alignment: start;
+                            width: parent.width;
+                            spacing: Theme.space-tight;
+                            for item[i] in Library.settings: Rectangle {
+                                height: 54px;
+                                border-radius: Theme.radius-row;
+                                background: i == Library.hit ? Theme.raise2 : row.has-hover ? Theme.raise : transparent;
+                                animate background { duration: Theme.fade; }
+                                accessible-role: button;
+                                accessible-label: item.kind == "switch" ? item.title + (item.on ? ", on" : ", off") : item.title;
+                                accessible-action-default => { Library.setting-chosen(i); }
+                                row := TouchArea { mouse-cursor: pointer; clicked => { Library.setting-chosen(i); } }
+                                Words { x: 12px; y: 8px; width: parent.width - 140px; text: item.title; overflow: elide; }
+                                Words { x: 12px; y: 29px; width: parent.width - 140px; text: item.note; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
+                                if item.kind == "switch": Rectangle {
+                                    x: parent.width - 54px;
+                                    width: 42px;
+                                    height: 24px;
+                                    border-radius: Theme.radius-row;
+                                    background: item.on ? Theme.accent : Theme.button-hover;
+                                    animate background { duration: Theme.fade; }
+                                    Rectangle {
+                                        x: item.on ? 21px : 3px;
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: Theme.radius-chip;
+                                        background: item.on ? Theme.on : Theme.fg;
+                                        animate x { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
+                                    }
+                                }
+                                if item.kind == "button": Words {
+                                    x: parent.width - 124px;
+                                    width: 112px;
+                                    horizontal-alignment: right;
+                                    overflow: elide;
+                                    text: Library.armed == item.id ? "Press again" : item.value;
+                                    color: Library.armed == item.id ? Theme.red : Theme.accent;
+                                }
                             }
-                        }
-                        if item.kind == "button": Words {
-                            x: parent.width - 124px;
-                            width: 112px;
-                            horizontal-alignment: right;
-                            overflow: elide;
-                            text: Library.armed == item.id ? "Press again" : item.value;
-                            color: Library.armed == item.id ? Theme.red : Theme.accent;
                         }
                     }
                     if Library.status != "": Words { text: Library.status; color: Theme.accent; wrap: word-wrap; }
@@ -202,26 +217,57 @@ export component LibraryPanel inherits Rectangle {
                 list := Flickable {
                     vertical-stretch: 1;
                     content-height: rows.preferred-height;
+                    property <int> selected: Library.hit;
+                    changed selected => {
+                        self.scroll-to({ x: 0px, y: max(0px, (selected + 1) * 52px - self.height) }, ScrollBehavior.instant);
+                    }
                     rows := VerticalLayout {
                         alignment: start;
-                        for item[i] in Library.items: Rectangle {
+                        for item[i] in Library.items: entry := Rectangle {
                             height: 52px;
+                            property <length> menu-x;
+                            property <length> menu-y;
                             border-radius: Theme.radius-row;
                             background: i == Library.hit ? Theme.raise2 : over.has-hover ? Theme.raise : transparent;
                             accessible-role: button;
-                            accessible-label: item.title + ", " + item.url;
+                            accessible-label: item.title + ", " + item.url + (item.note != "" ? ", " + item.note : "");
                             accessible-action-default => { Library.chosen(i); }
                             over := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { Library.chosen(i); }
                                 pointer-event(event) => {
-                                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
-                                        Library.removed(i);
+                                    if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right) {
+                                        entry.menu-x = clamp(self.mouse-x, 0px, entry.width - 140px);
+                                        entry.menu-y = self.mouse-y;
+                                        actions.show();
+                                    } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.middle) {
+                                        Library.chosen-new(i, false);
+                                    }
+                                }
+                            }
+                            actions := PopupWindow {
+                                x: entry.menu-x;
+                                y: entry.menu-y;
+                                width: 140px;
+                                height: 42px;
+                                close-policy: close-on-click-outside;
+                                Rectangle {
+                                    background: Theme.bg;
+                                    border-radius: Theme.radius-card;
+                                    border-width: 1px;
+                                    border-color: Theme.line-rest;
+                                    Button {
+                                        x: 4px;
+                                        y: 4px;
+                                        width: parent.width - 8px;
+                                        height: parent.height - 8px;
+                                        text: "Remove";
+                                        clicked => { actions.close(); Library.removed(i); }
                                     }
                                 }
                             }
                             Glyph { x: 12px; name: item.marked ? "star" : item.icon; tint: item.marked ? Theme.accent : Theme.mute; }
-                            Words { x: 42px; y: 7px; width: parent.width - 96px; text: item.title; overflow: elide; }
+                            Words { x: 42px; y: 7px; width: max(0px, parent.width - (item.note != "" ? 230px : 96px)); text: item.title; overflow: elide; }
                             Words { x: 42px; y: 27px; width: parent.width - 96px; text: item.url; overflow: elide; color: Theme.mute; font-size: Theme.text-note; }
                             if item.note != "": Words {
                                 x: parent.width - 180px;
@@ -255,13 +301,29 @@ export component LibraryPanel inherits Rectangle {
                 HorizontalLayout {
                     spacing: Theme.space-wider;
                     Words { text: "Enter opens"; color: Theme.mute; font-size: Theme.text-note; }
-                    Words { text: "Delete removes"; color: Theme.mute; font-size: Theme.text-note; }
+                    if Library.mode == "history" || Library.mode == "bookmarks": Words { text: "Ctrl+Enter opens a new tab"; color: Theme.mute; font-size: Theme.text-note; }
+                    Words { text: "Shift+Delete removes"; color: Theme.mute; font-size: Theme.text-note; }
                     Words { text: "Esc closes"; color: Theme.mute; font-size: Theme.text-note; }
+                    if Library.list-note != "": Words { text: Library.list-note; color: Theme.mute; font-size: Theme.text-note; }
                     Rectangle { horizontal-stretch: 1; }
-                    if Library.mode == "history": Button { text: "Clear history"; clicked => { Library.cleared(); } }
-                    if Library.mode == "bookmarks": Button { text: "Clear bookmarks"; clicked => { Library.cleared(); } }
+                    if Library.mode == "history" || Library.mode == "bookmarks": Button { text: "Open in new tab"; clicked => { Library.chosen-new(Library.hit, false); } }
+                    if (Library.mode == "history" || Library.mode == "bookmarks") && Library.total > 0: Words {
+                        text: Library.search != "" ? "Empty search to clear all" : "";
+                        color: Theme.mute;
+                        font-size: Theme.text-note;
+                    }
+                    if (Library.mode == "history" || Library.mode == "bookmarks") && Library.search == "" && Library.total > 0: Button {
+                        text: (Library.armed == "clear-library" ? "Confirm: clear " : "Clear all ") + Library.total + (Library.mode == "history" ? " visits" : " bookmarks");
+                        alarm: Library.armed == "clear-library";
+                        clicked => { Library.cleared(); }
+                    }
                     if Library.mode == "downloads": Button { text: "Clear downloads"; clicked => { Library.cleared(); } }
                     Button { text: "Close"; clicked => { Library.closed(); } }
+                }
+                if Library.status != "" || Library.can-undo: HorizontalLayout {
+                    spacing: Theme.space-base;
+                    Words { text: Library.status; horizontal-stretch: 1; color: Theme.accent; }
+                    if Library.can-undo: Button { text: "Undo removal"; clicked => { Library.undo(); } }
                 }
             }
         }

@@ -5,7 +5,7 @@
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     time::Duration,
@@ -17,8 +17,8 @@ use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel, platform::Key};
 use crate::{
     BrowserItem, Hit, Icons, Keyboard, Library, MainWindow, MenuItem, SaveItem, SettingItem,
     SpaceItem, TabItem, Theme,
-    browse::{Bookmarks, History},
-    downloads::Downloads,
+    browse::{Bookmark, Bookmarks, History, Visit},
+    downloads::{Download, Downloads},
     gpu::Gpu,
     history::Searches,
     passkey::PasskeyFlow,
@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// What a line under the address field does.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Choice {
     Go(String),
     Show(Id),
@@ -42,6 +42,26 @@ enum Choice {
 enum LibraryChoice {
     Open(String),
     Path(PathBuf),
+}
+
+struct PendingLogins {
+    name: String,
+    icon: String,
+    own_logins: bool,
+}
+
+struct ClosedTab {
+    space: Id,
+    url: String,
+    pinned: bool,
+    muted: bool,
+    at: usize,
+}
+
+enum RemovedEntry {
+    Bookmark(usize, Bookmark),
+    Visit(usize, Visit),
+    Download(usize, Download),
 }
 
 /// What a tab's right-click menu can do.
@@ -59,6 +79,12 @@ enum TabAction {
     CloseOthers,
 }
 
+struct ClosingTabs {
+    keep: Id,
+    waiting: Option<Id>,
+    remaining: VecDeque<Id>,
+}
+
 pub struct Shell {
     window: slint::Weak<MainWindow>,
     gpu: OnceCell<Rc<Gpu>>,
@@ -69,13 +95,19 @@ pub struct Shell {
     /// Where the spaces with their own logins keep them.
     logins: RefCell<HashMap<Id, RequestContext>>,
     shown: Cell<Option<Id>>,
-    closed: RefCell<Vec<(Id, String)>>,
+    closed: RefCell<Vec<ClosedTab>>,
+    unload_queue: RefCell<VecDeque<Id>>,
+    unload_waiting: Cell<Option<Id>>,
+    pending_logins: RefCell<Option<PendingLogins>>,
+    closing_tabs: RefCell<Option<ClosingTabs>>,
     choices: RefCell<Vec<Choice>>,
     choice: Cell<usize>,
     /// What is typed is for a new tab, not the one that is shown.
     for_new_tab: Cell<bool>,
     /// The space that is being edited, if it is not a new one.
     editing: Cell<Option<Id>>,
+    /// Where to return if a freshly made private space is left empty.
+    new_private_from: Cell<Option<Id>>,
     saving: Timer,
     /// What the sidebar shows. Rows stay the same ones, so that they can move.
     pinned: Rc<VecModel<TabItem>>,
@@ -105,9 +137,12 @@ pub struct Shell {
     bookmarks: RefCell<Bookmarks>,
     downloads: RefCell<Downloads>,
     settings: RefCell<Settings>,
+    /// Zoom while a private space is open. Never saved to disk.
+    private_zooms: RefCell<HashMap<String, f64>>,
     library_rows: Rc<VecModel<BrowserItem>>,
     setting_rows: Rc<VecModel<SettingItem>>,
     library_choices: RefCell<Vec<LibraryChoice>>,
+    library_undo: RefCell<Option<RemovedEntry>>,
     /// Search suggestions from Google for the text in the address field.
     suggestions: RefCell<Vec<String>>,
     suggest_text: RefCell<String>,
@@ -150,7 +185,7 @@ impl Shell {
                 state
             }
             Err(error) => {
-                let kept = profile.join("spaces.json.broken");
+                let kept = crate::store::broken_path(&file);
                 eprintln!(
                     "breadweb: spaces.json: {error}. It is kept as {}",
                     kept.display()
@@ -177,10 +212,15 @@ impl Shell {
             logins: RefCell::default(),
             shown: Cell::default(),
             closed: RefCell::default(),
+            unload_queue: RefCell::default(),
+            unload_waiting: Cell::default(),
+            pending_logins: RefCell::default(),
             choices: RefCell::default(),
             choice: Cell::default(),
             for_new_tab: Cell::default(),
             editing: Cell::default(),
+            new_private_from: Cell::default(),
+            closing_tabs: RefCell::default(),
             saving: Timer::default(),
             pinned: Rc::default(),
             tabs: Rc::default(),
@@ -201,9 +241,11 @@ impl Shell {
             bookmarks: RefCell::new(bookmarks),
             downloads: RefCell::new(downloads),
             settings: RefCell::new(settings),
+            private_zooms: RefCell::default(),
             library_rows: Rc::default(),
             setting_rows: Rc::default(),
             library_choices: RefCell::default(),
+            library_undo: RefCell::default(),
             suggestions: RefCell::default(),
             suggest_text: RefCell::default(),
             suggest_turn: Cell::default(),
@@ -252,6 +294,7 @@ impl Shell {
         on!(on_go_back, |shell| shell.act(Action::Back));
         on!(on_go_forward, |shell| shell.act(Action::Forward));
         on!(on_reload, |shell| shell.act(Action::Reload));
+        on!(on_stop_loading, |shell| shell.act(Action::Stop));
         on!(on_new_tab, |shell| shell.act(Action::NewTab));
         on!(on_edit_address, |shell| shell.act(Action::Address));
         on!(on_new_space, |shell| shell.act(Action::NewSpace));
@@ -270,7 +313,10 @@ impl Shell {
         on!(on_edit_space, |shell, id| shell.edit(Some(id)));
         on!(on_ask_edited, |shell, text| shell.suggest(&text));
         on!(on_ask_chosen, |shell, i| shell.choose(i as usize));
-        on!(on_ask_closed, |shell| shell.close_panels());
+        on!(on_ask_closed, |shell| {
+            shell.close_panels();
+            shell.abandon_empty_private();
+        });
         on!(on_editor_icon_moved, |shell, by| shell.next_icon(by));
         on!(on_editor_saved, |shell| shell.save_space());
         on!(on_editor_deleted, |shell| shell.delete_space());
@@ -306,6 +352,9 @@ impl Shell {
             let shell = Rc::downgrade(self);
             lib.on_edited(move |_| {
                 if let Some(shell) = shell.upgrade() {
+                    if let Some(window) = shell.window.upgrade() {
+                        window.global::<Library>().set_armed("".into());
+                    }
                     shell.refresh_library();
                 }
             });
@@ -315,6 +364,14 @@ impl Shell {
             lib.on_chosen(move |i| {
                 if let Some(shell) = shell.upgrade() {
                     shell.library_chosen(i.max(0) as usize);
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_chosen_new(move |i, background| {
+                if let Some(shell) = shell.upgrade() {
+                    shell.library_chosen_new(i.max(0) as usize, background);
                 }
             });
         }
@@ -331,6 +388,14 @@ impl Shell {
             lib.on_cleared(move || {
                 if let Some(shell) = shell.upgrade() {
                     shell.library_cleared();
+                }
+            });
+        }
+        {
+            let shell = Rc::downgrade(self);
+            lib.on_undo(move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.undo_library_removal();
                 }
             });
         }
@@ -474,16 +539,24 @@ impl Shell {
         if let Err(error) = self.state.borrow().save(&self.profile.join("spaces.json")) {
             eprintln!("breadweb: could not save the spaces: {error}");
         }
+        crate::browse::flush_history();
         let pages: Vec<_> = self.pages.borrow_mut().drain().collect();
         for (_, page) in pages {
             page.close_now();
         }
         web::close_leftovers();
         self.logins.borrow_mut().clear();
+        self.private_zooms.borrow_mut().clear();
     }
 
     /// Show the tab that should be, opening it if it has not been yet.
     fn show(self: &Rc<Self>) {
+        if let Some(window) = self.window.upgrade()
+            && window.get_space_private() != self.state.borrow().space().private
+        {
+            self.close_find();
+            window.set_find_text("".into());
+        }
         let row = |w: &MainWindow| w.get_active_row();
         let old = self.window.upgrade().as_ref().map_or(-1, row);
         let from = self.refresh();
@@ -525,9 +598,9 @@ impl Shell {
                         gpu.clone(),
                         &tab.url,
                         logins.as_mut(),
+                        space.2,
                         self.listener(tab.id),
                     );
-                    page.set_private(space.2);
                     self.pages.borrow_mut().insert(tab.id, page.clone());
                     page
                 });
@@ -593,7 +666,15 @@ impl Shell {
                 if let Some(origin) = web::origin(&url)
                     && let Some(page) = self.pages.borrow().get(&id).cloned()
                 {
-                    let zoom = self.settings.borrow().zoom(&origin);
+                    let zoom = if self.private(id) {
+                        self.private_zooms
+                            .borrow()
+                            .get(&origin)
+                            .copied()
+                            .unwrap_or(1.0)
+                    } else {
+                        self.settings.borrow().zoom(&origin)
+                    };
                     page.set_zoom(zoom);
                 }
                 if self.shown.get() == Some(id) {
@@ -603,6 +684,17 @@ impl Shell {
             Event::Icons(urls) => {
                 self.icon_candidates.borrow_mut().insert(id, urls);
                 self.advance_icons(id);
+            }
+            Event::Zoomed(factor) => {
+                let url = self.state.borrow().tab(id).map(|t| t.url.clone());
+                if let Some(origin) = url.as_deref().and_then(web::origin) {
+                    if self.private(id) {
+                        self.private_zooms.borrow_mut().insert(origin, factor);
+                    } else if let Err(error) = self.settings.borrow_mut().set_zoom(&origin, factor)
+                    {
+                        self.say(&error);
+                    }
+                }
             }
             Event::Audio(on) => {
                 let mut playing = self.playing.borrow_mut();
@@ -687,7 +779,7 @@ impl Shell {
                 }
                 return;
             }
-            Event::DevtoolsEvent { method, params } => {
+            Event::Devtools { method, params } => {
                 let page = self.pages.borrow().get(&id).cloned();
                 if let Some(page) = page {
                     self.passkeys.devtools_event(&page, &method, params);
@@ -745,7 +837,36 @@ impl Shell {
                     return self.show_tab(id);
                 }
             }
-            Event::Closed => return self.close_tab(id),
+            Event::Stayed => {
+                if self.unload_waiting.get() == Some(id) {
+                    self.unload_waiting.set(None);
+                    if self.pending_logins.borrow().is_some() {
+                        self.pending_logins.take();
+                        self.unload_queue.borrow_mut().clear();
+                        self.show();
+                    } else {
+                        self.next_unload();
+                    }
+                } else {
+                    self.advance_bulk_close(id);
+                }
+            }
+            Event::Notice(text) => self.say(&text),
+            Event::Closed => {
+                if self.unload_waiting.get() == Some(id) {
+                    self.unload_waiting.set(None);
+                    self.close_page(id);
+                    let waiting_to_apply = self.pending_logins.borrow().is_some();
+                    if !waiting_to_apply {
+                        self.show();
+                    }
+                    self.next_unload();
+                    return;
+                }
+                self.close_tab(id);
+                self.advance_bulk_close(id);
+                return;
+            }
         }
         self.refresh();
     }
@@ -764,7 +885,19 @@ impl Shell {
 
     fn close_tab(self: &Rc<Self>, id: Id) {
         let private = self.private(id);
-        let home = self.state.borrow().home_of(id).map(|s| s.id);
+        let (home, at) = self
+            .state
+            .borrow()
+            .home_of(id)
+            .map(|space| {
+                let at = space
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == id)
+                    .unwrap_or(usize::MAX);
+                (space.id, at)
+            })
+            .unzip();
         let gone = self.state.borrow_mut().remove_tab(id);
         if private && let Some(home) = home {
             let empty = {
@@ -776,10 +909,17 @@ impl Shell {
             if empty {
                 self.state.borrow_mut().remove_space(home);
                 self.logins.borrow_mut().remove(&home);
+                self.private_zooms.borrow_mut().clear();
             }
         } else if let (Some(home), Some(tab)) = (home, gone) {
             let mut closed = self.closed.borrow_mut();
-            closed.push((home, tab.url));
+            closed.push(ClosedTab {
+                space: home,
+                url: tab.url,
+                pinned: tab.pinned,
+                muted: tab.muted,
+                at: at.unwrap_or(usize::MAX),
+            });
             if closed.len() > 50 {
                 closed.remove(0);
             }
@@ -824,6 +964,7 @@ impl Shell {
         let muted = tab.muted;
         let url = tab.url.clone();
         let space = state.space();
+        let space_is_private = space.private;
         let active = space.active == Some(id);
         let width = window.get_sidebar_width();
         let across = essential_columns(width) as usize;
@@ -902,13 +1043,17 @@ impl Shell {
                 apart: true,
             },
             MenuItem {
-                label: if crate::adblock::active(&url) {
+                label: if space_is_private {
+                    "Site ad exceptions unavailable in Private"
+                } else if crate::adblock::active(&url) {
                     "Allow ads on this site"
                 } else {
                     "Block ads on this site"
                 }
                 .into(),
-                enabled: crate::adblock::enabled() && web::origin(&url).is_some(),
+                enabled: !space_is_private
+                    && crate::adblock::enabled()
+                    && web::origin(&url).is_some(),
                 apart: false,
             },
             MenuItem {
@@ -939,6 +1084,46 @@ impl Shell {
         window.set_menu_y(y.max(8.0));
         window.set_menu_hit(-1);
         window.set_menu_open(true);
+    }
+
+    fn ask_unload(self: &Rc<Self>, ids: Vec<Id>) {
+        {
+            let mut queue = self.unload_queue.borrow_mut();
+            for id in ids {
+                if !queue.contains(&id) {
+                    queue.push_back(id);
+                }
+            }
+        }
+        if self.unload_waiting.get().is_none() {
+            self.next_unload();
+        }
+    }
+
+    fn next_unload(self: &Rc<Self>) {
+        loop {
+            let Some(id) = self.unload_queue.borrow_mut().pop_front() else {
+                if let Some(pending) = self.pending_logins.take() {
+                    self.apply_space_edit(&pending.name, &pending.icon, pending.own_logins);
+                    self.show();
+                } else {
+                    self.refresh();
+                }
+                return;
+            };
+            if !self.pages.borrow().contains_key(&id) || self.state.borrow().tab(id).is_none() {
+                continue;
+            }
+            let page = self.pages.borrow().get(&id).cloned();
+            self.unload_waiting.set(Some(id));
+            if let Some(page) = page
+                && (page.leaving() || page.leave())
+            {
+                return;
+            }
+            self.unload_waiting.set(None);
+            self.unload_page(id);
+        }
     }
 
     /// Lets go of the page, and keeps its tab and icon.
@@ -1009,26 +1194,26 @@ impl Shell {
             }
             TabAction::Unload => {
                 let active = self.state.borrow().space().active == Some(id);
-                if !active {
-                    self.unload_page(id);
-                    self.refresh();
+                if !active && self.pages.borrow().contains_key(&id) {
+                    self.ask_unload(vec![id]);
                 }
             }
             TabAction::UnloadOthers => {
                 let others: Vec<Id> = {
                     let state = self.state.borrow();
+                    let pages = self.pages.borrow();
                     state
                         .space()
                         .tabs
                         .iter()
                         .map(|t| t.id)
-                        .filter(|other| *other != id)
+                        .filter(|other| *other != id && pages.contains_key(other))
                         .collect()
                 };
-                for other in others {
-                    self.unload_page(other);
-                }
                 self.show_tab(id);
+                if !others.is_empty() {
+                    self.ask_unload(others);
+                }
             }
             TabAction::AdsHere => self.toggle_ads(id),
             TabAction::MuteSite => {
@@ -1053,7 +1238,10 @@ impl Shell {
             }
             TabAction::Close => self.leave_tab(id),
             TabAction::CloseOthers => {
-                let others: Vec<Id> = {
+                if self.closing_tabs.borrow().is_some() {
+                    return;
+                }
+                let remaining = {
                     let state = self.state.borrow();
                     state
                         .space()
@@ -1064,10 +1252,12 @@ impl Shell {
                         .map(|t| t.id)
                         .collect()
                 };
-                for other in others {
-                    self.close_tab(other);
-                }
-                self.show_tab(id);
+                self.closing_tabs.replace(Some(ClosingTabs {
+                    keep: id,
+                    waiting: None,
+                    remaining,
+                }));
+                self.close_next_tab();
             }
         }
     }
@@ -1093,8 +1283,9 @@ impl Shell {
     fn choose_line(self: &Rc<Self>, i: usize) {
         let picked = self.tab_menu.borrow_mut().take();
         if let Some((id, actions)) = picked {
+            let enabled = self.menu_rows.row_data(i).is_some_and(|item| item.enabled);
             self.close_menu();
-            if let Some(action) = actions.get(i).cloned() {
+            if enabled && let Some(action) = actions.get(i).cloned() {
                 self.tab_action(id, action);
             }
             return;
@@ -1177,9 +1368,18 @@ impl Shell {
             -1 if !down => count,
             hit => hit,
         };
+        let is_tab_menu = self.tab_menu.borrow().is_some();
         let to = (1..=count)
             .map(|n| (from + n * by).rem_euclid(count))
-            .find(|i| menu.1.get(*i as usize).is_none_or(|l| l.enabled));
+            .find(|i| {
+                if is_tab_menu {
+                    self.menu_rows
+                        .row_data(*i as usize)
+                        .is_some_and(|item| item.enabled)
+                } else {
+                    menu.1.get(*i as usize).is_none_or(|l| l.enabled)
+                }
+            });
         window.set_menu_hit(to.unwrap_or(-1));
     }
 
@@ -1332,9 +1532,67 @@ impl Shell {
 
     /// Close a tab, if its page lets it.
     fn leave_tab(self: &Rc<Self>, id: Id) {
+        if self
+            .closing_tabs
+            .borrow()
+            .as_ref()
+            .and_then(|batch| batch.waiting)
+            == Some(id)
+        {
+            return;
+        }
         let page = self.pages.borrow().get(&id).cloned();
         if !page.is_some_and(|p| p.leave()) {
             self.close_tab(id);
+        }
+    }
+
+    fn close_next_tab(self: &Rc<Self>) {
+        loop {
+            let Some(mut batch) = self.closing_tabs.take() else {
+                return;
+            };
+            let Some(id) = batch.remaining.pop_front() else {
+                if self.state.borrow().tab(batch.keep).is_some() {
+                    self.show_tab(batch.keep);
+                }
+                return;
+            };
+            if self.state.borrow().tab(id).is_none() {
+                self.closing_tabs.replace(Some(batch));
+                continue;
+            }
+            let page = self.pages.borrow().get(&id).cloned();
+            batch.waiting = Some(id);
+            self.closing_tabs.replace(Some(batch));
+            if let Some(page) = page {
+                // Chromium only asks a visible page about unsaved work.
+                if self.shown.get() != Some(id) {
+                    self.show_tab(id);
+                }
+                if page.leaving() || page.leave() {
+                    return;
+                }
+            }
+            self.close_tab(id);
+        }
+    }
+
+    fn advance_bulk_close(self: &Rc<Self>, id: Id) {
+        if self
+            .closing_tabs
+            .borrow()
+            .as_ref()
+            .and_then(|batch| batch.waiting)
+            == Some(id)
+        {
+            // Let Chromium unwind the current browser's close callback first.
+            let weak = Rc::downgrade(self);
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(shell) = weak.upgrade() {
+                    shell.close_next_tab();
+                }
+            });
         }
     }
 
@@ -1426,7 +1684,11 @@ impl Shell {
             let key = text.to_ascii_lowercase();
             match key.as_str() {
                 "v" => {
-                    page.paste();
+                    if shift {
+                        page.paste_plain();
+                    } else {
+                        page.paste();
+                    }
                     return true;
                 }
                 "c" if !shift => {
@@ -1464,10 +1726,17 @@ impl Shell {
                 self.end_page_fullscreen();
                 return true;
             }
+            if let Some(page) = self.page().filter(|p| p.loading()) {
+                page.stop();
+                return true;
+            }
         }
         if asking || window.get_editor_open() {
             if is(Key::Escape) {
                 self.close_panels();
+                if asking {
+                    self.abandon_empty_private();
+                }
                 return true;
             }
             if is(Key::Return) && asking {
@@ -1515,13 +1784,15 @@ impl Shell {
             }
             Action::ReopenTab => {
                 let last = self.closed.borrow_mut().pop();
-                if let Some((space, url)) = last {
+                if let Some(tab) = last {
                     {
                         let mut state = self.state.borrow_mut();
-                        if state.find_space(space).is_some() {
-                            state.active = space;
+                        if state
+                            .reopen_tab(tab.space, tab.url.clone(), tab.pinned, tab.muted, tab.at)
+                            .is_none()
+                        {
+                            state.add_tab(&tab.url, None, true);
                         }
-                        state.add_tab(&url, None, true);
                     }
                     self.show();
                 }
@@ -1562,6 +1833,23 @@ impl Shell {
                     page.reload();
                 }
             }
+            Action::Stop => {
+                if let Some(page) = page.filter(|p| p.loading()) {
+                    page.stop();
+                }
+            }
+            Action::ReloadHard => {
+                if let Some(page) = page {
+                    page.reload_hard();
+                }
+            }
+            Action::OpenFile => {
+                self.choose_file(crate::files::Want::One, "Open file", &[], |shell, path| {
+                    if let Ok(url) = url::Url::from_file_path(&path) {
+                        shell.open(url.as_str());
+                    }
+                });
+            }
             Action::Back => {
                 if let Some(page) = page {
                     page.back();
@@ -1574,6 +1862,30 @@ impl Shell {
             }
             Action::Space(i) => {
                 let id = self.state.borrow().spaces.get(i).map(|s| s.id);
+                if let Some(id) = id {
+                    self.show_space(id);
+                }
+            }
+            Action::PreviousSpace | Action::NextSpace => {
+                let id = {
+                    let state = self.state.borrow();
+                    let count = state.spaces.len();
+                    if count == 0 {
+                        None
+                    } else {
+                        let now = state
+                            .spaces
+                            .iter()
+                            .position(|space| space.id == state.active)
+                            .unwrap_or(0) as i32;
+                        let step = if matches!(action, Action::NextSpace) {
+                            1
+                        } else {
+                            -1
+                        };
+                        Some(state.spaces[(now + step).rem_euclid(count as i32) as usize].id)
+                    }
+                };
                 if let Some(id) = id {
                     self.show_space(id);
                 }
@@ -1610,7 +1922,7 @@ impl Shell {
                         .address()
                         .and_then(|url| web::origin(&url))
                         .unwrap_or_default();
-                    let current = self.settings.borrow().zoom(&origin);
+                    let current = page.zoom_level();
                     let next = if by == 0 {
                         1.0
                     } else if by > 0 {
@@ -1619,10 +1931,13 @@ impl Shell {
                         (current / 1.1).max(0.25)
                     };
                     let shown = self.shown.get();
-                    if !shown.is_some_and(|id| self.private(id)) {
-                        self.settings.borrow_mut().set_zoom(&origin, next);
+                    if shown.is_some_and(|id| self.private(id)) {
+                        self.private_zooms.borrow_mut().insert(origin, next);
+                    } else if let Err(error) = self.settings.borrow_mut().set_zoom(&origin, next) {
+                        self.say(&error);
                     }
                     page.set_zoom(next);
+                    self.refresh();
                 }
             }
             Action::Fullscreen => {
@@ -1643,7 +1958,19 @@ impl Shell {
                 }
             }
             Action::PrivateSpace => {
-                self.state.borrow_mut().show_private();
+                {
+                    let mut state = self.state.borrow_mut();
+                    let before = state.active;
+                    let private = state.show_private();
+                    let empty = state
+                        .find_space(private)
+                        .is_some_and(|space| space.tabs.is_empty());
+                    if before != private && empty {
+                        self.new_private_from.set(Some(before));
+                    } else if !empty {
+                        self.new_private_from.set(None);
+                    }
+                }
                 self.show();
                 self.ask(true);
             }
@@ -1679,11 +2006,6 @@ impl Shell {
                             shell.keep_note(&text, &tab.title, &tab.url);
                         }
                     });
-                }
-            }
-            Action::Stop => {
-                if let Some(page) = page.filter(|p| p.loading()) {
-                    page.stop();
                 }
             }
         }
@@ -1811,7 +2133,9 @@ impl Shell {
         self.passkeys.cancel_active();
         if let Some(window) = self.window.upgrade() {
             self.passwords.close();
-            window.global::<Library>().set_open(false);
+            let library = window.global::<Library>();
+            library.set_open(false);
+            library.set_armed("".into());
             window.global::<Keyboard>().set_on_button(false);
             window.set_ask_open(false);
             window.set_editor_open(false);
@@ -1886,9 +2210,15 @@ impl Shell {
         let current = self.suggest_turn.get();
         for (turn, list) in done {
             if turn == current {
+                let selected = self.choices.borrow().get(self.choice.get()).cloned();
                 *self.suggestions.borrow_mut() = list;
                 let text = self.suggest_text.borrow().clone();
                 self.render_hits(&text);
+                let at = kept_hit(&self.choices.borrow(), selected.as_ref());
+                self.choice.set(at);
+                if let Some(window) = self.window.upgrade() {
+                    window.set_hit(at as i32);
+                }
             }
         }
         if self.suggest_pending.get() == 0 {
@@ -1900,6 +2230,7 @@ impl Shell {
         const MOST: usize = 8;
         let mut choices = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
+        let private = self.state.borrow().space().private;
         let trimmed = text.trim();
         let target = words::target(text);
         if let Some((url, search)) = &target {
@@ -1911,7 +2242,7 @@ impl Shell {
             choices.push(Choice::Go(url.clone()));
         }
         if trimmed.is_empty() {
-            for prior in self.searches.borrow().terms() {
+            for prior in self.searches.borrow().terms().iter().filter(|_| !private) {
                 if hits.len() >= MOST {
                     break;
                 }
@@ -1930,6 +2261,7 @@ impl Shell {
                 let tabs = state
                     .spaces
                     .iter()
+                    .filter(|space| space.private == private)
                     .flat_map(|s| s.tabs.iter().map(move |t| (s, t)));
                 let found = tabs.filter(|(_, t)| {
                     Some(t.id) != self.shown.get()
@@ -1961,7 +2293,12 @@ impl Shell {
                 });
                 choices.push(Choice::Go(bookmark.url));
             }
-            for visit in self.history.borrow().search(trimmed, 4) {
+            let visits = if private {
+                Vec::new()
+            } else {
+                self.history.borrow().search(trimmed, 4)
+            };
+            for visit in visits {
                 if hits.len() >= MOST {
                     break;
                 }
@@ -1976,7 +2313,7 @@ impl Shell {
                 });
                 choices.push(Choice::Go(visit.url));
             }
-            for prior in self.searches.borrow().terms() {
+            for prior in self.searches.borrow().terms().iter().filter(|_| !private) {
                 if hits.len() >= MOST {
                     break;
                 }
@@ -2027,7 +2364,26 @@ impl Shell {
         }
     }
 
+    fn abandon_empty_private(self: &Rc<Self>) {
+        let Some(back) = self.new_private_from.take() else {
+            return;
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            let active = state.active;
+            if let Some(space) = state.find_space(active)
+                && space.private
+                && space.tabs.is_empty()
+                && state.find_space(back).is_some()
+            {
+                state.active = back;
+            }
+        }
+        self.show();
+    }
+
     fn choose(self: &Rc<Self>, i: usize) {
+        self.new_private_from.take();
         let choice = self.choices.borrow().get(i).cloned();
         match choice {
             None => {}
@@ -2065,6 +2421,7 @@ impl Shell {
             let hit = ui.get_hit();
             if is(Key::DownArrow) || is(Key::UpArrow) {
                 let step = if is(Key::UpArrow) { -1 } else { 1 };
+                ui.set_armed("".into());
                 ui.set_hit((hit + step).rem_euclid(count.max(1)));
             } else if is(Key::RightArrow) {
                 self.show_section(ui.get_section() + 1);
@@ -2078,6 +2435,11 @@ impl Shell {
             return true;
         }
         let count = self.library_choices.borrow().len();
+        if is(Key::Return) && control {
+            let hit = ui.get_hit().max(0) as usize;
+            self.library_chosen_new(hit, shift);
+            return true;
+        }
         if is(Key::Return) {
             let hit = ui.get_hit().max(0) as usize;
             self.library_chosen(hit);
@@ -2089,12 +2451,11 @@ impl Shell {
             ui.set_hit(((hit + step) % count) as i32);
             return true;
         }
-        if is(Key::Delete) {
+        if is(Key::Delete) && shift && !control {
             let hit = ui.get_hit().max(0) as usize;
             self.library_removed(hit);
             return true;
         }
-        let _ = (shift, control);
         false
     }
 
@@ -2113,7 +2474,9 @@ impl Shell {
 
     fn close_library(&self) {
         if let Some(window) = self.window.upgrade() {
-            window.global::<Library>().set_open(false);
+            let ui = window.global::<Library>();
+            ui.set_open(false);
+            ui.set_armed("".into());
             window.invoke_focus_page();
         }
     }
@@ -2122,6 +2485,7 @@ impl Shell {
         if let Some(window) = self.window.upgrade() {
             let ui = window.global::<Library>();
             ui.set_mode(mode.into());
+            ui.set_armed("".into());
             ui.set_search("".into());
             ui.set_status("".into());
             ui.set_hit(0);
@@ -2143,7 +2507,8 @@ impl Shell {
         let mut rows = Vec::new();
         let mut choices = Vec::new();
         if mode == "history" {
-            for visit in self.history.borrow().search(&search, 200) {
+            let limit = self.history.borrow().len().max(1);
+            for visit in self.history.borrow().search(&search, limit) {
                 rows.push(BrowserItem {
                     title: name(&visit.title, &visit.url).into(),
                     url: words::short(&visit.url).into(),
@@ -2154,7 +2519,8 @@ impl Shell {
                 choices.push(LibraryChoice::Open(visit.url));
             }
         } else if mode == "bookmarks" {
-            for bookmark in self.bookmarks.borrow().search(&search, 400) {
+            let limit = self.bookmarks.borrow().items().len().max(1);
+            for bookmark in self.bookmarks.borrow().search(&search, limit) {
                 rows.push(BrowserItem {
                     title: name(&bookmark.title, &bookmark.url).into(),
                     url: words::short(&bookmark.url).into(),
@@ -2178,12 +2544,30 @@ impl Shell {
                     url: item.path.clone().into(),
                     note: item.note().into(),
                     icon: "download".into(),
-                    marked: item.done,
+                    marked: false,
                 });
                 choices.push(LibraryChoice::Path(PathBuf::from(&item.path)));
             }
         }
         let count = choices.len();
+        let total = match mode.as_str() {
+            "bookmarks" => self.bookmarks.borrow().items().len(),
+            "history" => self.history.borrow().len(),
+            _ => 0,
+        };
+        if ui.get_total() != total as i32 {
+            ui.set_armed("".into());
+        }
+        ui.set_total(total as i32);
+        ui.set_list_note(
+            match mode.as_str() {
+                "history" | "bookmarks" if search.trim().is_empty() => format!("{total} saved"),
+                "history" | "bookmarks" => format!("{total} saved, {count} match"),
+                "downloads" => format!("{count} downloads"),
+                _ => String::new(),
+            }
+            .into(),
+        );
         *self.library_choices.borrow_mut() = choices;
         self.library_rows.set_vec(rows);
         let hit = if count == 0 {
@@ -2215,31 +2599,83 @@ impl Shell {
         }
     }
 
+    fn library_chosen_new(self: &Rc<Self>, i: usize, background: bool) {
+        let choice = self.library_choices.borrow().get(i).cloned();
+        if let Some(LibraryChoice::Open(url)) = choice {
+            self.close_library();
+            let from = {
+                let state = self.state.borrow();
+                state.space().active.filter(|_| !background)
+            };
+            self.state.borrow_mut().add_tab(&url, from, !background);
+            self.show();
+        }
+    }
+
     fn library_removed(self: &Rc<Self>, i: usize) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
-        let mode = window.global::<Library>().get_mode().to_string();
+        let ui = window.global::<Library>();
+        ui.set_armed("".into());
+        let mode = ui.get_mode();
         let choice = self.library_choices.borrow().get(i).cloned();
-        match choice {
-            Some(LibraryChoice::Open(url)) => {
-                if mode == "bookmarks" {
-                    self.bookmarks.borrow_mut().remove(&url);
-                } else if mode == "history" {
-                    self.history.borrow_mut().remove(&url);
+        let removed = match choice {
+            Some(LibraryChoice::Open(url)) if mode == "bookmarks" => self
+                .bookmarks
+                .borrow_mut()
+                .remove(&url)
+                .map(|(at, bookmark)| RemovedEntry::Bookmark(at, bookmark)),
+            Some(LibraryChoice::Open(url)) if mode == "history" => self
+                .history
+                .borrow_mut()
+                .remove(&url)
+                .map(|(at, visit)| RemovedEntry::Visit(at, visit)),
+            Some(LibraryChoice::Path(path)) if mode == "downloads" => {
+                let active = self
+                    .saves
+                    .borrow()
+                    .iter()
+                    .any(|save| save.path == path && save.how == How::Running);
+                if active {
+                    ui.set_status("Cancel the active download before removing its record".into());
+                    return;
                 }
+                self.downloads
+                    .borrow_mut()
+                    .remove(&path.to_string_lossy())
+                    .map(|(at, download)| RemovedEntry::Download(at, download))
             }
-            Some(LibraryChoice::Path(path)) => {
-                if mode == "downloads" {
-                    self.downloads.borrow_mut().remove(&path.to_string_lossy());
-                    let active = self.saves.borrow().iter().position(|s| s.path == path);
-                    if let Some(at) = active {
-                        self.dismiss_save(at);
-                    }
-                }
-            }
-            None => {}
+            _ => None,
+        };
+        if let Some(removed) = removed {
+            self.library_undo.replace(Some(removed));
+            ui.set_can_undo(true);
+            ui.set_status("Item removed".into());
         }
+        if let Some(error) = self.bookmarks.borrow_mut().take_error() {
+            self.say(&error);
+        }
+        self.update_bookmarked();
+        self.refresh_library();
+    }
+
+    fn undo_library_removal(&self) {
+        match self.library_undo.take() {
+            Some(RemovedEntry::Bookmark(at, item)) => self.bookmarks.borrow_mut().restore(at, item),
+            Some(RemovedEntry::Visit(at, item)) => self.history.borrow_mut().restore(at, item),
+            Some(RemovedEntry::Download(at, item)) => self.downloads.borrow_mut().restore(at, item),
+            None => return,
+        }
+        if let Some(error) = self.bookmarks.borrow_mut().take_error() {
+            self.say(&error);
+        }
+        if let Some(window) = self.window.upgrade() {
+            let library = window.global::<Library>();
+            library.set_can_undo(false);
+            library.set_status("Removal undone".into());
+        }
+        self.update_bookmarked();
         self.refresh_library();
     }
 
@@ -2247,20 +2683,34 @@ impl Shell {
         let Some(window) = self.window.upgrade() else {
             return;
         };
-        let mode = window.global::<Library>().get_mode().to_string();
+        let ui = window.global::<Library>();
+        self.library_undo.take();
+        ui.set_can_undo(false);
+        ui.set_status("".into());
+        let mode = ui.get_mode();
+        if matches!(mode.as_str(), "history" | "bookmarks") {
+            if !ui.get_search().is_empty() || ui.get_total() == 0 {
+                return;
+            }
+            if ui.get_armed() != "clear-library" {
+                ui.set_armed("clear-library".into());
+                return;
+            }
+            ui.set_armed("".into());
+        }
         if mode == "history" {
             self.history.borrow_mut().clear();
         } else if mode == "bookmarks" {
-            let mut books = self.bookmarks.borrow_mut();
-            for item in books.items().to_vec() {
-                books.remove(&item.url);
-            }
+            self.bookmarks.borrow_mut().clear();
         } else if mode == "downloads" {
             self.downloads.borrow_mut().clear();
             let count = self.saves.borrow().len();
             for _ in 0..count {
                 self.dismiss_save(0);
             }
+        }
+        if let Some(error) = self.bookmarks.borrow_mut().take_error() {
+            self.say(&error);
         }
         self.refresh_library();
         self.update_bookmarked();
@@ -2474,7 +2924,11 @@ impl Shell {
                 }
             };
             *flag = !*flag;
-            settings.save();
+            let saved = settings.save();
+            drop(settings);
+            if let Err(error) = saved {
+                self.say(&error);
+            }
         }
         self.apply_settings();
         self.draw_settings();
@@ -2482,23 +2936,42 @@ impl Shell {
 
     /// Allow or block ads on the site of this tab.
     fn toggle_ads(self: &Rc<Self>, id: Id) {
+        if self.private(id) {
+            return;
+        }
         let url = self.state.borrow().tab(id).map(|t| t.url.clone());
         let site = crate::adblock::host(&url.unwrap_or_default()).to_owned();
         if site.is_empty() || !crate::adblock::enabled() {
             return;
         }
-        {
+        let saved = {
             let mut settings = self.settings.borrow_mut();
             if settings.ads_allowed.contains(&site) {
                 settings.ads_allowed.retain(|s| *s != site);
             } else {
-                settings.ads_allowed.push(site);
+                settings.ads_allowed.push(site.clone());
             }
-            settings.save();
+            settings.save()
+        };
+        if let Err(error) = saved {
+            self.say(&error);
         }
         self.apply_settings();
-        // A page's process learns this only when it starts.
-        self.unload_page(id);
+        // Reload matching pages so they use the new rule, while keeping any
+        // page that has unsaved work open if the user chooses Stay.
+        let pages: Vec<_> = self
+            .pages
+            .borrow()
+            .iter()
+            .filter_map(|(tab, page)| {
+                let url = self.state.borrow().tab(*tab).map(|t| t.url.clone());
+                url.filter(|url| crate::adblock::host(url) == site)
+                    .map(|_| page.clone())
+            })
+            .collect();
+        for page in pages {
+            page.reload();
+        }
         self.show();
     }
 
@@ -2509,7 +2982,9 @@ impl Shell {
             &[],
             |shell, folder| {
                 shell.settings.borrow_mut().downloads = Some(folder);
-                shell.settings.borrow().save();
+                if let Err(error) = shell.settings.borrow().save() {
+                    shell.say(&error);
+                }
                 shell.apply_settings();
                 shell.draw_settings();
             },
@@ -2556,6 +3031,10 @@ impl Shell {
     }
 
     fn clear_data(&self, what: &str) {
+        self.library_undo.take();
+        if let Some(window) = self.window.upgrade() {
+            window.global::<Library>().set_can_undo(false);
+        }
         let mut done = Vec::new();
         if matches!(what, "history" | "all") {
             self.history.borrow_mut().clear();
@@ -2599,9 +3078,8 @@ impl Shell {
     }
 
     fn export_bookmarks(&self) {
-        let path = saves::folder().join("breadweb-bookmarks.html");
-        let message = match std::fs::write(&path, self.bookmarks.borrow().export_html()) {
-            Ok(()) => format!("Saved {}", path.display()),
+        let message = match self.bookmarks.borrow().export_to(&saves::folder()) {
+            Ok(path) => format!("Saved {}", path.display()),
             Err(error) => format!("Could not save bookmarks: {error}"),
         };
         if let Some(window) = self.window.upgrade() {
@@ -2618,11 +3096,22 @@ impl Shell {
             |shell, path| {
                 let message = match std::fs::read_to_string(&path) {
                     Ok(text) => {
-                        let count = shell.bookmarks.borrow_mut().import_html(&text);
-                        format!("Imported {count} bookmarks")
+                        let done = shell.bookmarks.borrow_mut().import_html(&text);
+                        let mut message = format!("Imported {} bookmarks", done.added);
+                        if done.duplicates > 0 {
+                            message.push_str(&format!(", {} duplicates", done.duplicates));
+                        }
+                        if done.skipped > 0 {
+                            message.push_str(&format!(", {} skipped", done.skipped));
+                        }
+                        message
                     }
                     Err(error) => format!("It could not be read: {error}"),
                 };
+                if let Some(error) = shell.bookmarks.borrow_mut().take_error() {
+                    shell.say(&error);
+                }
+                shell.update_bookmarked();
                 if let Some(window) = shell.window.upgrade() {
                     window.global::<Library>().set_status(message.into());
                 }
@@ -2648,8 +3137,11 @@ impl Shell {
         };
         let Some((url, title)) = tab else { return };
         let added = self.bookmarks.borrow_mut().toggle(&url, &title);
+        let error = self.bookmarks.borrow_mut().take_error();
         self.update_bookmarked();
-        if let Some(window) = self.window.upgrade() {
+        if let Some(error) = error {
+            self.say(&error);
+        } else if let Some(window) = self.window.upgrade() {
             window.global::<Library>().set_status(
                 if added {
                     "Bookmark added"
@@ -2695,7 +3187,8 @@ impl Shell {
         window.set_editor_new(space.is_none());
         window.set_editor_name(space.as_ref().map_or("", |s| s.name.as_str()).into());
         window.set_editor_icon(space.as_ref().map_or(unused, |s| s.icon.as_str().into()));
-        window.set_editor_own_logins(space.is_some_and(|s| s.own_logins));
+        window.set_editor_own_logins(space.as_ref().is_some_and(|s| s.own_logins));
+        window.set_editor_private(space.as_ref().is_some_and(|s| s.private));
         window.set_panel_turn(window.get_panel_turn().wrapping_add(1));
         window.set_editor_open(true);
     }
@@ -2721,28 +3214,50 @@ impl Shell {
         };
         let icon = window.get_editor_icon();
         let own = window.get_editor_own_logins();
-        let mut reopen = Vec::new();
-        {
-            let mut state = self.state.borrow_mut();
-            match self.editing.get().and_then(|id| state.find_space(id)) {
-                Some(space) => {
-                    space.name = name.into();
-                    space.icon = icon.into();
-                    if space.own_logins != own && !space.private {
-                        space.own_logins = own;
-                        reopen = space.tabs.iter().map(|t| t.id).collect();
-                    }
-                }
-                None => {
-                    state.add_space(name, &icon, own);
-                }
+        let loaded: Vec<Id> = if let Some(id) = self.editing.get() {
+            let state = self.state.borrow();
+            let pages = self.pages.borrow();
+            match state.spaces.iter().find(|space| space.id == id) {
+                Some(space) if !space.private && space.own_logins != own => space
+                    .tabs
+                    .iter()
+                    .filter(|tab| pages.contains_key(&tab.id))
+                    .map(|tab| tab.id)
+                    .collect(),
+                _ => Vec::new(),
             }
+        } else {
+            Vec::new()
+        };
+        if !loaded.is_empty() {
+            self.pending_logins.replace(Some(PendingLogins {
+                name: name.to_owned(),
+                icon: icon.to_string(),
+                own_logins: own,
+            }));
+            self.close_panels();
+            self.ask_unload(loaded);
+            return;
         }
-        for id in reopen {
-            self.close_page(id);
-        }
+        self.apply_space_edit(name, &icon, own);
         self.close_panels();
         self.show();
+    }
+
+    fn apply_space_edit(&self, name: &str, icon: &str, own: bool) {
+        let mut state = self.state.borrow_mut();
+        match self.editing.get().and_then(|id| state.find_space(id)) {
+            Some(space) => {
+                space.name = name.into();
+                space.icon = icon.into();
+                if !space.private {
+                    space.own_logins = own;
+                }
+            }
+            None => {
+                state.add_space(name, icon, own);
+            }
+        }
     }
 
     fn delete_space(self: &Rc<Self>) {
@@ -2751,9 +3266,10 @@ impl Shell {
             for tab in tabs {
                 self.close_page(tab);
             }
-            self.closed.borrow_mut().retain(|(space, _)| *space != id);
+            self.closed.borrow_mut().retain(|tab| tab.space != id);
             // Its folder is still in use, so it goes at the next start.
             self.logins.borrow_mut().remove(&id);
+            self.private_zooms.borrow_mut().clear();
         }
         self.close_panels();
         self.show();
@@ -2873,6 +3389,15 @@ impl Shell {
         let page = tab.and_then(|t| pages.get(&t.id));
         let (back, forward) = page.map_or((false, false), |p| p.ways());
         window.set_page_loading(page.is_some_and(|p| p.loading()));
+        let zoom = page.map_or(1.0, |p| p.zoom_level());
+        window.set_zoom_label(
+            if (zoom - 1.0).abs() < 0.005 {
+                String::new()
+            } else {
+                format!("{}%", (zoom * 100.0).round() as i32)
+            }
+            .into(),
+        );
         window.set_page_progress(page.map_or(0.0, |p| p.progress()));
         window.set_can_go_back(back);
         window.set_can_go_forward(forward);
@@ -3007,6 +3532,12 @@ fn update_rows(rows: &VecModel<TabItem>, wanted: Vec<TabItem>) -> bool {
     leaving
 }
 
+fn kept_hit(choices: &[Choice], previous: Option<&Choice>) -> usize {
+    previous
+        .and_then(|choice| choices.iter().position(|c| c == choice))
+        .unwrap_or(0)
+}
+
 fn name<'a>(title: &'a str, url: &'a str) -> &'a str {
     if title.is_empty() {
         words::short(url)
@@ -3078,5 +3609,21 @@ mod tests {
         assert!(!update_rows(&rows, vec![tab(3), tab(1), tab(2)]));
         let same = [(3, false, false), (1, false, false), (2, false, false)];
         assert_eq!(told(&rows), same);
+    }
+
+    #[test]
+    fn a_late_suggestion_keeps_the_selected_result() {
+        let local = Choice::Go("https://local.test/".into());
+        let choices = vec![
+            Choice::Go("https://search.test/".into()),
+            Choice::Go("https://other.test/".into()),
+            local.clone(),
+        ];
+        assert_eq!(kept_hit(&choices, Some(&local)), 2);
+        assert_eq!(
+            kept_hit(&choices, Some(&Choice::Go("https://gone.test/".into()))),
+            0
+        );
+        assert_eq!(kept_hit(&choices, None), 0);
     }
 }

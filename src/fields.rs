@@ -104,10 +104,10 @@ pub fn passkey(message: &ProcessMessage) -> Option<PasskeyMsg> {
 pub fn token() -> String {
     use std::io::Read;
     let mut bytes = [0u8; 16];
-    if let Ok(mut source) = std::fs::File::open("/dev/urandom") {
-        if source.read_exact(&mut bytes).is_ok() {
-            return bytes.iter().map(|b| format!("{b:02x}")).collect();
-        }
+    if let Ok(mut source) = std::fs::File::open("/dev/urandom")
+        && source.read_exact(&mut bytes).is_ok()
+    {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -550,7 +550,10 @@ wrap_render_process_handler! {
                 let page = CefString::from(&frame.url()).to_string();
                 let ads = BLOCK_ADS.load(std::sync::atomic::Ordering::Relaxed)
                     && crate::adblock::active(&page);
-                let script = include_str!("youtube.js").replace("__BREADWEB_ADS__", &ads.to_string());
+                let sponsor = crate::sponsor::enabled();
+                let script = include_str!("youtube.js")
+                    .replace("__BREADWEB_ADS__", &ads.to_string())
+                    .replace("__BREADWEB_SPONSOR__", &sponsor.to_string());
                 frame.execute_java_script(Some(&script.as_str().into()), None, 0);
             }
             if let (Some(global), Some(mut send)) = (
