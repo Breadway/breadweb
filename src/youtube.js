@@ -260,7 +260,7 @@
       segments.clear();
       asked.clear();
       restoreSegmentMute(playerVideo());
-      stopTimers();
+      if (!BLOCK_ADS) stopTimers();
     } else {
       asked.clear();
       attempts.clear();
@@ -340,11 +340,12 @@
     pending = setTimeout(tick, 160);
   }
 
+  var observer = null;
   function observe() {
     if (observed || !document.documentElement) return;
     try {
-      var mo = new MutationObserver(schedule);
-      mo.observe(document.documentElement, {
+      observer = new MutationObserver(schedule);
+      observer.observe(document.documentElement, {
         childList: true,
         subtree: true,
         attributes: true,
@@ -380,6 +381,15 @@
     if (timer !== null) {
       clearInterval(timer);
       timer = null;
+    }
+    if (pending !== null) {
+      clearTimeout(pending);
+      pending = null;
+    }
+    if (observer !== null) {
+      try { observer.disconnect(); } catch (e) {}
+      observer = null;
+      observed = false;
     }
   }
   window.__breadwebSponsorStart = startTimers;

@@ -1358,7 +1358,11 @@ impl Shell {
             let key = text.to_ascii_lowercase();
             match key.as_str() {
                 "v" => {
-                    page.paste();
+                    if shift {
+                        page.paste_plain();
+                    } else {
+                        page.paste();
+                    }
                     return true;
                 }
                 "c" if !shift => {
@@ -1564,6 +1568,7 @@ impl Shell {
                         self.settings.borrow_mut().set_zoom(&origin, next);
                     }
                     page.set_zoom(next);
+                    self.refresh();
                 }
             }
             Action::Fullscreen => {
@@ -1586,10 +1591,16 @@ impl Shell {
             Action::PrivateSpace => {
                 {
                     let mut state = self.state.borrow_mut();
-                    if !state.spaces.iter().any(|s| s.private) {
-                        self.new_private_from.set(Some(state.active));
+                    let before = state.active;
+                    let private = state.show_private();
+                    let empty = state
+                        .find_space(private)
+                        .is_some_and(|space| space.tabs.is_empty());
+                    if before != private && empty {
+                        self.new_private_from.set(Some(before));
+                    } else if !empty {
+                        self.new_private_from.set(None);
                     }
-                    state.show_private();
                 }
                 self.show();
                 self.ask(true);
@@ -2689,6 +2700,7 @@ impl Shell {
             self.closed.borrow_mut().retain(|(space, _)| *space != id);
             // Its folder is still in use, so it goes at the next start.
             self.logins.borrow_mut().remove(&id);
+            self.private_zooms.borrow_mut().clear();
         }
         self.close_panels();
         self.show();
@@ -2808,6 +2820,15 @@ impl Shell {
         let page = tab.and_then(|t| pages.get(&t.id));
         let (back, forward) = page.map_or((false, false), |p| p.ways());
         window.set_page_loading(page.is_some_and(|p| p.loading()));
+        let zoom = page.map_or(1.0, |p| p.zoom_level());
+        window.set_zoom_label(
+            if (zoom - 1.0).abs() < 0.005 {
+                String::new()
+            } else {
+                format!("{}%", (zoom * 100.0).round() as i32)
+            }
+            .into(),
+        );
         window.set_page_progress(page.map_or(0.0, |p| p.progress()));
         window.set_can_go_back(back);
         window.set_can_go_forward(forward);

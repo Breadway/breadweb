@@ -570,8 +570,8 @@ impl Page {
     /// A clean reading view, toggled by a second call.
     pub fn reader(&self) {
         const SCRIPT: &str = r#"(function () {
-            var before = window.__breadwebReaderFocus;
             var finish = function (holder) {
+                var before = window.__breadwebReaderFocus;
                 holder.remove();
                 document.body.inert = false;
                 document.removeEventListener('keydown', onKey, true);

@@ -369,6 +369,7 @@ export component MainWindow inherits Window {
     in property <int> active-row: -1;
     in property <int> pinned-count;
     in property <int> active-space;
+    in property <string> zoom-label;
     // True if it was a shortcut.
     callback shortcut(text: string, modifiers: KeyboardModifiers) -> bool;
     callback go-back();
@@ -907,6 +908,11 @@ export component MainWindow inherits Window {
                                 mouse-cursor: MouseCursor.pointer;
                                 clicked => { root.edit-address(); }
                             }
+                        }
+                        if root.zoom-label != "": Words {
+                            text: root.zoom-label;
+                            color: Theme.accent;
+                            font-size: Theme.text-note;
                         }
                         IconButton {
                             icon: Library.current-bookmarked ? "star" : "bookmark";

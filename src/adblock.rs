@@ -5,7 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock, RwLock,
+        OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
@@ -360,6 +360,7 @@ pub fn should_block(page: &str, url: &str, source: &str, method: &str, resource:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     const PAGE: &str = "https://www.example.com/a";
     /// The engine is shared, so its tests take turns.
