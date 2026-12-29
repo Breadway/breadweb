@@ -183,6 +183,7 @@ pub enum Event {
     Asks,
     /// The page closed itself.
     Closed,
+    Stayed,
 }
 
 pub type Listener = std::rc::Rc<dyn Fn(Event)>;
@@ -1687,10 +1688,12 @@ wrap_jsdialog_handler! {
                 if reload != 0 { "Reload" } else { "Leave" },
                 "Stay",
                 move |typed| {
-                    if let (None, Some(page)) = (&typed, page.upgrade()) {
-                        page.leaving.set(false);
-                    }
+                    let stayed = typed.is_none().then(|| page.upgrade()).flatten()
+                        .filter(|page| page.leaving.replace(false) && !page.closing.get());
                     callback.cont(typed.is_some().into(), None);
+                    if let Some(page) = stayed {
+                        page.tell(Event::Stayed);
+                    }
                 },
             ));
             1
