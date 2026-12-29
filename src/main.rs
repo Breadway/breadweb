@@ -60,6 +60,7 @@ thread_local! {
     static DRAWN: Cell<u64> = const { Cell::new(0) };
     static SHELL: RefCell<std::rc::Weak<Shell>> = RefCell::default();
     static PUMPING: Cell<bool> = const { Cell::new(false) };
+    static PUMP_ARMED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[link(name = "glib-2.0")]
@@ -80,11 +81,14 @@ fn pump_glib() {
 }
 
 fn pump_in(delay: Duration) {
+    if PUMP_ARMED.replace(true) {
+        return;
+    }
     PUMP.with(|timer| timer.start(TimerMode::SingleShot, delay.min(LONGEST_WAIT), pump));
 }
 
 fn pump() {
-    pump_in(LONGEST_WAIT);
+    PUMP_ARMED.set(false);
     if !PUMPING.replace(true) {
         pump_glib();
         do_message_loop_work();
@@ -346,7 +350,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     ensure!(running, "CEF did not start");
-    adblock::init(&profile);
+    adblock::set_profile(&profile);
     permissions::init(&profile);
 
     let look = theme::Watch::new();
