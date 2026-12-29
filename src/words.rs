@@ -17,6 +17,9 @@ pub enum Action {
     Pin,
     Address,
     Reload,
+    ReloadHard,
+    Stop,
+    OpenFile,
     Back,
     Forward,
     Space(usize),
@@ -46,7 +49,11 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
     let c = text.chars().next()?.to_ascii_lowercase();
     let is = |key: Key| c == char::from(key);
     if is(Key::F5) {
-        return Some(Action::Reload);
+        return Some(if shift {
+            Action::ReloadHard
+        } else {
+            Action::Reload
+        });
     }
     if is(Key::F11) {
         return Some(Action::Fullscreen);
@@ -62,6 +69,7 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
         (true, false, _) if matches!(c, '-' | '_') => Some(Action::Zoom(-1)),
         (true, false, _) if c == 'g' => Some(Action::FindNext(!shift)),
         (true, false, true) if c == 'l' => Some(Action::Passwords),
+        (true, false, true) if c == 'r' => Some(Action::ReloadHard),
         (true, false, true) if c == 't' => Some(Action::ReopenTab),
         (true, false, true) if c == 'n' => Some(Action::PrivateSpace),
         (true, false, true) if c == 'b' => Some(Action::AdsHere),
@@ -70,6 +78,7 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
         (true, false, false) => match c {
             't' => Some(Action::NewTab),
             'w' => Some(Action::CloseTab),
+            'o' => Some(Action::OpenFile),
             'd' => Some(Action::Pin),
             'l' => Some(Action::Address),
             'r' => Some(Action::Reload),
@@ -329,5 +338,7 @@ mod tests {
         );
         assert_eq!(shortcut(&tab, true, true, false), Some(Action::Along(-1)));
         assert_eq!(shortcut(&tab, false, false, false), None);
+        assert_eq!(shortcut("o", false, true, false), Some(Action::OpenFile));
+        assert_eq!(shortcut("R", true, true, false), Some(Action::ReloadHard));
     }
 }
