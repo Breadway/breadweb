@@ -175,7 +175,7 @@ pub enum Event {
     /// The page started or stopped making sound.
     Audio(bool),
     /// Something happened in the browser's debugging protocol.
-    DevtoolsEvent {
+    Devtools {
         method: String,
         params: serde_json::Value,
     },
@@ -186,6 +186,7 @@ pub enum Event {
 }
 
 pub type Listener = std::rc::Rc<dyn Fn(Event)>;
+type DevtoolsReply = Box<dyn FnOnce(Result<serde_json::Value, String>)>;
 
 pub struct Page {
     window: slint::Weak<MainWindow>,
@@ -211,7 +212,7 @@ pub struct Page {
     /// Messages from Chromium's own debugging protocol, and their numbers.
     devtools: RefCell<Option<Registration>>,
     devtools_next: Cell<i32>,
-    devtools_waiting: RefCell<HashMap<i32, Box<dyn FnOnce(Result<serde_json::Value, String>)>>>,
+    devtools_waiting: RefCell<HashMap<i32, DevtoolsReply>>,
     /// The secret the passkey helper in the page expects with an answer.
     passkey_token: RefCell<String>,
     shown: Cell<bool>,
@@ -886,13 +887,13 @@ impl Page {
                 };
                 done(outcome);
             }
-        } else if let Some(method) = message["method"].as_str() {
-            if method.starts_with("WebAuthn.") {
-                self.tell(Event::DevtoolsEvent {
-                    method: method.to_owned(),
-                    params: message["params"].clone(),
-                });
-            }
+        } else if let Some(method) = message["method"].as_str()
+            && method.starts_with("WebAuthn.")
+        {
+            self.tell(Event::Devtools {
+                method: method.to_owned(),
+                params: message["params"].clone(),
+            });
         }
     }
 
@@ -1048,132 +1049,142 @@ impl Page {
     }
 }
 
-wrap_client! {
-    struct PageClient {
-        page: std::rc::Rc<Page>,
-        render: RenderHandler,
-        display: DisplayHandler,
-        life: LifeSpanHandler,
-        load: LoadHandler,
-        requests: RequestHandler,
-        dialogs: JsdialogHandler,
-        permissions: PermissionHandler,
-        finds: FindHandler,
-        menus: ContextMenuHandler,
-        files: DialogHandler,
-        saves: DownloadHandler,
-    }
+use page_client::PageClient;
 
-    impl Client {
-        fn on_process_message_received(
-            &self,
-            _browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            _source: ProcessId,
-            message: Option<&mut ProcessMessage>,
-        ) -> i32 {
-            if let Some(video) = message.as_deref().and_then(fields::sponsor) {
-                if frame.is_some_and(|f| f.is_main() != 0) {
-                    sponsor::start(self.page.number, video);
-                }
-                return 1;
-            }
-            if let Some((first, names)) = message.as_deref().and_then(fields::hide) {
-                let page = self.page.address().unwrap_or_default();
-                let css = adblock::hiding(&page, &names, first);
-                if let Some(frame) = frame.filter(|_| !css.is_empty()) {
-                    let css = serde_json::Value::from(css);
-                    let script = format!(
-                        "(()=>{{const s=new CSSStyleSheet();s.replaceSync({css});\
-                         document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}})()"
-                    );
-                    frame.execute_java_script(Some(&script.as_str().into()), None, 0);
-                }
-                return 1;
-            }
-            if let Some(on) = message.as_deref().and_then(fields::audio) {
-                self.page.tell(Event::Audio(on));
-                return 1;
-            }
-            if let Some(icons) = message.as_deref().and_then(fields::icons) {
-                if frame.is_some_and(|f| f.is_main() != 0) {
-                    self.page.tell(Event::Icons(icons.urls));
-                }
-                return 1;
-            }
-            if let Some(passkey) = message.as_deref().and_then(fields::passkey) {
-                if frame.is_some_and(|f| f.is_main() != 0) {
-                    self.page.tell(Event::Passkey(passkey));
-                }
-                return 1;
-            }
-            if let Some(clip) = message.as_deref().and_then(fields::clip) {
-                match clip.kind.as_str() {
-                    // Only a selection that breadweb asked for goes to the clipboard.
-                    "copy" | "cut" => {
-                        if self.page.copying.replace(false) && !clip.text.is_empty() {
-                            self.page.tell(Event::Copied(clip.text));
-                        }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "CEF generates one constructor argument per handler"
+)]
+mod page_client {
+    use super::*;
+
+    wrap_client! {
+        pub(super) struct PageClient {
+            page: std::rc::Rc<Page>,
+            render: RenderHandler,
+            display: DisplayHandler,
+            life: LifeSpanHandler,
+            load: LoadHandler,
+            requests: RequestHandler,
+            dialogs: JsdialogHandler,
+            permissions: PermissionHandler,
+            finds: FindHandler,
+            menus: ContextMenuHandler,
+            files: DialogHandler,
+            saves: DownloadHandler,
+        }
+
+        impl Client {
+            fn on_process_message_received(
+                &self,
+                _browser: Option<&mut Browser>,
+                frame: Option<&mut Frame>,
+                _source: ProcessId,
+                message: Option<&mut ProcessMessage>,
+            ) -> i32 {
+                if let Some(video) = message.as_deref().and_then(fields::sponsor) {
+                    if frame.is_some_and(|f| f.is_main() != 0) {
+                        sponsor::start(self.page.number, video);
                     }
-                    "api" => self.page.clipboard_api(&clip.text),
-                    _ => {}
+                    return 1;
                 }
-                return 1;
-            }
-            if let Some(used) = message.as_deref().and_then(fields::used) {
-                if frame.is_some_and(|f| f.is_main() != 0) {
-                    self.page.tell(Event::Used(used));
+                if let Some((first, names)) = message.as_deref().and_then(fields::hide) {
+                    let page = self.page.address().unwrap_or_default();
+                    let css = adblock::hiding(&page, &names, first);
+                    if let Some(frame) = frame.filter(|_| !css.is_empty()) {
+                        let css = serde_json::Value::from(css);
+                        let script = format!(
+                            "(()=>{{const s=new CSSStyleSheet();s.replaceSync({css});\
+                             document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}})()"
+                        );
+                        frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+                    }
+                    return 1;
                 }
-                return 1;
+                if let Some(on) = message.as_deref().and_then(fields::audio) {
+                    self.page.tell(Event::Audio(on));
+                    return 1;
+                }
+                if let Some(icons) = message.as_deref().and_then(fields::icons) {
+                    if frame.is_some_and(|f| f.is_main() != 0) {
+                        self.page.tell(Event::Icons(icons.urls));
+                    }
+                    return 1;
+                }
+                if let Some(passkey) = message.as_deref().and_then(fields::passkey) {
+                    if frame.is_some_and(|f| f.is_main() != 0) {
+                        self.page.tell(Event::Passkey(passkey));
+                    }
+                    return 1;
+                }
+                if let Some(clip) = message.as_deref().and_then(fields::clip) {
+                    match clip.kind.as_str() {
+                        // Only a selection that breadweb asked for goes to the clipboard.
+                        "copy" | "cut" => {
+                            if self.page.copying.replace(false) && !clip.text.is_empty() {
+                                self.page.tell(Event::Copied(clip.text));
+                            }
+                        }
+                        "api" => self.page.clipboard_api(&clip.text),
+                        _ => {}
+                    }
+                    return 1;
+                }
+                if let Some(used) = message.as_deref().and_then(fields::used) {
+                    if frame.is_some_and(|f| f.is_main() != 0) {
+                        self.page.tell(Event::Used(used));
+                    }
+                    return 1;
+                }
+                let field = message.and_then(|m| fields::read(m, self.page.scale.get()));
+                let Some(field) = field else { return 0 };
+                self.page.tell(Event::Field(field));
+                1
             }
-            let field = message.and_then(|m| fields::read(m, self.page.scale.get()));
-            let Some(field) = field else { return 0 };
-            self.page.tell(Event::Field(field));
-            1
-        }
 
-        fn render_handler(&self) -> Option<RenderHandler> {
-            Some(self.render.clone())
-        }
+            fn render_handler(&self) -> Option<RenderHandler> {
+                Some(self.render.clone())
+            }
 
-        fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(self.display.clone())
-        }
+            fn display_handler(&self) -> Option<DisplayHandler> {
+                Some(self.display.clone())
+            }
 
-        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(self.life.clone())
-        }
+            fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+                Some(self.life.clone())
+            }
 
-        fn load_handler(&self) -> Option<LoadHandler> {
-            Some(self.load.clone())
-        }
+            fn load_handler(&self) -> Option<LoadHandler> {
+                Some(self.load.clone())
+            }
 
-        fn request_handler(&self) -> Option<RequestHandler> {
-            Some(self.requests.clone())
-        }
+            fn request_handler(&self) -> Option<RequestHandler> {
+                Some(self.requests.clone())
+            }
 
-        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
-            Some(self.dialogs.clone())
-        }
+            fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+                Some(self.dialogs.clone())
+            }
 
-        fn permission_handler(&self) -> Option<PermissionHandler> {
-            Some(self.permissions.clone())
-        }
+            fn permission_handler(&self) -> Option<PermissionHandler> {
+                Some(self.permissions.clone())
+            }
 
-        fn find_handler(&self) -> Option<FindHandler> {
-            Some(self.finds.clone())
-        }
+            fn find_handler(&self) -> Option<FindHandler> {
+                Some(self.finds.clone())
+            }
 
-        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
-            Some(self.menus.clone())
-        }
+            fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+                Some(self.menus.clone())
+            }
 
-        fn dialog_handler(&self) -> Option<DialogHandler> {
-            Some(self.files.clone())
-        }
+            fn dialog_handler(&self) -> Option<DialogHandler> {
+                Some(self.files.clone())
+            }
 
-        fn download_handler(&self) -> Option<DownloadHandler> {
-            Some(self.saves.clone())
+            fn download_handler(&self) -> Option<DownloadHandler> {
+                Some(self.saves.clone())
+            }
         }
     }
 }

@@ -674,7 +674,7 @@ impl Shell {
                 }
                 return;
             }
-            Event::DevtoolsEvent { method, params } => {
+            Event::Devtools { method, params } => {
                 let page = self.pages.borrow().get(&id).cloned();
                 if let Some(page) = page {
                     self.passkeys.devtools_event(&page, &method, params);
