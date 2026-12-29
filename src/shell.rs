@@ -5,7 +5,7 @@
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     time::Duration,
@@ -59,6 +59,12 @@ enum TabAction {
     CloseOthers,
 }
 
+struct ClosingTabs {
+    keep: Id,
+    waiting: Option<Id>,
+    remaining: VecDeque<Id>,
+}
+
 pub struct Shell {
     window: slint::Weak<MainWindow>,
     gpu: OnceCell<Rc<Gpu>>,
@@ -70,6 +76,7 @@ pub struct Shell {
     logins: RefCell<HashMap<Id, RequestContext>>,
     shown: Cell<Option<Id>>,
     closed: RefCell<Vec<(Id, String)>>,
+    closing_tabs: RefCell<Option<ClosingTabs>>,
     choices: RefCell<Vec<Choice>>,
     choice: Cell<usize>,
     /// What is typed is for a new tab, not the one that is shown.
@@ -178,6 +185,7 @@ impl Shell {
             choice: Cell::default(),
             for_new_tab: Cell::default(),
             editing: Cell::default(),
+            closing_tabs: RefCell::default(),
             saving: Timer::default(),
             pinned: Rc::default(),
             tabs: Rc::default(),
@@ -716,7 +724,14 @@ impl Shell {
                     return self.show_tab(id);
                 }
             }
-            Event::Closed => return self.close_tab(id),
+            Event::Stayed => {
+                self.advance_bulk_close(id);
+            }
+            Event::Closed => {
+                self.close_tab(id);
+                self.advance_bulk_close(id);
+                return;
+            }
         }
         self.refresh();
     }
@@ -1024,7 +1039,10 @@ impl Shell {
             }
             TabAction::Close => self.leave_tab(id),
             TabAction::CloseOthers => {
-                let others: Vec<Id> = {
+                if self.closing_tabs.borrow().is_some() {
+                    return;
+                }
+                let remaining = {
                     let state = self.state.borrow();
                     state
                         .space()
@@ -1035,10 +1053,12 @@ impl Shell {
                         .map(|t| t.id)
                         .collect()
                 };
-                for other in others {
-                    self.close_tab(other);
-                }
-                self.show_tab(id);
+                self.closing_tabs.replace(Some(ClosingTabs {
+                    keep: id,
+                    waiting: None,
+                    remaining,
+                }));
+                self.close_next_tab();
             }
         }
     }
@@ -1240,9 +1260,67 @@ impl Shell {
 
     /// Close a tab, if its page lets it.
     fn leave_tab(self: &Rc<Self>, id: Id) {
+        if self
+            .closing_tabs
+            .borrow()
+            .as_ref()
+            .and_then(|batch| batch.waiting)
+            == Some(id)
+        {
+            return;
+        }
         let page = self.pages.borrow().get(&id).cloned();
         if !page.is_some_and(|p| p.leave()) {
             self.close_tab(id);
+        }
+    }
+
+    fn close_next_tab(self: &Rc<Self>) {
+        loop {
+            let Some(mut batch) = self.closing_tabs.take() else {
+                return;
+            };
+            let Some(id) = batch.remaining.pop_front() else {
+                if self.state.borrow().tab(batch.keep).is_some() {
+                    self.show_tab(batch.keep);
+                }
+                return;
+            };
+            if self.state.borrow().tab(id).is_none() {
+                self.closing_tabs.replace(Some(batch));
+                continue;
+            }
+            let page = self.pages.borrow().get(&id).cloned();
+            batch.waiting = Some(id);
+            self.closing_tabs.replace(Some(batch));
+            if let Some(page) = page {
+                // Chromium only asks a visible page about unsaved work.
+                if self.shown.get() != Some(id) {
+                    self.show_tab(id);
+                }
+                if page.leaving() || page.leave() {
+                    return;
+                }
+            }
+            self.close_tab(id);
+        }
+    }
+
+    fn advance_bulk_close(self: &Rc<Self>, id: Id) {
+        if self
+            .closing_tabs
+            .borrow()
+            .as_ref()
+            .and_then(|batch| batch.waiting)
+            == Some(id)
+        {
+            // Let Chromium unwind the current browser's close callback first.
+            let weak = Rc::downgrade(self);
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(shell) = weak.upgrade() {
+                    shell.close_next_tab();
+                }
+            });
         }
     }
 
