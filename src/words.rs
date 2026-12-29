@@ -17,6 +17,8 @@ pub enum Action {
     Pin,
     Address,
     Reload,
+    ReloadHard,
+    OpenFile,
     Back,
     Forward,
     Space(usize),
@@ -40,14 +42,17 @@ pub enum Action {
     Print,
     Reader,
     SavePage,
-    Stop,
 }
 
 pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Action> {
     let c = text.chars().next()?.to_ascii_lowercase();
     let is = |key: Key| c == char::from(key);
     if is(Key::F5) {
-        return Some(Action::Reload);
+        return Some(if shift {
+            Action::ReloadHard
+        } else {
+            Action::Reload
+        });
     }
     if is(Key::F11) {
         return Some(Action::Fullscreen);
@@ -58,12 +63,12 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
     match (control, alt, shift) {
         (true, false, _) if is(Key::Backtab) => Some(Action::Along(-1)),
         (false, false, false) if is(Key::F9) => Some(Action::Reader),
-        (false, false, false) if is(Key::Escape) => Some(Action::Stop),
         (true, false, _) if is(Key::Tab) => Some(Action::Along(if shift { -1 } else { 1 })),
         (true, false, _) if matches!(c, '=' | '+') => Some(Action::Zoom(1)),
         (true, false, _) if matches!(c, '-' | '_') => Some(Action::Zoom(-1)),
         (true, false, _) if c == 'g' => Some(Action::FindNext(!shift)),
         (true, false, true) if c == 'l' => Some(Action::Passwords),
+        (true, false, true) if c == 'r' => Some(Action::ReloadHard),
         (true, false, true) if c == 't' => Some(Action::ReopenTab),
         (true, false, true) if c == 'n' => Some(Action::PrivateSpace),
         (true, false, true) if c == 'b' => Some(Action::AdsHere),
@@ -72,6 +77,7 @@ pub fn shortcut(text: &str, shift: bool, control: bool, alt: bool) -> Option<Act
         (true, false, false) => match c {
             't' => Some(Action::NewTab),
             'w' => Some(Action::CloseTab),
+            'o' => Some(Action::OpenFile),
             'd' => Some(Action::Pin),
             'l' => Some(Action::Address),
             'r' => Some(Action::Reload),
@@ -107,21 +113,44 @@ fn address(text: &str) -> Option<String> {
     if text.contains("://") || text == "about:blank" {
         return Some(text.into());
     }
-    let host = text.split(['/', '?', '#']).next()?;
-    let name = match host.rsplit_once(':') {
-        Some((name, port)) if port.parse::<u16>().is_ok() => name,
-        Some(_) => return None,
-        None => host,
-    };
-    if name == "localhost" || name.parse::<std::net::Ipv4Addr>().is_ok() {
-        return Some(format!("http://{text}"));
+    if text.contains(['@', '\'', '"', '(', ')']) {
+        return None;
     }
-    let (before, end) = name.rsplit_once('.')?;
-    let real = !before.is_empty()
-        && end.chars().count() >= 2
-        && end.chars().all(char::is_alphabetic)
-        && !name.contains(['@', '\'', '"', '(', ')']);
-    real.then(|| format!("https://{text}"))
+    let parsed = url::Url::parse(&format!("https://{text}")).ok()?;
+    let authority = text.split(['/', '?', '#']).next().unwrap_or(text);
+    let host_part = authority.split(':').next().unwrap_or(authority);
+    let scheme = match parsed.host()? {
+        url::Host::Ipv4(_) => {
+            if host_part.split('.').count() != 4
+                || !host_part
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+            {
+                return None;
+            }
+            "http"
+        }
+        url::Host::Ipv6(_) => "http",
+        url::Host::Domain(domain) => {
+            if domain == "localhost" {
+                "http"
+            } else {
+                let (_, end) = domain.rsplit_once('.')?;
+                let valid = end.len() >= 2
+                    && (end.chars().all(char::is_alphabetic)
+                        || end.starts_with("xn--")
+                            && end[4..].len() >= 2
+                            && end[4..]
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-'));
+                if !valid {
+                    return None;
+                }
+                "https"
+            }
+        }
+    };
+    Some(format!("{scheme}://{text}"))
 }
 
 /// Where to go for what was typed, and whether that is a search.
@@ -253,6 +282,10 @@ mod tests {
             ("localhost:3000", "http://localhost:3000"),
             ("192.168.1.102:80", "http://192.168.1.102:80"),
             ("file:///tmp/a.html", "file:///tmp/a.html"),
+            ("[::1]:8080/path", "http://[::1]:8080/path"),
+            ("[2001:db8::1]", "http://[2001:db8::1]"),
+            ("example.xn--p1ai", "https://example.xn--p1ai"),
+            ("bücher.de", "https://bücher.de"),
         ] {
             assert_eq!(target(typed), Some((url.into(), false)), "{typed}");
         }
@@ -304,5 +337,7 @@ mod tests {
         );
         assert_eq!(shortcut(&tab, true, true, false), Some(Action::Along(-1)));
         assert_eq!(shortcut(&tab, false, false, false), None);
+        assert_eq!(shortcut("o", false, true, false), Some(Action::OpenFile));
+        assert_eq!(shortcut("R", true, true, false), Some(Action::ReloadHard));
     }
 }
