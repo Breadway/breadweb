@@ -3494,32 +3494,51 @@ fn install_desktop_entry() -> std::io::Result<()> {
         .unwrap_or_else(|| home.join(".config"));
     std::fs::create_dir_all(&config)?;
     let apps = data.join("applications");
-    let local = apps.join(DESKTOP_FILE);
-    if installed_desktop_entry().is_some() {
-        match std::fs::remove_file(&local) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    } else {
-        std::fs::create_dir_all(&apps)?;
-        let exe = std::env::current_exe()?;
-        let program = desktop_program(&data, &exe)?;
-        std::fs::write(&local, desktop_entry(&program))?;
-    }
+    let installed = installed_desktop_entry(&data);
+    let exe = std::env::current_exe()?;
+    install_desktop_entry_files(&data, installed.as_deref(), &exe)?;
     if apps.is_dir() {
         let _ = std::process::Command::new("update-desktop-database")
             .arg(&apps)
             .status();
     }
-    let _ = std::process::Command::new("xdg-settings")
-        .args(["set", "default-web-browser", DESKTOP_FILE])
-        .status();
+    register_defaults(|program, args| {
+        Ok(std::process::Command::new(program)
+            .args(args)
+            .status()?
+            .success())
+    })
+}
+
+fn install_desktop_entry_files(
+    data: &Path,
+    installed: Option<&Path>,
+    exe: &Path,
+) -> std::io::Result<()> {
+    let apps = data.join("applications");
+    let local = apps.join(DESKTOP_FILE);
+    if installed.is_some() {
+        match std::fs::remove_file(&local) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    } else {
+        std::fs::create_dir_all(&apps)?;
+        let program = desktop_program(data, exe)?;
+        std::fs::write(&local, desktop_entry(&program))
+    }
+}
+
+fn register_defaults(
+    mut run: impl FnMut(&str, &[&str]) -> std::io::Result<bool>,
+) -> std::io::Result<()> {
+    let _ = run(
+        "xdg-settings",
+        &["set", "default-web-browser", DESKTOP_FILE],
+    );
     for mime in DESKTOP_MIME_TYPES {
-        let status = std::process::Command::new("xdg-mime")
-            .args(["default", DESKTOP_FILE, mime])
-            .status()?;
-        if !status.success() {
+        if !run("xdg-mime", &["default", DESKTOP_FILE, mime])? {
             return Err(std::io::Error::other(format!(
                 "xdg-mime default {mime} failed"
             )));
@@ -3528,13 +3547,30 @@ fn install_desktop_entry() -> std::io::Result<()> {
     Ok(())
 }
 
-fn installed_desktop_entry() -> Option<PathBuf> {
+fn installed_desktop_entry(data: &Path) -> Option<PathBuf> {
     let dirs = std::env::var_os("XDG_DATA_DIRS")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    std::env::split_paths(&dirs)
+    installed_desktop_entry_in(data, &dirs)
+}
+
+fn installed_desktop_entry_in(data: &Path, dirs: &std::ffi::OsStr) -> Option<PathBuf> {
+    let local = data.join("applications").join(DESKTOP_FILE);
+    std::env::split_paths(dirs)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("applications").join(DESKTOP_FILE))
+        .filter(|file| !same_file(file, &local))
         .find(|file| file.is_file())
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn desktop_program(data: &Path, exe: &Path) -> std::io::Result<String> {
@@ -3827,5 +3863,99 @@ mod tests {
         let error = desktop_program(&data, &exe).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Other);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn installed_entries_ignore_relative_empty_and_local_paths() {
+        let root =
+            std::env::temp_dir().join(format!("breadweb-desktop-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("local");
+        let system = root.join("system");
+        let local_entry = data.join("applications").join(DESKTOP_FILE);
+        let system_entry = system.join("applications").join(DESKTOP_FILE);
+        std::fs::create_dir_all(local_entry.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(system_entry.parent().unwrap()).unwrap();
+        std::fs::write(&local_entry, b"local").unwrap();
+        std::fs::write(&system_entry, b"system").unwrap();
+        let dirs =
+            std::ffi::OsString::from(format!(":relative:{}:{}", data.display(), system.display()));
+        assert_eq!(
+            installed_desktop_entry_in(&data, &dirs),
+            Some(system_entry.clone())
+        );
+        let only_local = std::ffi::OsString::from(format!(":relative:{}", data.display()));
+        assert_eq!(installed_desktop_entry_in(&data, &only_local), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_installed_entry_removes_the_local_override() {
+        let root =
+            std::env::temp_dir().join(format!("breadweb-desktop-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("local");
+        let local = data.join("applications").join(DESKTOP_FILE);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, b"stale").unwrap();
+        let installed = root.join("system/applications").join(DESKTOP_FILE);
+        install_desktop_entry_files(&data, Some(&installed), Path::new("/unused")).unwrap();
+        assert!(!local.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn no_installed_entry_writes_a_parseable_local_entry() {
+        let root =
+            std::env::temp_dir().join(format!("breadweb-desktop-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("local");
+        let exe = root.join("bin/breadweb");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        install_desktop_entry_files(&data, None, &exe).unwrap();
+        let local = std::fs::read_to_string(data.join("applications").join(DESKTOP_FILE)).unwrap();
+        assert!(
+            local.contains(&format!("\nExec={} %U\n", exe.display())),
+            "{local}"
+        );
+        assert!(!local.contains("Exec=\""), "{local}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn registering_the_default_browser_covers_every_mime_type() {
+        let mut calls: Vec<(String, Vec<String>)> = Vec::new();
+        register_defaults(|program, args| {
+            calls.push((
+                program.to_owned(),
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            calls
+                .first()
+                .map(|(program, args)| (program.as_str(), args)),
+            Some((
+                "xdg-settings",
+                &vec![
+                    "set".to_owned(),
+                    "default-web-browser".to_owned(),
+                    DESKTOP_FILE.to_owned(),
+                ]
+            ))
+        );
+        assert_eq!(calls.len(), 1 + DESKTOP_MIME_TYPES.len());
+        for mime in DESKTOP_MIME_TYPES {
+            assert!(
+                calls.iter().any(|(program, args)| program == "xdg-mime"
+                    && args == &["default", DESKTOP_FILE, mime]),
+                "{mime} was not registered: {calls:?}"
+            );
+        }
+        let error = register_defaults(|program, _| Ok(program != "xdg-mime")).unwrap_err();
+        assert!(error.to_string().contains("xdg-mime default"), "{error}");
     }
 }
