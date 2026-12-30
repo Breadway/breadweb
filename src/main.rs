@@ -304,6 +304,18 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
     });
 }
 
+/// Let breadd know of a panic, so that the user can report it. The message stays
+/// out of it, since it can quote what the user has open.
+fn report_panics() {
+    use bread_utils::bug::panic::{Config, configure};
+    configure(Config {
+        app: "web".into(),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        socket: bread_shared::resolve_socket_path(),
+        include_message: false,
+    });
+}
+
 fn main() -> anyhow::Result<()> {
     let started = Instant::now();
     // Without this, CEF 156 to 159 share no frames on AMD graphics. Remove it
@@ -324,6 +336,7 @@ fn main() -> anyhow::Result<()> {
     if code >= 0 {
         std::process::exit(code);
     }
+    report_panics();
 
     let profile = profile()?;
     std::fs::DirBuilder::new()
