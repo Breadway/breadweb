@@ -31,6 +31,14 @@ jobs:
           scripts/build.sh build --release --workspace --locked
       - name: Collect the files
         run: scripts/stage-bakery.sh dist target
+      - name: Keep debug symbols
+        run: |
+          mkdir symbols
+          cp target/release/breadweb target/release/breadweb-vault symbols/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: breadweb-symbols
+          path: symbols/
       - uses: actions/upload-artifact@v4
         with:
           name: breadweb-rc-binaries
