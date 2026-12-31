@@ -57,8 +57,8 @@ pub use ui::{
     SaveItem, SettingItem, SpaceItem, TabItem, Theme, Vault,
 };
 
-/// CEF may have work that it does not ask for, so it is never left for longer.
-const LONGEST_WAIT: Duration = Duration::from_millis(33);
+/// CEF and GLib can have work without a wakeup. Keep a low-rate idle fallback.
+const LONGEST_WAIT: Duration = Duration::from_millis(250);
 
 thread_local! {
     static PUMP: Timer = Timer::default();
@@ -66,7 +66,7 @@ thread_local! {
     static DRAWN: Cell<u64> = const { Cell::new(0) };
     static SHELL: RefCell<std::rc::Weak<Shell>> = RefCell::default();
     static PUMPING: Cell<bool> = const { Cell::new(false) };
-    static PUMP_ARMED: Cell<bool> = const { Cell::new(false) };
+    static PUMP_DUE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 #[link(name = "glib-2.0")]
@@ -87,19 +87,24 @@ fn pump_glib() {
 }
 
 fn pump_in(delay: Duration) {
-    if PUMP_ARMED.replace(true) {
+    let delay = delay.min(LONGEST_WAIT);
+    let due = Instant::now() + delay;
+    // An immediate request must preempt the fallback, never postpone it.
+    if PUMP_DUE.get().is_some_and(|pending| pending <= due) {
         return;
     }
-    PUMP.with(|timer| timer.start(TimerMode::SingleShot, delay.min(LONGEST_WAIT), pump));
+    PUMP_DUE.set(Some(due));
+    PUMP.with(|timer| timer.start(TimerMode::SingleShot, delay, pump));
 }
 
 fn pump() {
-    PUMP_ARMED.set(false);
+    PUMP_DUE.set(None);
     if !PUMPING.replace(true) {
         pump_glib();
         do_message_loop_work();
         PUMPING.set(false);
     }
+    pump_in(LONGEST_WAIT);
 }
 
 wrap_app! {
@@ -126,7 +131,9 @@ wrap_app! {
                 // tiny popup windows, and here those are tabs.
                 let name = "disable-features".into();
                 let others = CefString::from(&line.switch_value(Some(&name))).to_string();
-                let all = format!("FileChooserMinWindowSize,{others}");
+                // Windowless CEF 158 crashes in IdentityDialogController when
+                // showing FedCM verification. Let sites use fallback sign-in.
+                let all = format!("FileChooserMinWindowSize,FedCm,{others}");
                 line.append_switch_with_value(
                     Some(&name),
                     Some(&all.trim_end_matches(',').into()),
