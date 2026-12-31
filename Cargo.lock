@@ -836,6 +836,7 @@ dependencies = [
  "pbkdf2",
  "reqwest",
  "rusqlite",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "sha1",
@@ -844,6 +845,7 @@ dependencies = [
  "slint-build",
  "tokio",
  "url",
+ "wayland-client",
  "zeroize",
 ]
 
