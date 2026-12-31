@@ -442,6 +442,9 @@ fn main() -> anyhow::Result<()> {
     for address in launch_addresses(std::env::args_os().skip(1), &folder) {
         shell.open(&address);
     }
+    let drops = std::rc::Rc::new(RefCell::new(None));
+    let listener = drops.clone();
+    let view = window.as_weak();
     let weak = std::rc::Rc::downgrade(&shell);
     window
         .window()
@@ -470,10 +473,19 @@ fn main() -> anyhow::Result<()> {
             {
                 let gpu = gpu::Gpu::new(device.clone(), queue.clone());
                 let shell = weak.clone();
+                let view = view.clone();
+                let listener = listener.clone();
                 // After this frame, when the window has its size.
                 Timer::single_shot(Duration::ZERO, move || {
                     if let Some(shell) = shell.upgrade() {
                         shell.start(gpu);
+                        if let Some(window) = view.upgrade() {
+                            let timer = file_drop::listen(window.window(), shell);
+                            if timer.is_none() {
+                                eprintln!("breadweb: no Wayland drop listener");
+                            }
+                            listener.replace(timer);
+                        }
                     }
                 });
             }
@@ -501,11 +513,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     pump();
-    window.show()?;
-    let drops = file_drop::listen(window.window(), shell.clone());
-    slint::run_event_loop()?;
-    drop(drops);
-    window.hide()?;
+    window.run()?;
+    drops.take();
 
     // CEF must see every page go before it can stop.
     shell.close_all();

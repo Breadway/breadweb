@@ -77,18 +77,26 @@ struct Transfer {
 
 impl Transfer {
     fn receive(offer: &WlDataOffer) -> io::Result<Self> {
+        let (transfer, writer) = Self::open()?;
+        offer.receive(URI.into(), writer.as_fd());
+        Ok(transfer)
+    }
+
+    fn open() -> io::Result<(Self, std::os::fd::OwnedFd)> {
         use rustix::{
             fs::{OFlags, fcntl_setfl},
             pipe::{PipeFlags, pipe_with},
         };
         let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
         fcntl_setfl(&reader, OFlags::NONBLOCK)?;
-        offer.receive(URI.into(), writer.as_fd());
-        Ok(Self {
-            pipe: reader.into(),
-            bytes: Vec::new(),
-            deadline: Instant::now() + Duration::from_secs(5),
-        })
+        Ok((
+            Self {
+                pipe: reader.into(),
+                bytes: Vec::new(),
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+            writer,
+        ))
     }
 
     // None means try again next tick. Never give CEF a truncated list.
@@ -322,5 +330,59 @@ impl Dispatch<WlDataDevice, ()> for State {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn local_uri_list() {
+        assert_eq!(
+            files(b"# comment\r\nfile:///a%20b\r\nfile://localhost/%E9%9B%AA%23.txt\r\n").unwrap(),
+            ["/a b", "/雪#.txt"]
+        );
+        for invalid in [
+            "https://example.org",
+            "file://other/a",
+            "file:relative",
+            "file:////remote/file",
+            "file:///foo%00bar",
+            "file:///foo?x",
+            "file:///foo#bar",
+            "file:///bad%FF",
+            "/path",
+        ] {
+            assert_eq!(
+                files(format!("file:///ok\n{invalid}").as_bytes()),
+                None,
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn wait_for_eof_without_blocking() {
+        let (mut transfer, writer) = Transfer::open().unwrap();
+        let mut writer = File::from(writer);
+        writer.write_all(b"file:///a").unwrap();
+        assert_eq!(transfer.poll(), None);
+        writer.write_all(b"%20b").unwrap();
+        drop(writer);
+        assert_eq!(transfer.poll().unwrap(), ["/a b"]);
+    }
+
+    #[test]
+    fn oversize_and_timeout_discard_everything() {
+        let (mut transfer, writer) = Transfer::open().unwrap();
+        transfer.bytes.resize(LIMIT, b'a');
+        let mut writer = File::from(writer);
+        writer.write_all(b"X").unwrap();
+        assert!(transfer.poll().unwrap().is_empty());
+        let (mut transfer, _writer) = Transfer::open().unwrap();
+        transfer.deadline = Instant::now();
+        assert!(transfer.poll().unwrap().is_empty());
     }
 }
