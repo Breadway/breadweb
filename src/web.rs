@@ -236,6 +236,8 @@ pub struct Page {
     /// The mouse buttons that are held.
     buttons: Cell<u32>,
     clicks: Cell<Clicks>,
+    /// A page drag that has not dropped or ended yet.
+    drag: RefCell<Option<Dragging>>,
     /// A page asked to copy, and is still waiting for the answer to that.
     copying: Cell<bool>,
     /// Messages from Chromium's own debugging protocol, and their numbers.
@@ -273,6 +275,12 @@ struct Clicks {
     count: i32,
 }
 
+struct Dragging {
+    data: DragData,
+    ops: DragOperationsMask,
+    entered: bool,
+}
+
 impl Page {
     fn new(
         window: slint::Weak<MainWindow>,
@@ -303,6 +311,7 @@ impl Page {
             screen: Cell::default(),
             buttons: Cell::default(),
             clicks: Cell::default(),
+            drag: RefCell::default(),
             shown: Cell::default(),
             closing: Cell::default(),
             saving: RefCell::default(),
@@ -488,6 +497,7 @@ impl Page {
         self.shown.set(false);
         self.paused.set(false);
         self.buttons.set(0);
+        self.drag.borrow_mut().take();
         if let Some(window) = self.window.upgrade() {
             window.set_popup_open(false);
             window.set_popup(Default::default());
@@ -1146,10 +1156,64 @@ impl Page {
         }
     }
 
+    /// Send a drag over the page. Returns false if there is no drag.
+    fn dragging(&self, x: f32, y: f32, modifiers: u32) -> bool {
+        let Some(host) = self.host() else {
+            return false;
+        };
+        let (mut data, ops, enter) = {
+            let mut all = self.drag.borrow_mut();
+            let Some(drag) = all.as_mut() else {
+                return false;
+            };
+            let enter = !drag.entered;
+            drag.entered = true;
+            (Clone::clone(&drag.data), drag.ops, enter)
+        };
+        let event = self.mouse(x, y, modifiers);
+        if enter {
+            host.drag_target_drag_enter(Some(&mut data), Some(&event), ops);
+        }
+        host.drag_target_drag_over(Some(&event), ops);
+        true
+    }
+
+    fn end_drag(&self, event: &MouseEvent) -> bool {
+        let Some(drag) = self.drag.borrow_mut().take() else {
+            return false;
+        };
+        let Some(host) = self.host() else {
+            return true;
+        };
+        let mut data = drag.data;
+        if !drag.entered {
+            host.drag_target_drag_enter(Some(&mut data), Some(event), drag.ops);
+        }
+        host.drag_target_drop(Some(event));
+        use cef::sys::cef_drag_operations_mask_t as Op;
+        let allowed: Op = drag.ops.into();
+        let op = if (allowed & Op::DRAG_OPERATION_MOVE) != Op::DRAG_OPERATION_NONE {
+            Op::DRAG_OPERATION_MOVE
+        } else if (allowed & Op::DRAG_OPERATION_COPY) != Op::DRAG_OPERATION_NONE {
+            Op::DRAG_OPERATION_COPY
+        } else {
+            Op::DRAG_OPERATION_NONE
+        };
+        host.drag_source_ended_at(event.x, event.y, DragOperationsMask::from(op));
+        host.drag_source_system_drag_ended();
+        true
+    }
+
     pub fn moved(&self, x: f32, y: f32, modifiers: u32) {
+        if self.dragging(x, y, modifiers) {
+            return;
+        }
         if let Some(host) = self.host() {
             host.send_mouse_move_event(Some(&self.mouse(x, y, modifiers)), 0);
         }
+        // CEF calls back into start_dragging during the move that begins a
+        // drag, so tell the page where the pointer is before the next move.
+        let _ = self.dragging(x, y, modifiers);
     }
 
     pub fn button(&self, button: MouseButtonType, down: bool, x: f32, y: f32, modifiers: u32) {
@@ -1176,6 +1240,12 @@ impl Page {
                 y: event.y,
                 count: if again { last.count % 3 + 1 } else { 1 },
             });
+        }
+        if self.drag.borrow().is_some() {
+            if button == MouseButtonType::LEFT && !down {
+                self.end_drag(&event);
+            }
+            return;
         }
         if let Some(host) = self.host() {
             host.send_mouse_click_event(
@@ -1413,6 +1483,24 @@ wrap_render_handler! {
     }
 
     impl RenderHandler {
+        fn start_dragging(
+            &self,
+            _browser: Option<&mut Browser>,
+            drag_data: Option<&mut DragData>,
+            allowed_ops: DragOperationsMask,
+            _x: i32,
+            _y: i32,
+        ) -> i32 {
+            let Some(drag_data) = drag_data else { return 0 };
+            drag_data.reset_file_contents();
+            *self.page.drag.borrow_mut() = Some(Dragging {
+                data: Clone::clone(drag_data),
+                ops: allowed_ops,
+                entered: false,
+            });
+            1
+        }
+
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
                 (rect.width, rect.height) = self.page.size.get();

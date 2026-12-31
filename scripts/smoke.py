@@ -297,6 +297,14 @@ class Site(http.server.BaseHTTPRequestHandler):
                 <a href="/linked" style="position:absolute;left:0;top:0;width:300px;height:100px;background:#eee">link</a>
                 <input id=i value="crumbs" style="position:absolute;left:0;top:200px;width:300px;height:100px">
                 <script>i.oninput = () => document.title = 'typed ' + i.value</script>""",
+            "/drag": """<title>drag</title><body style="margin:0">
+                <div id=s draggable="true" style="position:absolute;left:50px;top:50px;width:120px;height:80px;background:#c55">card</div>
+                <div id=t style="position:absolute;left:300px;top:50px;width:180px;height:200px;background:#58c">lane</div>
+                <script>
+                s.ondragstart = e => { e.dataTransfer.setData('text/plain', 'card-1'); document.title = 'dragging' };
+                t.ondragover = e => e.preventDefault();
+                t.ondrop = e => { e.preventDefault(); document.title = 'dropped ' + e.dataTransfer.getData('text/plain') };
+                </script>""",
             "/size": """<title>s</title><body style="margin:0">loaf crumb loaf crust loaf
                 <button style="position:absolute;left:0;top:200px;width:300px;height:200px"
                     onclick="document.documentElement.requestFullscreen()">whole</button>
@@ -653,6 +661,14 @@ def questions():
     check("a page that crashed can be reloaded", "/get" in server.seen, server.seen)
 
 
+def dragging():
+    """A page drag moves its data to the drop target."""
+    visit("drag")
+    expect("a page with a draggable card", r"^drag")
+    pointer.drag(*at(100, 90), *at(380, 150))
+    expect("dragging a card into a lane drops it", r"^dropped card-1", 3)
+
+
 def drawing(seconds=3):
     """Frames from the page, and drawings of the window, in each second."""
     before = os.path.getsize(LOG.name)
@@ -844,6 +860,7 @@ try:
     expect("a page opens for the questions", r"/get", 15)
     basics()
     files()
+    dragging()
     questions()
     stop(app)
 
