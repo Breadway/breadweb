@@ -155,6 +155,13 @@ class Input:
         self.send(self.pointer, 4, b"")
         time.sleep(0.25)
 
+    def scroll_pixels(self, pixels):
+        self.send(self.pointer, 5, struct.pack("I", 1))  # finger
+        self.send(self.pointer, 3, struct.pack("IIi", self.now(), 0, pixels * 256))
+        self.send(self.pointer, 4, b"")
+        self.send(self.pointer, 6, struct.pack("II", self.now(), 0))
+        self.send(self.pointer, 4, b"")
+
     def wheel(self, direction):
         self.send(self.pointer, 5, struct.pack("I", 0))
         self.send(
@@ -630,9 +637,10 @@ try:
     pointer.click(*at(250, 252))
     expect("choosing from a dropdown with the mouse", r"pick=one")
     pointer.move(*at(1000, 700))
-    for _ in range(5):
-        pointer.wheel(1)
-    expect("scrolling down", r"scroll=[1-9]")
+    pointer.wheel(1)
+    expect("one wheel notch", r"scroll=120 ")
+    pointer.scroll_pixels(60)
+    expect("a 60 pixel gesture stays 60 pixels", r"scroll=180 ")
     for _ in range(8):
         pointer.wheel(-1)
     expect("scrolling back up", r"scroll=0 ")
