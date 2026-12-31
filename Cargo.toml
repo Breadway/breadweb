@@ -12,6 +12,9 @@ repository = "https://github.com/Breadway/breadweb"
 publish = false
 
 [dependencies]
+# Tells breadd about a panic, for breadbug.
+bread-shared = { git = "https://git.breadway.dev/Breadway/bread", tag = "v0.8.0" }
+bread-utils = { git = "https://git.breadway.dev/Breadway/bread-ecosystem", tag = "v0.8.2", features = ["bread-client"] }
 anyhow = "1"
 base64 = "0.22"
 humantime = "2"
@@ -48,4 +51,6 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = "debuginfo"
+# For the names and lines in crash reports. The workflows keep a copy for the
+# symbol store and strip what is shipped.
+debug = "line-tables-only"

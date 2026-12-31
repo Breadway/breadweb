@@ -41,6 +41,10 @@ use slint::{
     ComponentHandle, Timer, TimerMode,
     language::{KeyboardModifiers, PointerEventButton, PointerEventKind},
     wgpu_30::{WGPUConfiguration, WGPUSettings, wgpu},
+    winit_030::{
+        EventResult, WinitWindowAccessor,
+        winit::event::{MouseScrollDelta, WindowEvent},
+    },
 };
 
 use shell::Shell;
@@ -293,6 +297,20 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
         };
         page.button(button, down, x, y, modifiers);
     });
+    // Slint converts line deltas to pixels before hit testing. Keep the raw
+    // notches for page scrolls, but let Slint handle pixel scaling and routing.
+    let notches = std::rc::Rc::new(Cell::new(None));
+    let pending = notches.clone();
+    window.window().on_winit_window_event(move |_, event| {
+        pending.set(match event {
+            WindowEvent::MouseWheel {
+                delta: MouseScrollDelta::LineDelta(x, y),
+                ..
+            } => Some((*x, *y)),
+            _ => None,
+        });
+        EventResult::Propagate
+    });
     let shell = std::rc::Rc::downgrade(all);
     window.on_scrolled(move |x, y, dx, dy, modifiers| {
         let shell = shell.upgrade();
@@ -300,6 +318,10 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
             shell.close_hints();
         }
         if let Some(page) = shell.and_then(|s| s.page()) {
+            let (dx, dy) = match notches.take() {
+                Some((x, y)) => (x * 120.0, y * 120.0),
+                None => (dx, dy),
+            };
             page.scrolled(x, y, dx, dy, flags(&modifiers));
         }
     });
@@ -308,6 +330,18 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
         if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
             page.key(&text, flags(&modifiers), down);
         }
+    });
+}
+
+/// Let breadd know of a panic, so that the user can report it. The message stays
+/// out of it, since it can quote what the user has open.
+fn report_panics() {
+    use bread_utils::bug::panic::{Config, configure};
+    configure(Config {
+        app: "web".into(),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        socket: bread_shared::resolve_socket_path(),
+        include_message: false,
     });
 }
 
@@ -331,6 +365,7 @@ fn main() -> anyhow::Result<()> {
     if code >= 0 {
         std::process::exit(code);
     }
+    report_panics();
 
     let profile = profile()?;
     std::fs::DirBuilder::new()
