@@ -100,15 +100,41 @@ pub fn deliver_sponsor(number: u64, video: &str, segments: &serde_json::Value) {
     }
 }
 
-/// Delete the cookies and the cache of the shared logins, and of these.
-pub fn clear_browsing_data(others: &[RequestContext]) {
-    let shared = request_context_get_global_context();
-    for context in shared.iter().chain(others) {
-        if let Some(cookies) = context.cookie_manager(None) {
-            cookies.delete_cookies(None, None, None);
-        }
-        context.clear_http_cache(None);
+/// The logins shared by spaces without their own.
+pub fn shared_context() -> Option<RequestContext> {
+    request_context_get_global_context()
+}
+
+/// Forget the cookies stored by this context.
+pub fn delete_cookies(context: &RequestContext) {
+    if let Some(cookies) = context.cookie_manager(None) {
+        cookies.delete_cookies(None, None, None);
     }
+}
+
+wrap_completion_callback! {
+    struct CacheCleared;
+
+    impl CompletionCallback {}
+}
+
+wrap_task! {
+    struct ClearCache {
+        context: RequestContext,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let mut done = CacheCleared::new();
+            self.context.clear_http_cache(Some(&mut done));
+        }
+    }
+}
+
+/// Forget the HTTP cache stored by this context, from CEF's own event loop.
+pub fn clear_cache(context: &RequestContext) {
+    let mut task = ClearCache::new(context.clone());
+    post_task(ThreadId::UI, Some(&mut task));
 }
 
 /// What a line in the right-click menu does.
