@@ -37,5 +37,5 @@ tar -czf "$out/breadweb-data.tar.gz" -C "$release" \
     icudtl.dat resources.pak v8_context_snapshot.bin \
     libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json \
     chrome-sandbox locales LICENSE.txt CREDITS.html
-cp bakery.toml LICENSE data/breadweb.desktop "$out/"
+cp bakery.toml LICENSE THIRD_PARTY_NOTICES.txt data/breadweb.desktop "$out/"
 ls -lh "$out"

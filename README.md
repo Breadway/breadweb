@@ -81,3 +81,11 @@ the same tabs open, and much less when they are idle.
 - Private windows are never shared with breadd or any other app
 - Engine security updates must reach users quickly and automatically before
   breadweb becomes the default browser
+
+## License
+
+The source code in this repository is licensed under the MIT License; see
+[LICENSE](LICENSE).
+
+Third-party components and their licences are listed in
+[THIRD_PARTY.md](THIRD_PARTY.md).

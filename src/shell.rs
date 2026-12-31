@@ -2829,7 +2829,7 @@ impl Shell {
                     settings.copy_codes,
                 ),
             ],
-            _ => vec![
+            3 => vec![
                 button(
                     "import",
                     "Import bookmarks",
