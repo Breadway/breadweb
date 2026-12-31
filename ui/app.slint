@@ -330,6 +330,8 @@ export component MainWindow inherits Window {
     // From 0 to 1.
     in property <float> page-progress;
     out property <length> page-width: area.width;
+    out property <length> page-left: area.absolute-position.x;
+    out property <length> page-top: area.absolute-position.y;
     out property <length> page-height: area.height;
     callback page-resized();
     callback pointer(kind: PointerEventKind, button: PointerEventButton, x: length, y: length, modifiers: KeyboardModifiers);

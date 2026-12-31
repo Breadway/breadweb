@@ -832,12 +832,14 @@ dependencies = [
  "humantime",
  "image",
  "reqwest",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
  "tokio",
  "url",
+ "wayland-client",
  "zeroize",
 ]
 
