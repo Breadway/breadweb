@@ -286,6 +286,24 @@ def main():
     expect("a fallback-only profile opens without a keyring", r"^known /check", 15)
     close_window(app, log)
 
+    # Corrupt profile databases must fail closed, not be opened unchecked.
+    for label, rel in (("Cookies", "Default/Cookies"), ("Login Data", "Default/Login Data")):
+        broken = profile_path("corrupt-" + label.replace(" ", "-").lower())
+        os.makedirs(os.path.dirname(os.path.join(broken, rel)), exist_ok=True)
+        with open(os.path.join(broken, rel), "wb") as f:
+            f.write(b"this is not a sqlite database " * 40)
+        before = tree_hash(broken)
+        app, log = launch(broken, here + "/check")
+        rc, text = wait_exit(app, log, 10)
+        check(f"a corrupt {label} database is refused", rc not in (0, -2), rc)
+        check(
+            f"the corrupt {label} refusal is clear",
+            "left unchanged" in text and "Could not safely check" in text,
+            text[-500:],
+        )
+        check(f"no window opened for corrupt {label}", "breadweb" not in title(), title())
+        check(f"the corrupt {label} profile is unchanged", tree_hash(broken) == before)
+
     # The main profile is written with a real keyring key.
     profile = profile_path()
     start_keyring()
@@ -325,10 +343,14 @@ def main():
     # With breadweb already running, a second launch hands off to it instead
     # of refusing, even if the keyring service is gone by then.
     stop_keyring()
-    second, second_log = launch(profile, here + "/check")
+    second, second_log = launch(profile, here + "/check?handoff=1")
     rc2, text2 = wait_exit(second, second_log, 10)
     check("a second launch hands off to the running one", rc2 == 0, (rc2, text2[-200:]))
-    check("the running window still shows the saved login", "known /check" in title(), title())
+    expect(
+        "the running window answers the hand-off with the saved login",
+        r"^known /check\?handoff=1",
+        10,
+    )
     rc, _ = close_window(app, log)
     check("the slow start closes normally", rc == 0, rc)
     check("the cookie is still v11", len(v11(profile)) == saved, cookies(profile))

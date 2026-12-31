@@ -85,7 +85,14 @@ pub fn ensure_profile_opens(profile: &Path, args: &[String]) -> Result<()> {
         // its key open.
         return Ok(());
     }
-    let Some(keys) = read_profile_keys(profile)? else {
+    let keys = read_profile_keys(profile).map_err(|error| {
+        anyhow!(
+            "Could not safely check this profile's saved logins: {error:#}. Opening it could \
+             erase them, so the profile was left unchanged. Fix or remove the damaged profile \
+             database and try again."
+        )
+    })?;
+    let Some(keys) = keys else {
         // New profile, or one that has only ever used the fallback key.
         return Ok(());
     };
@@ -213,13 +220,19 @@ pub fn tell_user(message: &str) {
 
 fn read_profile_keys(profile: &Path) -> Result<Option<ProfileKeys>> {
     let mut roots = vec![profile.to_path_buf()];
-    if let Ok(entries) = fs::read_dir(profile) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let is_space = name.to_str().is_some_and(|name| name.starts_with("space-"));
-            if is_space && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                roots.push(entry.path());
-            }
+    let entries = fs::read_dir(profile)
+        .with_context(|| format!("could not read the profile folder {}", profile.display()))?;
+    for entry in entries {
+        let entry = entry
+            .with_context(|| format!("could not read the profile folder {}", profile.display()))?;
+        let name = entry.file_name();
+        let is_space = name.to_str().is_some_and(|name| name.starts_with("space-"));
+        let is_dir = entry
+            .file_type()
+            .with_context(|| format!("could not read the profile folder {}", profile.display()))?
+            .is_dir();
+        if is_space && is_dir {
+            roots.push(entry.path());
         }
     }
     let mut sources = Vec::new();
@@ -260,26 +273,36 @@ fn read_profile_keys(profile: &Path) -> Result<Option<ProfileKeys>> {
             .with_context(|| {
                 format!("could not check the profile database {}", source.display())
             })?;
-        if *kind == "cookies"
-            && let Ok(v) = db.query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| {
+        if *kind == "cookies" && has_table(&db, "meta", source)? {
+            let v = db.query_row("SELECT value FROM meta WHERE key = 'version'", [], |row| {
                 row.get::<_, String>(0)
-            })
-        {
-            version = v.parse().unwrap_or(version);
+            });
+            match v {
+                Ok(v) => {
+                    version = v.parse().with_context(|| {
+                        format!(
+                            "could not understand the profile database version in {}",
+                            source.display()
+                        )
+                    })?;
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("could not check the profile database {}", source.display())
+                    });
+                }
+            }
         }
-        let has_table: bool = db
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [if *kind == "cookies" {
-                    "cookies"
-                } else {
-                    "logins"
-                }],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            > 0;
-        if !has_table {
+        if !has_table(
+            &db,
+            if *kind == "cookies" {
+                "cookies"
+            } else {
+                "logins"
+            },
+            source,
+        )? {
             continue;
         }
         let mut statement = db.prepare(query).with_context(|| {
@@ -288,10 +311,20 @@ fn read_profile_keys(profile: &Path) -> Result<Option<ProfileKeys>> {
         let mut rows = statement.query([]).with_context(|| {
             format!("could not check the profile database {}", source.display())
         })?;
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows
+            .next()
+            .with_context(|| format!("could not check the profile database {}", source.display()))?
+        {
             if *kind == "cookies" {
-                let host: String = row.get(0)?;
-                let encrypted: Vec<u8> = row.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default();
+                let host: String = row.get(0).with_context(|| {
+                    format!("could not check the profile database {}", source.display())
+                })?;
+                let encrypted: Vec<u8> = row
+                    .get::<_, Option<Vec<u8>>>(1)
+                    .with_context(|| {
+                        format!("could not check the profile database {}", source.display())
+                    })?
+                    .unwrap_or_default();
                 if encrypted.starts_with(b"v11") {
                     cookies.push(V11Cookie {
                         host_key: host,
@@ -299,7 +332,12 @@ fn read_profile_keys(profile: &Path) -> Result<Option<ProfileKeys>> {
                     });
                 }
             } else {
-                let encrypted: Vec<u8> = row.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default();
+                let encrypted: Vec<u8> = row
+                    .get::<_, Option<Vec<u8>>>(0)
+                    .with_context(|| {
+                        format!("could not check the profile database {}", source.display())
+                    })?
+                    .unwrap_or_default();
                 if encrypted.starts_with(b"v11") {
                     logins.push(encrypted);
                 }
@@ -314,6 +352,17 @@ fn read_profile_keys(profile: &Path) -> Result<Option<ProfileKeys>> {
         cookies,
         logins,
     }))
+}
+
+fn has_table(db: &Sqlite, table: &str, source: &Path) -> Result<bool> {
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("could not check the profile database {}", source.display()))?;
+    Ok(count > 0)
 }
 
 fn copy_database(source: &Path, index: usize) -> Result<TempDir> {
