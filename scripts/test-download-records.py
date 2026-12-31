@@ -306,7 +306,13 @@ def data_cleared(label, row, prefix):
         cookies_before = len(seen_cookies)
     clear_settings(row)
     shot(f"settings-cleared-{prefix}")
-    status = screen_text("760x760+580+100") or ""
+    status = " ".join((screen_text("760x760+580+100") or "").split())
+    check(
+        f"{label}: the status says the cache waits for running transfers",
+        "cache clears when transfers finish" in status
+        and "nothing to clear" not in status,
+        status,
+    )
     check(
         f"{label}: the status does not claim the cache is cleared",
         "cleared cookies and cache" not in status,

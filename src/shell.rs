@@ -1490,9 +1490,9 @@ impl Shell {
         {
             let mut private = self.private_saves.borrow_mut();
             if origin.private {
-                if known || save.how == How::Running {
-                    private.insert(save.path.clone(), origin.space);
-                }
+                // A private transfer can arrive already finished; keep it
+                // private and off the public record regardless.
+                private.insert(save.path.clone(), origin.space);
             } else {
                 // The name may be free again after a private download.
                 private.remove(&save.path);
@@ -3364,6 +3364,7 @@ impl Shell {
             }
             if any_active {
                 cache_pending = true;
+                done.push("cookies");
                 self.save_pending_caches();
             } else {
                 done.push("cookies and cache");
