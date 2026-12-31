@@ -2,8 +2,10 @@
 """scripts/hidden.sh scripts/test-file-drop.py (requires breadbin)."""
 
 import http.server
+import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import threading
@@ -75,12 +77,23 @@ def begin():
     expect("file hover without names or readable data", "^hover")
 
 
+def open_manager():
+    process = subprocess.Popen(["breadbin", folder])
+    tree = ["swaymsg", "-r", "-t", "get_tree"]
+    shown = lambda: re.search(rb'"app_id": *"breadbin"', subprocess.check_output(tree))
+    scope["until"](shown, 15)
+    if not shown():
+        raise SystemExit("breadbin did not open a window")
+    # The window is there before its files are.
+    time.sleep(1)
+    return process
+
+
 binary = os.getenv("BREADWEB_TEST_BIN", smoke.parent.parent / "target/release/breadweb")
 app = subprocess.Popen([binary, "--password-store=basic", page.as_uri()])
 expect("drop page", "^ready", 15)
 time.sleep(1)
-manager = subprocess.Popen(["breadbin", folder])
-time.sleep(2)
+manager = open_manager()
 begin()
 pointer.move(120, 105)
 expect("leaving for the sidebar clears hover", "^left")
@@ -92,8 +105,7 @@ time.sleep(0.5)
 expect("a cancelled drag sends no files", "^left")
 button(0)
 manager.wait(timeout=5)
-manager = subprocess.Popen(["breadbin", folder])
-time.sleep(2)
+manager = open_manager()
 begin()
 button(0)
 expect("one file", r"^drop a café.txt:first ")
@@ -107,7 +119,41 @@ begin()
 button(0)
 expect("multiple files", r"^drop a café.txt:first,b 雪.txt:second ")
 scope["sway"]('[app_id="breadbin"] kill')
-time.sleep(0.6)
+
+
+def windows():
+    tree = json.loads(
+        subprocess.check_output(["swaymsg", "-r", "-t", "get_tree"], timeout=5)
+    )
+    found = {}
+
+    def walk(node):
+        if node.get("app_id"):
+            found[node["app_id"]] = node.get("rect")
+        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+            walk(child)
+
+    walk(tree)
+    return found
+
+
+# Wait for the manager to close, then for breadweb to finish taking over
+# the whole screen, before dragging inside its page.
+scope["until"](lambda: "breadbin" not in windows(), 10)
+if "breadbin" in windows():
+    raise SystemExit("breadbin did not close")
+seen = [None]
+
+
+def settled():
+    rect = windows().get("breadweb")
+    done = rect is not None and rect == seen[0]
+    seen[0] = rect
+    return done
+
+
+scope["until"](settled, 6)
+time.sleep(0.3)
 scope["dragging"]()
 scope["stop"](app)
 raise SystemExit(bool(scope["failures"]))
