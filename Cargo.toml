@@ -42,6 +42,15 @@ slint = { version = "~1.19", default-features = false, features = [
 ] }
 adblock = { version = "0.14.0", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 
+# Reading Chromium's cookie database and checking its keyring-encrypted values
+# before CEF opens the profile.
+aes = "0.8"
+cbc = "0.1"
+pbkdf2 = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+rusqlite = { version = "0.40", features = ["bundled"] }
+
 [build-dependencies]
 slint-build = "~1.19"
 
