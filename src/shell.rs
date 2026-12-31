@@ -2868,6 +2868,7 @@ impl Shell {
                     "Clear all",
                 ),
             ],
+            _ => Vec::new(),
         };
         for (i, item) in rows.iter().enumerate() {
             match self.setting_rows.row_data(i) {
