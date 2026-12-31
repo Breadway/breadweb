@@ -27,6 +27,9 @@ CTRL, SHIFT, ALT = 29, 42, 56
 MASKS = {CTRL: 4, SHIFT: 1, ALT: 8}
 KEYS = {
     "down": 108,
+    "left": 105,
+    "right": 106,
+    "up": 103,
     "enter": 28,
     "backspace": 14,
     "delete": 111,
