@@ -49,8 +49,13 @@ fn files(bytes: &[u8]) -> Option<Vec<String>> {
             return None;
         }
         if let Some(remote) = rest.strip_prefix("//") {
-            let (host, _) = remote.split_once('/')?;
-            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            if remote.starts_with("//") {
+                return None;
+            }
+            let (host, path) = remote.split_once('/')?;
+            if path.starts_with('/')
+                || (!host.is_empty() && !host.eq_ignore_ascii_case("localhost"))
+            {
                 return None;
             }
         }
@@ -280,13 +285,16 @@ impl Dispatch<WlDataDevice, ()> for State {
         match event {
             Event::Selection { id: Some(id) } => id.destroy(),
             Event::Enter {
-                id: Some(offer),
+                id,
                 serial,
                 surface,
                 x,
                 y,
             } => {
                 state.drag = None;
+                let Some(offer) = id else {
+                    return;
+                };
                 if surface.id().protocol_id() != state.surface
                     || !offer
                         .data::<Offer>()
@@ -347,6 +355,7 @@ mod tests {
         for invalid in [
             "https://example.org",
             "file://other/a",
+            "file://localhost//a",
             "file:relative",
             "file:////remote/file",
             "file:///foo%00bar",
