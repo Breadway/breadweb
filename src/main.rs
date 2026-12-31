@@ -2,6 +2,7 @@ mod adblock;
 mod browse;
 mod clipboard;
 mod downloads;
+mod file_drop;
 mod fields;
 mod files;
 mod gpu;
@@ -500,7 +501,11 @@ fn main() -> anyhow::Result<()> {
     }
 
     pump();
-    window.run()?;
+    window.show()?;
+    let drops = file_drop::listen(window.window());
+    slint::run_event_loop()?;
+    drop(drops);
+    window.hide()?;
 
     // CEF must see every page go before it can stop.
     shell.close_all();

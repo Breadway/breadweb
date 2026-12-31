@@ -445,6 +445,22 @@ impl Shell {
         self.pages.borrow().get(&self.shown.get()?).cloned()
     }
 
+    /// Wayland surface coordinates and Slint lengths are both logical pixels.
+    pub fn file_target(&self, x: f64, y: f64) -> Option<(Rc<Page>, f32, f32)> {
+        let window = self.window.upgrade()?;
+        let x = x as f32 - window.get_page_left();
+        let y = y as f32 - window.get_page_top();
+        if !(0.0..window.get_page_width()).contains(&x)
+            || !(0.0..window.get_page_height()).contains(&y)
+            || window.get_ask_open() || window.get_editor_open() || window.get_menu_open()
+            || window.get_question_open() || window.get_popup_open() || window.get_find_open()
+            || self.passwords.is_open() || self.passkeys.is_open() || window.global::<Library>().get_open()
+        {
+            return None;
+        }
+        Some((self.page()?, x, y))
+    }
+
     pub fn open(self: &Rc<Self>, url: &str) {
         self.state.borrow_mut().add_tab(url, None, true);
         self.show();

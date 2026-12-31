@@ -838,6 +838,7 @@ dependencies = [
  "slint-build",
  "tokio",
  "url",
+ "wayland-client",
  "zeroize",
 ]
 
