@@ -29,8 +29,21 @@ jobs:
         run: |
           scripts/build.sh test --workspace --locked
           scripts/build.sh build --release --workspace --locked
+      - name: install cargo-about
+        env:
+          RUSTUP_TOOLCHAIN: 1.97.1
+        run: cargo install cargo-about --locked --version 0.9.3
+
+      - name: generate third-party notices
+        env:
+          RUSTUP_TOOLCHAIN: 1.97.1
+        run: cargo about generate --locked --config about.toml --output-file THIRD_PARTY_NOTICES.txt about.hbs
+
       - name: Collect the files
-        run: scripts/stage-bakery.sh dist target
+        run: |
+          scripts/stage-bakery.sh dist target
+          cp "LICENSE" dist/
+          cp "THIRD_PARTY_NOTICES.txt" dist/
       - name: Keep debug symbols
         run: |
           mkdir symbols

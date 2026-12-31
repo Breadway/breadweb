@@ -2829,7 +2829,7 @@ impl Shell {
                     settings.copy_codes,
                 ),
             ],
-            _ => vec![
+            3 => vec![
                 button(
                     "import",
                     "Import bookmarks",
@@ -2868,6 +2868,7 @@ impl Shell {
                     "Clear all",
                 ),
             ],
+            _ => Vec::new(),
         };
         for (i, item) in rows.iter().enumerate() {
             match self.setting_rows.row_data(i) {
