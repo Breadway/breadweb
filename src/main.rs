@@ -8,6 +8,7 @@ mod files;
 mod gpu;
 mod history;
 mod icons;
+mod keyguard;
 mod keys;
 mod notes;
 mod passkey;
@@ -369,6 +370,11 @@ fn main() -> anyhow::Result<()> {
     report_panics();
 
     let profile = profile()?;
+    let command_line: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = keyguard::ensure_profile_opens(&profile, &command_line) {
+        keyguard::tell_user(&error.to_string());
+        std::process::exit(1);
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
