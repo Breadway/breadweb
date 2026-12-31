@@ -29,6 +29,7 @@ KEYS = {
     "down": 108,
     "enter": 28,
     "backspace": 14,
+    "delete": 111,
     "end": 107,
     "tab": 15,
     "esc": 1,

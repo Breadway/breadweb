@@ -216,6 +216,9 @@ try:
     pointer.tap("w", CTRL)
     time.sleep(1)
     expect("closing its last tab goes back", r"from-outside", 5)
+    text = screen_text("240x1200+0+0")
+    if text is not None:
+        check("closing Private forgets its download rows", "secretpage" not in text, text)
     pointer.tap("f", CTRL)
     text = screen_text("420x65+1495+12")
     if text is not None:
@@ -227,6 +230,9 @@ try:
     pointer.tap("enter")
     expect("a new private space knows nothing", r"^stranger /again-secretpage", 8)
     time.sleep(1)
+    text = screen_text("240x1200+0+0")
+    if text is not None:
+        check("a new private space has no old download rows", "secretpage" not in text, text)
     ask(type="open", url=here + "/late.bin")
     time.sleep(2)
     pointer.tap("w", CTRL)

@@ -161,8 +161,10 @@ pub struct Shell {
     icon_timer: Timer,
     /// The newest is first.
     saves: RefCell<Vec<Save>>,
-    /// The ones from private spaces, which the desktop is not told about.
-    private_saves: RefCell<HashSet<PathBuf>>,
+    /// The ones from private spaces, with the space each came from.
+    private_saves: RefCell<HashMap<PathBuf, Id>>,
+    /// Records cleared while the transfer kept going.
+    forgotten_saves: RefCell<HashSet<PathBuf>>,
     save_rows: Rc<VecModel<SaveItem>>,
     said: Timer,
 }
@@ -261,6 +263,7 @@ impl Shell {
             icon_timer: Timer::default(),
             saves: RefCell::default(),
             private_saves: RefCell::default(),
+            forgotten_saves: RefCell::default(),
             save_rows: Rc::default(),
             said: Timer::default(),
             find_first: Cell::default(),
@@ -480,7 +483,7 @@ impl Shell {
             Request::Pause { on } => {
                 let private = self.private_saves.borrow();
                 for save in self.saves.borrow().iter() {
-                    let known = save.how == How::Running && !private.contains(&save.path);
+                    let known = save.how == How::Running && !private.contains_key(&save.path);
                     if known && on {
                         web::pause_saving(&save.path);
                     } else if known {
@@ -611,6 +614,7 @@ impl Shell {
             }
         }
         self.refresh();
+        self.draw_saves();
     }
 
     fn listener(self: &Rc<Self>, id: Id) -> Listener {
@@ -763,14 +767,12 @@ impl Shell {
                 return;
             }
             Event::Saving(save) => {
-                // A tab that was closed can no longer say that it was private.
-                let known = self.saves.borrow().iter().any(|s| s.path == save.path);
-                let private = if known {
-                    self.private_saves.borrow().contains(&save.path)
-                } else {
-                    self.private(id) || self.state.borrow().tab(id).is_none()
-                };
-                return self.saving(save, private);
+                let home = self
+                    .state
+                    .borrow()
+                    .home_of(id)
+                    .map(|space| (space.id, space.private));
+                return self.saving(save, home);
             }
             Event::Passkey(message) => {
                 let page = self.pages.borrow().get(&id).cloned();
@@ -910,6 +912,7 @@ impl Shell {
                 self.state.borrow_mut().remove_space(home);
                 self.logins.borrow_mut().remove(&home);
                 self.private_zooms.borrow_mut().clear();
+                self.forget_private_saves(home);
             }
         } else if let (Some(home), Some(tab)) = (home, gone) {
             let mut closed = self.closed.borrow_mut();
@@ -1388,19 +1391,77 @@ impl Shell {
         self.state.borrow().is_private(tab)
     }
 
-    fn saving(&self, save: Save, private: bool) {
-        if private {
-            self.private_saves.borrow_mut().insert(save.path.clone());
-        } else {
-            // The name may be free again after a private download.
+    fn saving(&self, save: Save, home: Option<(Id, bool)>) {
+        let known = self.saves.borrow().iter().any(|s| s.path == save.path);
+        {
+            let mut private = self.private_saves.borrow_mut();
+            match home {
+                Some((space, true)) if known || save.how == How::Running => {
+                    private.insert(save.path.clone(), space);
+                }
+                Some((_, false)) => {
+                    // The name may be free again after a private download.
+                    private.remove(&save.path);
+                }
+                _ => {}
+            }
+        }
+        let owner = self.private_saves.borrow().get(&save.path).copied();
+        if let Some(space) = owner
+            && save.how != How::Running
+            && !self.state.borrow().spaces.iter().any(|s| s.id == space)
+        {
+            // It finished after its private space was gone.
             self.private_saves.borrow_mut().remove(&save.path);
+            self.forgotten_saves.borrow_mut().remove(&save.path);
+            self.saves.borrow_mut().retain(|old| old.path != save.path);
+            self.draw_saves();
+            return;
+        }
+        let forgotten = self.forgotten_saves.borrow().contains(&save.path);
+        if !known && forgotten {
+            let fresh = save.how == How::Running && save.received == 0 && home.is_some();
+            if !fresh {
+                if save.how != How::Running {
+                    self.forgotten_saves.borrow_mut().remove(&save.path);
+                    self.private_saves.borrow_mut().remove(&save.path);
+                }
+                return;
+            }
+            self.forgotten_saves.borrow_mut().remove(&save.path);
+        }
+        let forgotten = self.forgotten_saves.borrow().contains(&save.path);
+        if !known && home.is_none() {
+            return;
+        }
+        if !known && save.how == How::Failed {
+            if matches!(home, Some((_, false))) && owner.is_none() && !forgotten {
+                // One that was dismissed is still told about once, as it stops.
+                self.downloads.borrow_mut().update(&save);
+            } else if owner.is_some() {
+                self.private_saves.borrow_mut().remove(&save.path);
+            }
+            return;
+        }
+        if owner.is_none() && !forgotten {
             self.downloads.borrow_mut().update(&save);
         }
         let mut saves = self.saves.borrow_mut();
         match saves.iter_mut().find(|s| s.path == save.path) {
+            Some(_) if forgotten && save.how != How::Running => {
+                saves.retain(|s| s.path != save.path);
+                drop(saves);
+                self.forgotten_saves.borrow_mut().remove(&save.path);
+                self.draw_saves();
+                if self.window.upgrade().is_some_and(|w| {
+                    let ui = w.global::<Library>();
+                    ui.get_open() && ui.get_mode() == "downloads"
+                }) {
+                    self.refresh_library();
+                }
+                return;
+            }
             Some(old) => *old = save,
-            // One that was dismissed is still told about once, as it stops.
-            None if save.how == How::Failed => return,
             None => saves.insert(0, save),
         }
         drop(saves);
@@ -1413,13 +1474,60 @@ impl Shell {
         }
     }
 
+    /// Downloads whose rows belong to the space that is showing now.
+    fn visible_saves(&self) -> Vec<Save> {
+        let state = self.state.borrow();
+        let active = state.space();
+        let private = self.private_saves.borrow();
+        self.saves
+            .borrow()
+            .iter()
+            .filter(|save| match private.get(&save.path) {
+                Some(space) => *space == active.id,
+                None => !active.private,
+            })
+            .take(4)
+            .cloned()
+            .collect()
+    }
+
+    fn clear_download_records(&self, selected: Option<&Path>) {
+        let private = self.private_saves.borrow();
+        let mut forgotten = self.forgotten_saves.borrow_mut();
+        self.saves.borrow_mut().retain(|save| {
+            if private.contains_key(&save.path) || selected.is_some_and(|path| path != save.path) {
+                return true;
+            }
+            if save.how == How::Running {
+                forgotten.insert(save.path.clone());
+                return true;
+            }
+            false
+        });
+        drop(forgotten);
+        drop(private);
+        self.draw_saves();
+    }
+
+    fn forget_private_saves(&self, space: Id) {
+        let mut private = self.private_saves.borrow_mut();
+        self.saves.borrow_mut().retain(|save| {
+            if private.get(&save.path) == Some(&space) && save.how != How::Running {
+                private.remove(&save.path);
+                self.forgotten_saves.borrow_mut().remove(&save.path);
+                return false;
+            }
+            true
+        });
+    }
+
     /// Tell the desktop what is being downloaded.
     fn tell_saves(&self) {
         let private = self.private_saves.borrow();
         let saves = self.saves.borrow();
         let running = saves
             .iter()
-            .filter(|s| s.how == How::Running && !private.contains(&s.path));
+            .filter(|s| s.how == How::Running && !private.contains_key(&s.path));
         let all: Vec<_> = running
             .map(|s| {
                 serde_json::json!({
@@ -1432,7 +1540,7 @@ impl Shell {
     }
 
     fn toggle_save_pause(&self, i: usize) {
-        let save = self.saves.borrow().get(i).cloned();
+        let save = self.visible_saves().get(i).cloned();
         if let Some(save) = save.filter(|s| s.how == How::Running) {
             if save.paused {
                 crate::web::resume_saving(&save.path);
@@ -1444,8 +1552,8 @@ impl Shell {
 
     fn draw_saves(&self) {
         self.tell_saves();
-        let saves = self.saves.borrow();
-        let items = saves.iter().take(4).map(|s| SaveItem {
+        let saves = self.visible_saves();
+        let items = saves.into_iter().map(|s| SaveItem {
             name: s.name().into(),
             note: s.note().into(),
             progress: s.progress(),
@@ -1467,25 +1575,31 @@ impl Shell {
     }
 
     fn open_save(&self, i: usize) {
-        if let Some(save) = self.saves.borrow().get(i).filter(|s| s.how == How::Done) {
+        if let Some(save) = self.visible_saves().get(i).filter(|s| s.how == How::Done) {
             saves::show(&save.path);
         }
     }
 
     fn show_save(&self, i: usize) {
-        if let Some(folder) = self.saves.borrow().get(i).and_then(|s| s.path.parent()) {
-            saves::show(folder);
+        if let Some(folder) = self
+            .visible_saves()
+            .get(i)
+            .and_then(|s| s.path.parent().map(Path::to_path_buf))
+        {
+            saves::show(&folder);
         }
     }
 
-    /// Take a file off the list, and stop it if it is not finished.
+    /// Cancel or dismiss one row. Only cancel stops a running transfer.
     fn dismiss_save(&self, i: usize) {
-        if i >= self.saves.borrow().len() {
+        let Some(save) = self.visible_saves().get(i).cloned() else {
             return;
-        }
-        let save = self.saves.borrow_mut().remove(i);
+        };
+        self.saves.borrow_mut().retain(|old| old.path != save.path);
         if save.how == How::Running {
             web::stop_saving(&save.path);
+        } else {
+            self.private_saves.borrow_mut().remove(&save.path);
         }
         self.draw_saves();
     }
@@ -2632,19 +2746,13 @@ impl Shell {
                 .remove(&url)
                 .map(|(at, visit)| RemovedEntry::Visit(at, visit)),
             Some(LibraryChoice::Path(path)) if mode == "downloads" => {
-                let active = self
-                    .saves
-                    .borrow()
-                    .iter()
-                    .any(|save| save.path == path && save.how == How::Running);
-                if active {
-                    ui.set_status("Cancel the active download before removing its record".into());
-                    return;
-                }
-                self.downloads
+                let removed = self
+                    .downloads
                     .borrow_mut()
                     .remove(&path.to_string_lossy())
-                    .map(|(at, download)| RemovedEntry::Download(at, download))
+                    .map(|(at, download)| RemovedEntry::Download(at, download));
+                self.clear_download_records(Some(&path));
+                removed
             }
             _ => None,
         };
@@ -2704,10 +2812,7 @@ impl Shell {
             self.bookmarks.borrow_mut().clear();
         } else if mode == "downloads" {
             self.downloads.borrow_mut().clear();
-            let count = self.saves.borrow().len();
-            for _ in 0..count {
-                self.dismiss_save(0);
-            }
+            self.clear_download_records(None);
         }
         if let Some(error) = self.bookmarks.borrow_mut().take_error() {
             self.say(&error);
@@ -3070,10 +3175,7 @@ impl Shell {
         if what == "all" {
             done.push("downloads");
             self.downloads.borrow_mut().clear();
-            let count = self.saves.borrow().len();
-            for _ in 0..count {
-                self.dismiss_save(0);
-            }
+            self.clear_download_records(None);
         }
         if let Some(window) = self.window.upgrade() {
             let message = if done.is_empty() {
@@ -3279,6 +3381,7 @@ impl Shell {
             // Its folder is still in use, so it goes at the next start.
             self.logins.borrow_mut().remove(&id);
             self.private_zooms.borrow_mut().clear();
+            self.forget_private_saves(id);
         }
         self.close_panels();
         self.show();

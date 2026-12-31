@@ -1081,7 +1081,7 @@ export component MainWindow inherits Window {
                         }
                         if save.running: IconButton { x: parent.width - 104px; icon: save.paused ? "play" : "pause"; label: save.paused ? "Resume" : "Pause"; clicked => { root.save-paused(i); } }
                         IconButton { x: parent.width - 70px; icon: "folder"; label: "Show in folder"; clicked => { root.save-folder(i); } }
-                        IconButton { x: parent.width - 36px; icon: "x"; label: save.running ? "Stop" : "Dismiss"; clicked => { root.save-dismissed(i); } }
+                        IconButton { x: parent.width - 36px; icon: "x"; label: save.running ? "Cancel" : "Dismiss"; clicked => { root.save-dismissed(i); } }
                         if save.running: Rectangle {
                             x: 0;
                             y: parent.height - 3px;
