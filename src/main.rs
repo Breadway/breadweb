@@ -2,8 +2,8 @@ mod adblock;
 mod browse;
 mod clipboard;
 mod downloads;
-mod file_drop;
 mod fields;
+mod file_drop;
 mod files;
 mod gpu;
 mod history;
@@ -502,7 +502,7 @@ fn main() -> anyhow::Result<()> {
 
     pump();
     window.show()?;
-    let drops = file_drop::listen(window.window());
+    let drops = file_drop::listen(window.window(), shell.clone());
     slint::run_event_loop()?;
     drop(drops);
     window.hide()?;

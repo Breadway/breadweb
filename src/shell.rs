@@ -522,9 +522,15 @@ impl Shell {
         let y = y as f32 - window.get_page_top();
         if !(0.0..window.get_page_width()).contains(&x)
             || !(0.0..window.get_page_height()).contains(&y)
-            || window.get_ask_open() || window.get_editor_open() || window.get_menu_open()
-            || window.get_question_open() || window.get_popup_open() || window.get_find_open()
-            || self.passwords.is_open() || self.passkeys.is_open() || window.global::<Library>().get_open()
+            || window.get_ask_open()
+            || window.get_editor_open()
+            || window.get_menu_open()
+            || window.get_question_open()
+            || window.get_popup_open()
+            || window.get_find_open()
+            || self.passwords.is_open()
+            || self.passkeys.is_open()
+            || window.global::<Library>().get_open()
         {
             return None;
         }

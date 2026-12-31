@@ -264,6 +264,8 @@ pub struct Page {
     clicks: Cell<Clicks>,
     /// A page drag that has not dropped or ended yet.
     drag: RefCell<Option<Dragging>>,
+    /// Invalidates pending file transfers when a tab changes or navigates.
+    pub file_epoch: Cell<u64>,
     /// A page asked to copy, and is still waiting for the answer to that.
     copying: Cell<bool>,
     /// Messages from Chromium's own debugging protocol, and their numbers.
@@ -338,6 +340,7 @@ impl Page {
             buttons: Cell::default(),
             clicks: Cell::default(),
             drag: RefCell::default(),
+            file_epoch: Cell::default(),
             shown: Cell::default(),
             closing: Cell::default(),
             saving: RefCell::default(),
@@ -520,6 +523,7 @@ impl Page {
     }
 
     pub fn hide(&self) {
+        self.file_epoch.set(self.file_epoch.get() + 1);
         self.shown.set(false);
         self.paused.set(false);
         self.buttons.set(0);
@@ -1174,6 +1178,43 @@ impl Page {
         }
     }
 
+    /// CEF fixes the drag data at enter. Advertise Files with an inert name,
+    /// then replace that drag with the actual files only after a Wayland drop.
+    pub fn file_over(&self, x: f32, y: f32, enter: bool) {
+        if let Some(host) = self.host() {
+            let event = self.mouse(x, y, 0);
+            let copy = cef::sys::cef_drag_operations_mask_t::DRAG_OPERATION_COPY.into();
+            if enter && let Some(mut data) = drag_data_create() {
+                data.add_file(Some(&"/dev/null/file".into()), None);
+                host.drag_target_drag_enter(Some(&mut data), Some(&event), copy);
+            }
+            host.drag_target_drag_over(Some(&event), copy);
+        }
+    }
+
+    pub fn file_leave(&self) {
+        if let Some(host) = self.host() {
+            host.drag_target_drag_leave();
+        }
+    }
+
+    pub fn file_drop(&self, x: f32, y: f32, paths: &[String]) {
+        let (Some(host), Some(mut data)) = (self.host(), drag_data_create()) else {
+            return;
+        };
+        for path in paths {
+            data.add_file(Some(&path.as_str().into()), None);
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.invoke_focus_page();
+        }
+        let event = self.mouse(x, y, 0);
+        let copy = cef::sys::cef_drag_operations_mask_t::DRAG_OPERATION_COPY.into();
+        host.drag_target_drag_enter(Some(&mut data), Some(&event), copy);
+        host.drag_target_drag_over(Some(&event), copy);
+        host.drag_target_drop(Some(&event));
+    }
+
     fn mouse(&self, x: f32, y: f32, modifiers: u32) -> MouseEvent {
         MouseEvent {
             x: x as i32,
@@ -1705,6 +1746,12 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition: TransitionType) {
+            if frame.is_some_and(|frame| frame.is_main() != 0) {
+                self.page.file_epoch.set(self.page.file_epoch.get() + 1);
+            }
+        }
+
         fn on_load_end(
             &self,
             _browser: Option<&mut Browser>,
