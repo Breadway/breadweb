@@ -120,10 +120,16 @@ class Account:
             sys.exit(f"{path}: {error.code} {error.read()[:400]}")
         return json.loads(text) if text else {}
 
+    def user_id(self):
+        claims = self.token.split(".")[1]
+        claims += "=" * (-len(claims) % 4)
+        return json.loads(base64.urlsafe_b64decode(claims))["sub"]
+
     def login(self, name, uri, user, password, code=None, match=None, guarded=False):
         own = lambda text: seal(text, self.keys)
         return {
             "type": 1,
+            "encryptedFor": self.user_id(),
             "name": own(name),
             "notes": None,
             "favorite": False,
@@ -248,7 +254,7 @@ def main():
 
     own = lambda text: seal(text, account.keys)
     item = lambda kind, name, **more: {
-        "type": kind, "name": own(name), "notes": None, "favorite": False, "reprompt": 0, **more
+        "type": kind, "encryptedFor": account.user_id(), "name": own(name), "notes": None, "favorite": False, "reprompt": 0, **more
     }
     card = {
         "cardholderName": own("C Rumb"), "brand": own("Visa"), "number": own("4111 1111 1111 1234"),
@@ -583,7 +589,7 @@ def main():
         "credentialId", "keyType", "keyAlgorithm", "keyCurve", "keyValue", "rpId", "counter", "discoverable")}
     seen["login"]["fido2Credentials"] = [{**passkey, "creationDate": "2026-01-01T00:00:00.000Z"}]
     keep = ("type", "name", "notes", "favorite", "reprompt", "login")
-    account.send(f"/api/ciphers/{ids['Guarded']}", {n: seen[n] for n in keep}, "PUT")
+    account.send(f"/api/ciphers/{ids['Guarded']}", {**{n: seen[n] for n in keep}, "encryptedFor": account.user_id()}, "PUT")
     change = dict(id=ids["Guarded"], name="Guarded", user="richer", secret="s3cret-more")
     check("changing a guarded login needs the master password",
           vault.ask("save", **change) == {"error": "guarded"})
