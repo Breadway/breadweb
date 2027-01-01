@@ -239,29 +239,52 @@ def tree_hash(path):
     return h.hexdigest()
 
 
-def replace_key(secret):
+def replace_keys(items):
     import secretstorage
 
     conn = secretstorage.dbus_init()
     coll = secretstorage.get_default_collection(conn)
     if coll.is_locked():
         coll.unlock()
-    for item in coll.get_all_items():
+    for item in list(coll.get_all_items()):
         if (
             item.get_attributes().get("xdg:schema")
             == "chrome_libsecret_os_crypt_password_v2"
         ):
             item.delete()
-    coll.create_item(
-        label="Chromium Safe Storage",
-        attributes={
-            "application": "chromium",
-            "xdg:schema": "chrome_libsecret_os_crypt_password_v2",
-        },
-        secret=secret,
-        replace=True,
-    )
+    for label, application, secret in items:
+        coll.create_item(
+            label=label,
+            attributes={
+                "application": application,
+                "xdg:schema": "chrome_libsecret_os_crypt_password_v2",
+            },
+            secret=secret,
+            replace=True,
+        )
     conn.close()
+
+
+def replace_key(secret):
+    replace_keys([("Chromium Safe Storage", "chromium", secret)])
+
+
+def chromium_key_secret():
+    import secretstorage
+
+    conn = secretstorage.dbus_init()
+    coll = secretstorage.get_default_collection(conn)
+    if coll.is_locked():
+        coll.unlock()
+    secrets = [
+        item.get_secret()
+        for item in coll.get_all_items()
+        if item.get_attributes().get("xdg:schema")
+        == "chrome_libsecret_os_crypt_password_v2"
+    ]
+    conn.close()
+    check("exactly one Chromium key is stored", len(secrets) == 1, len(secrets))
+    return secrets[0]
 
 
 def main():
@@ -287,7 +310,10 @@ def main():
     close_window(app, log)
 
     # Corrupt profile databases must fail closed, not be opened unchecked.
-    for label, rel in (("Cookies", "Default/Cookies"), ("Login Data", "Default/Login Data")):
+    for label, rel in (
+        ("Cookies", "Default/Cookies"),
+        ("Login Data", "Default/Login Data"),
+    ):
         broken = profile_path("corrupt-" + label.replace(" ", "-").lower())
         os.makedirs(os.path.dirname(os.path.join(broken, rel)), exist_ok=True)
         with open(os.path.join(broken, rel), "wb") as f:
@@ -301,7 +327,9 @@ def main():
             "left unchanged" in text and "Could not safely check" in text,
             text[-500:],
         )
-        check(f"no window opened for corrupt {label}", "breadweb" not in title(), title())
+        check(
+            f"no window opened for corrupt {label}", "breadweb" not in title(), title()
+        )
         check(f"the corrupt {label} profile is unchanged", tree_hash(broken) == before)
 
     # The main profile is written with a real keyring key.
@@ -312,6 +340,7 @@ def main():
     rc, _ = close_window(app, log)
     check("the keyring cookie is v11", len(v11(profile)) == 1, cookies(profile))
     saved = len(v11(profile))
+    real_key_secret = chromium_key_secret()
 
     # Without a keyring service, breadweb refuses before CEF opens the
     # profile, says why, and leaves every file unchanged.
@@ -333,9 +362,7 @@ def main():
 
     # Starting the keyring slowly must not lock the user out, and the saved
     # cookie still works once the keyring is ready.
-    starter = threading.Thread(
-        target=start_keyring, kwargs={"delay": 2.5}, daemon=True
-    )
+    starter = threading.Thread(target=start_keyring, kwargs={"delay": 2.5}, daemon=True)
     starter.start()
     app, log = launch(profile, here + "/check")
     expect("a slow keyring still opens the profile", r"^known /check", 20)
@@ -375,6 +402,25 @@ def main():
         len(v11(profile)) == saved,
         cookies(profile),
     )
+    stop_keyring()
+
+    # Another app's Chromium keyring item can come before the profile's own
+    # key; the guard must keep looking instead of refusing on the first one.
+    start_keyring()
+    replace_keys(
+        [
+            ("Teams Safe Storage", "teams-for-linux", b"another-made-up-key-here="),
+            ("Chromium Safe Storage", "chromium", real_key_secret),
+        ]
+    )
+    app, log = launch(profile, here + "/check")
+    expect(
+        "a decoy Chromium key item before the real key does not lock us out",
+        r"^known /check",
+        15,
+    )
+    rc, _ = close_window(app, log)
+    check("the decoy key run closes normally", rc == 0, rc)
     stop_keyring()
 
     # A locked keyring must not open the profile or change its files.
