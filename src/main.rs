@@ -376,17 +376,7 @@ fn main() -> anyhow::Result<()> {
     adblock::set_profile(&profile);
     permissions::init(&profile);
 
-    let look = theme::Watch::new();
-    look.apply(&window);
-    let looking = Timer::default();
-    let weak = window.as_weak();
-    looking.start(TimerMode::Repeated, Duration::from_secs(2), move || {
-        if let Some(window) = weak.upgrade() {
-            look.apply(&window);
-        }
-    });
-
-    theme::follow_motion(&window);
+    let _look = theme::follow(&window);
 
     let shell = Shell::new(&window, profile)?;
     connect(&window, &shell);

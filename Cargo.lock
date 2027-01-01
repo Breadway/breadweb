@@ -792,6 +792,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bread-ui"
+version = "0.1.0"
+source = "git+https://git.breadway.dev/Breadway/bread-ecosystem?tag=bread-ui-v0.1.0#a612dcb105459a066f90b1e71c43df16cd88744f"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "breadweb"
 version = "0.1.0"
 dependencies = [
@@ -800,6 +808,7 @@ dependencies = [
  "ash",
  "ashpd",
  "base64 0.22.1",
+ "bread-ui",
  "cef",
  "humantime",
  "image",

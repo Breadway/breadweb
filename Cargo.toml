@@ -12,6 +12,7 @@ repository = "https://github.com/Breadway/breadweb"
 publish = false
 
 [dependencies]
+bread-ui = { git = "https://git.breadway.dev/Breadway/bread-ecosystem", tag = "bread-ui-v0.1.0" }
 anyhow = "1"
 base64 = "0.22"
 humantime = "2"
