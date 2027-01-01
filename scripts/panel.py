@@ -139,7 +139,7 @@ def main():
     own = lambda text: vault["seal"](text, account.keys)
     card = {"cardholderName": own("C Rumb"), "brand": own("Visa"), "number": own("4111111111111234"),
             "expMonth": own("4"), "expYear": own("2030"), "code": own("987")}
-    account.add([{"type": 3, "name": own("Bread card"), "notes": None, "favorite": False, "reprompt": 0, "card": card}])
+    account.add([{"type": 3, "encryptedFor": account.user_id(), "name": own("Bread card"), "notes": None, "favorite": False, "reprompt": 0, "card": card}])
 
     keys = Input()
     log = open(home + "/breadweb.log", "w")

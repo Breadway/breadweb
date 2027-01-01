@@ -4,6 +4,7 @@
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
 use rbw::pwgen::{Type, pwgen};
 use reqwest::{Client, RequestBuilder, StatusCode, redirect::Policy};
 use serde::Deserialize;
@@ -30,6 +31,33 @@ const KEPT: [&str; 12] = [
 /// How many old passwords Bitwarden keeps.
 const HISTORY: usize = 5;
 
+/// The access token names the user in its `sub` claim. Vaultwarden 1.37 wants
+/// that id in `encryptedFor` on every cipher it is told to write; 1.38 still
+/// checks it when it is there.
+fn user_id(token: &str) -> Result<String> {
+    let payload = token
+        .split('.')
+        .nth(1)
+        .context("the server's token is not a JWT")?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .context("the server's token is not a JWT")?;
+    let claims: Value =
+        serde_json::from_slice(&bytes).context("the server's token is not a JWT")?;
+    claims
+        .get("sub")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .context("the server's token does not name the user")
+}
+
+/// Says which user a cipher body is encrypted for.
+fn for_user(mut body: Value, user: &str) -> Value {
+    body["encryptedFor"] = Value::String(user.to_owned());
+    body
+}
+
 /// A login on its way to the server. All of its texts are encrypted.
 pub struct Draft {
     pub server: String,
@@ -49,13 +77,14 @@ impl Draft {
             .timeout(Duration::from_secs(30))
             .build()?;
         let all = format!("{}/ciphers", self.server);
+        let user = user_id(token)?;
         let Some(id) = &self.id else {
-            ask(client.post(all).json(&self.fresh()), token).await?;
+            ask(client.post(all).json(&for_user(self.fresh(), &user)), token).await?;
             return Ok(());
         };
         let one = format!("{all}/{id}");
         let now = ask(client.get(&one), token).await?;
-        let changed = self.change(now)?;
+        let changed = for_user(self.change(now)?, &user);
         ask(client.put(one).json(&changed), token).await?;
         Ok(())
     }
@@ -156,12 +185,17 @@ impl ItemDraft {
             .redirect(Policy::none())
             .timeout(Duration::from_secs(30))
             .build()?;
+        let user = user_id(token)?;
         match &self.id {
-            None => ask(client.post(&self.all).json(&self.fresh()?), token).await?,
+            None => {
+                let body = for_user(self.fresh()?, &user);
+                ask(client.post(&self.all).json(&body), token).await?
+            }
             Some(id) => {
                 let one = format!("{}/{id}", self.all);
                 let now = ask(client.get(&one), token).await?;
-                ask(client.put(one).json(&self.change(now)?), token).await?
+                let changed = for_user(self.change(now)?, &user);
+                ask(client.put(one).json(&changed), token).await?
             }
         };
         Ok(())
@@ -342,6 +376,7 @@ impl Draft {
             .timeout(Duration::from_secs(30))
             .build()?;
         let all = format!("{server}/ciphers");
+        let user = user_id(token)?;
         if let Some(id) = id {
             let one = format!("{all}/{id}");
             let mut now = ask(client.get(&one), token).await?;
@@ -357,6 +392,7 @@ impl Draft {
                 }
             }
             changed.insert("lastKnownRevisionDate".into(), now["revisionDate"].take());
+            changed.insert("encryptedFor".into(), Value::String(user));
             let mut login = changed["login"].clone();
             let Some(login) = login.as_object_mut() else {
                 bail!("that is not a login");
@@ -376,6 +412,7 @@ impl Draft {
                 "type": 1,
                 "folderId": null,
                 "organizationId": null,
+                "encryptedFor": user,
                 "name": new_name,
                 "notes": null,
                 "favorite": false,
@@ -408,6 +445,7 @@ impl Draft {
             .timeout(Duration::from_secs(30))
             .build()?;
         let one = format!("{server}/ciphers/{id}");
+        let user = user_id(token)?;
         let mut now = ask(client.get(&one), token).await?;
         ensure!(
             now["key"].as_str() == key_check,
@@ -420,6 +458,7 @@ impl Draft {
             }
         }
         changed.insert("lastKnownRevisionDate".into(), now["revisionDate"].take());
+        changed.insert("encryptedFor".into(), Value::String(user));
         let Some(login) = changed.get_mut("login").and_then(Value::as_object_mut) else {
             bail!("that is not a login");
         };
@@ -637,5 +676,140 @@ mod tests {
         assert!(one.chars().any(|c| c.is_ascii_digit()));
         assert!(one.chars().any(|c| c.is_ascii_uppercase()));
         assert_ne!(*one, *generate(Style::Groups, None));
+    }
+
+    #[test]
+    fn a_saved_cipher_names_the_user_it_is_for() {
+        use base64::Engine as _;
+        let id = "0dfc4a8e-6d5a-4b7e-9d3c-1a2b3c4d5e6f";
+        let token = format!(
+            "eyJhbGciOiJSUzI1NiJ9.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(json!({ "sub": id, "email": "a@b.c" }).to_string())
+        );
+        assert_eq!(user_id(&token).unwrap(), id);
+
+        let body = for_user(json!({ "type": 1, "name": "n" }), id);
+        assert_eq!(body["encryptedFor"], json!(id));
+        assert_eq!(body["type"], json!(1));
+        assert_eq!(body["name"], json!("n"));
+
+        assert!(user_id("not a token").is_err());
+        let missing = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(json!({ "email": "a@b.c" }).to_string());
+        assert!(user_id(&format!("h.{missing}.s")).is_err());
+    }
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, Value) {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..read]);
+            let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&raw[..end]);
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if raw.len() >= end + 4 + length {
+                let body = if length == 0 {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&raw[end + 4..end + 4 + length]).unwrap()
+                };
+                return (head.to_string(), body);
+            }
+        }
+        panic!("the request ended early");
+    }
+
+    async fn answer(stream: &mut tokio::net::TcpStream, body: &str) {
+        use tokio::io::AsyncWriteExt;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    }
+
+    fn user_token(id: &str) -> String {
+        let claims = json!({ "sub": id }).to_string();
+        format!(
+            "h.{}.s",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
+        )
+    }
+
+    #[tokio::test]
+    async fn creating_a_login_sends_the_user_it_is_for() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let id = "0dfc4a8e-6d5a-4b7e-9d3c-1a2b3c4d5e6f";
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (head, body) = read_request(&mut stream).await;
+            answer(&mut stream, "{}").await;
+            (head, body)
+        });
+        let draft = Draft {
+            server: format!("http://{address}"),
+            id: None,
+            key: None,
+            name: "name".into(),
+            user: "user".into(),
+            secret: Some("secret".into()),
+            site: Some("site".into()),
+        };
+        draft.send(&user_token(id)).await.unwrap();
+        let (head, body) = server.await.unwrap();
+        assert!(head.starts_with("POST /ciphers "), "{head}");
+        assert_eq!(body["encryptedFor"], json!(id));
+        assert_eq!(body["type"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn changing_a_login_sends_the_user_it_is_for() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let id = "0dfc4a8e-6d5a-4b7e-9d3c-1a2b3c4d5e6f";
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (get, _) = read_request(&mut stream).await;
+            answer(
+                &mut stream,
+                r#"{"type":1,"key":null,"login":{},"revisionDate":"r"}"#,
+            )
+            .await;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (put, body) = read_request(&mut stream).await;
+            answer(&mut stream, "{}").await;
+            (get, put, body)
+        });
+        let draft = Draft {
+            server: format!("http://{address}"),
+            id: Some("one".into()),
+            key: None,
+            name: "name".into(),
+            user: "user".into(),
+            secret: Some("secret".into()),
+            site: Some("site".into()),
+        };
+        draft.send(&user_token(id)).await.unwrap();
+        let (get, put, body) = server.await.unwrap();
+        assert!(get.starts_with("GET /ciphers/one "), "{get}");
+        assert!(put.starts_with("PUT /ciphers/one "), "{put}");
+        assert_eq!(body["encryptedFor"], json!(id));
     }
 }
