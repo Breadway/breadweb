@@ -301,7 +301,8 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
         page.button(button, down, x, y, modifiers);
     });
     // Slint converts line deltas to pixels before hit testing. Keep the raw
-    // notches for page scrolls, but let Slint handle pixel scaling and routing.
+    // notches for wheel scrolls. Pixel deltas are trackpad gestures, which
+    // GTK and browser apps scale up before scrolling the page.
     let notches = std::rc::Rc::new(Cell::new(None));
     let pending = notches.clone();
     let physical = std::rc::Rc::new(Cell::new(None));
@@ -331,7 +332,7 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
         if let Some(page) = shell.and_then(|s| s.page()) {
             let (dx, dy) = match notches.take() {
                 Some((x, y)) => (x * 120.0, y * 120.0),
-                None => (dx, dy),
+                None => (dx * 2.5, dy * 2.5),
             };
             page.scrolled(x, y, dx, dy, flags(&modifiers));
         }
