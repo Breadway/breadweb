@@ -88,8 +88,9 @@ class Input:
             0,
             struct.pack("II", seat, self.pointer),
         )
+        layout = os.environ.get("BREADWEB_TEST_LAYOUT", "us")
         keymap = (
-            subprocess.check_output(["xkbcli", "compile-keymap", "--layout", "us"])
+            subprocess.check_output(["xkbcli", "compile-keymap", "--layout", layout])
             + b"\0"
         )
         fd = os.memfd_create("keymap")
