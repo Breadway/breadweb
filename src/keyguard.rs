@@ -108,7 +108,7 @@ pub fn ensure_profile_opens(profile: &Path, args: &[String]) -> Result<()> {
         ));
     }
 
-    let secret = match resolve_secret() {
+    let secret = match resolve_secret(&keys) {
         Ok(secret) => secret,
         Err(reason) => return Err(refusal_message(profile, reason)),
     };
@@ -447,11 +447,11 @@ fn key_matches(keys: &ProfileKeys, key: &[u8; 16]) -> bool {
     false
 }
 
-fn resolve_secret() -> std::result::Result<Vec<u8>, MissingKey> {
+fn resolve_secret(keys: &ProfileKeys) -> std::result::Result<Vec<u8>, MissingKey> {
     let deadline = Instant::now() + KEYRING_WAIT;
     ashpd::zbus::block_on(async {
         loop {
-            let state = match lookup_once().await {
+            let state = match lookup_once(keys).await {
                 Attempt::Secret(secret) => return Ok(secret),
                 Attempt::Locked => return Err(MissingKey::Locked),
                 Attempt::UnlockRefused => return Err(MissingKey::UnlockRefused),
@@ -467,7 +467,7 @@ fn resolve_secret() -> std::result::Result<Vec<u8>, MissingKey> {
     })
 }
 
-async fn lookup_once() -> Attempt {
+async fn lookup_once(keys: &ProfileKeys) -> Attempt {
     let connection = match Connection::session().await {
         Ok(connection) => connection,
         Err(_) => return Attempt::Unavailable,
@@ -571,10 +571,16 @@ async fn lookup_once() -> Attempt {
                     return Attempt::Locked;
                 }
             }
-            return match secret_for_item(&connection, &item, &session_path).await {
-                Ok(secret) => Attempt::Secret(secret),
-                Err(error) => classify_error(error),
-            };
+            match secret_for_item(&connection, &item, &session_path).await {
+                Ok(secret) => {
+                    if key_matches(keys, &derive_key(&secret)) {
+                        return Attempt::Secret(secret);
+                    }
+                    // Another application can share the Chromium keyring
+                    // schema with a different key; keep looking for ours.
+                }
+                Err(error) => return classify_error(error),
+            }
         }
     }
     Attempt::NoKey
