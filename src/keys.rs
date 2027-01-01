@@ -1,6 +1,14 @@
 //! Slint's keys, in the words CEF uses.
 
-use slint::platform::Key;
+use slint::{
+    platform::Key,
+    winit_030::winit::{
+        event::KeyEvent,
+        keyboard::{NativeKeyCode, PhysicalKey},
+    },
+};
+
+use crate::keymap;
 
 pub const SHIFT: u32 = 1 << 1;
 pub const CONTROL: u32 = 1 << 2;
@@ -9,11 +17,56 @@ pub const LEFT_BUTTON: u32 = 1 << 4;
 pub const MIDDLE_BUTTON: u32 = 1 << 5;
 pub const RIGHT_BUTTON: u32 = 1 << 6;
 
+/// The physical identity of a key, independent of the active layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Physical {
+    /// The Windows key code for this physical position.
+    pub code: i32,
+    /// The Linux X11 keycode for this physical position.
+    pub native: i32,
+}
+
+/// Read the physical key from a winit keyboard event.
+pub fn physical(event: &KeyEvent) -> Option<Physical> {
+    match &event.physical_key {
+        PhysicalKey::Code(code) => {
+            let (native, code) = keymap::codes(*code)?;
+            Some(Physical { code, native })
+        }
+        PhysicalKey::Unidentified(NativeKeyCode::Xkb(scancode)) => Some(Physical {
+            code: 0,
+            native: *scancode as i32 + 8,
+        }),
+        PhysicalKey::Unidentified(_) => None,
+    }
+}
+
 pub struct Pressed {
     /// The Windows key code, which is what pages see as `keyCode`.
     pub code: i32,
+    /// The Linux native key code, which Chromium uses for `KeyboardEvent.code`.
+    pub native: i32,
     /// What it types, or 0.
     pub types: u16,
+}
+
+/// Combine the layout-dependent character with the physical key position.
+/// The character keeps the layout's Windows key code and text; the physical
+/// key supplies the layout-independent native code Chromium uses for DOM code.
+pub fn resolve(text: &str, physical: Option<Physical>) -> Option<Pressed> {
+    let typed = pressed(text);
+    let Some(physical) = physical else {
+        return typed;
+    };
+    if let Some(mut key) = typed {
+        key.native = physical.native;
+        return (key.code != 0 || key.native != 0).then_some(key);
+    }
+    (physical.code != 0 || physical.native != 0).then_some(Pressed {
+        code: physical.code,
+        native: physical.native,
+        types: 0,
+    })
 }
 
 pub fn pressed(text: &str) -> Option<Pressed> {
@@ -57,6 +110,7 @@ pub fn pressed(text: &str) -> Option<Pressed> {
     if let Some((_, code, types)) = special.iter().find(|(key, ..)| char::from(*key) == c) {
         return Some(Pressed {
             code: *code,
+            native: 0,
             types: *types,
         });
     }
@@ -94,7 +148,11 @@ pub fn pressed(text: &str) -> Option<Pressed> {
         [unit] => *unit,
         _ => 0,
     };
-    Some(Pressed { code, types })
+    Some(Pressed {
+        code,
+        native: 0,
+        types,
+    })
 }
 
 #[cfg(test)]
@@ -119,6 +177,49 @@ mod tests {
     #[test]
     fn return_types_a_carriage_return() {
         let key = pressed(&char::from(Key::Return).to_string()).unwrap();
-        assert_eq!((key.code, key.types), (0x0d, 0x0d));
+        assert_eq!((key.code, key.native, key.types), (0x0d, 0, 0x0d));
+    }
+
+    #[test]
+    fn azerty_w_keeps_its_physical_position_and_types_z() {
+        let key = resolve(
+            "z",
+            Some(Physical {
+                code: 0x57,
+                native: 25,
+            }),
+        )
+        .unwrap();
+        assert_eq!((key.code, key.native, key.types), (0x5a, 25, 'z' as u16));
+        let us = resolve(
+            "w",
+            Some(Physical {
+                code: 0x57,
+                native: 25,
+            }),
+        )
+        .unwrap();
+        assert_eq!((us.code, us.native, us.types), (0x57, 25, 'w' as u16));
+    }
+
+    #[test]
+    fn physical_modifiers_and_function_keys_need_no_text() {
+        for (text, code, native) in [
+            ("\u{e000}", 0xa0, 50),
+            ("\u{e001}", 0xa1, 62),
+            ("\u{e002}", 0xa3, 105),
+            ("\u{e003}", 0x7b, 96),
+            ("", 0x26, 111),
+        ] {
+            let key = resolve(
+                text,
+                Some(Physical {
+                    code: if native == 111 { 0x26 } else { code },
+                    native,
+                }),
+            )
+            .unwrap();
+            assert_eq!((key.code, key.native), (code, native));
+        }
     }
 }

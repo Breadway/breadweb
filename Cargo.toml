@@ -12,7 +12,10 @@ repository = "https://github.com/Breadway/breadweb"
 publish = false
 
 [dependencies]
-bread-ui = { git = "https://git.breadway.dev/Breadway/bread-ecosystem", tag = "bread-ui-v0.1.0" }
+bread-ui = { git = "https://git.breadway.dev/Breadway/bread-ecosystem", tag = "bread-ui-v0.2.0" }
+# Tells breadd about a panic, for breadbug.
+bread-shared = { git = "https://git.breadway.dev/Breadway/bread", tag = "v0.8.0" }
+bread-utils = { git = "https://git.breadway.dev/Breadway/bread-ecosystem", tag = "v0.8.2", features = ["bread-client"] }
 anyhow = "1"
 base64 = "0.22"
 humantime = "2"
@@ -26,6 +29,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt"] }
 url = "2"
+rustix = { version = "1", features = ["fs", "pipe"] }
+wayland-client = { version = "0.31", features = ["system"] }
 # The CEF build must match this version exactly.
 cef = { version = "=158.1.1", default-features = false, features = ["sandbox", "accelerated_osr"] }
 # Slint's wgpu version must be the one that cef uses.
@@ -40,6 +45,15 @@ slint = { version = "~1.19", default-features = false, features = [
 ] }
 adblock = { version = "0.14.0", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 
+# Reading Chromium's cookie database and checking its keyring-encrypted values
+# before CEF opens the profile.
+aes = "0.8"
+cbc = "0.1"
+pbkdf2 = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+rusqlite = { version = "0.40", features = ["bundled"] }
+
 [build-dependencies]
 slint-build = "~1.19"
 
@@ -49,4 +63,6 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = "debuginfo"
+# For the names and lines in crash reports. The workflows keep a copy for the
+# symbol store and strip what is shipped.
+debug = "line-tables-only"

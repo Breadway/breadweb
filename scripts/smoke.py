@@ -25,8 +25,30 @@ SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
 LEFT_EDGE, TOP_EDGE = 248, 8
 CTRL, SHIFT, ALT = 29, 42, 56
 MASKS = {CTRL: 4, SHIFT: 1, ALT: 8}
-KEYS = {"down": 108, "enter": 28, "backspace": 14, "end": 107, "tab": 15, "esc": 1, " ": 57, "/": 53, "=": 13, "f11": 87, ",": 51, ".": 52}
-for row, first in (("1234567890", 2), ("qwertyuiop", 16), ("asdfghjkl;", 30), ("zxcvbnm", 44)):
+KEYS = {
+    "down": 108,
+    "left": 105,
+    "right": 106,
+    "up": 103,
+    "enter": 28,
+    "backspace": 14,
+    "delete": 111,
+    "end": 107,
+    "tab": 15,
+    "esc": 1,
+    " ": 57,
+    "/": 53,
+    "=": 13,
+    "f11": 87,
+    ",": 51,
+    ".": 52,
+}
+for row, first in (
+    ("1234567890", 2),
+    ("qwertyuiop", 16),
+    ("asdfghjkl;", 30),
+    ("zxcvbnm", 44),
+):
     KEYS.update({c: first + i for i, c in enumerate(row)})
 LEFT, RIGHT = 272, 273
 
@@ -66,8 +88,9 @@ class Input:
             0,
             struct.pack("II", seat, self.pointer),
         )
+        layout = os.environ.get("BREADWEB_TEST_LAYOUT", "us")
         keymap = (
-            subprocess.check_output(["xkbcli", "compile-keymap", "--layout", "us"])
+            subprocess.check_output(["xkbcli", "compile-keymap", "--layout", layout])
             + b"\0"
         )
         fd = os.memfd_create("keymap")
@@ -113,7 +136,9 @@ class Input:
     def tap(self, key, *mods):
         for mod in mods:
             self.send(self.keyboard, 1, struct.pack("III", self.now(), mod, 1))
-        self.send(self.keyboard, 2, struct.pack("IIII", sum(MASKS[m] for m in mods), 0, 0, 0))
+        self.send(
+            self.keyboard, 2, struct.pack("IIII", sum(MASKS[m] for m in mods), 0, 0, 0)
+        )
         for down in (1, 0):
             self.send(self.keyboard, 1, struct.pack("III", self.now(), KEYS[key], down))
             time.sleep(0.02)
@@ -155,6 +180,13 @@ class Input:
         self.send(self.pointer, 4, b"")
         time.sleep(0.25)
 
+    def scroll_pixels(self, pixels):
+        self.send(self.pointer, 5, struct.pack("I", 1))  # finger
+        self.send(self.pointer, 3, struct.pack("IIi", self.now(), 0, pixels * 256))
+        self.send(self.pointer, 4, b"")
+        self.send(self.pointer, 6, struct.pack("II", self.now(), 0))
+        self.send(self.pointer, 4, b"")
+
     def wheel(self, direction):
         self.send(self.pointer, 5, struct.pack("I", 0))
         self.send(
@@ -190,7 +222,10 @@ def expect(what, pattern, seconds=5):
 
 
 def check(what, ok, detail=""):
-    print(("ok    " if ok else "FAIL  ") + what + (f": {detail}" if detail != "" else ""), flush=True)
+    print(
+        ("ok    " if ok else "FAIL  ") + what + (f": {detail}" if detail != "" else ""),
+        flush=True,
+    )
     if not ok:
         failures.append(what)
 
@@ -214,7 +249,9 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.send_header("WWW-Authenticate", 'Basic realm="test"')
             self.send_header("Content-Type", "text/html")
             self.end_headers()
-            self.wfile.write(f"<title>{'let in' if allowed else 'kept out'}</title>".encode())
+            self.wfile.write(
+                f"<title>{'let in' if allowed else 'kept out'}</title>".encode()
+            )
             return
         if self.path == "/icon.png":
             self.send_response(200)
@@ -226,7 +263,13 @@ class Site(http.server.BaseHTTPRequestHandler):
         if self.path in ("/loaf.txt", "/slow.bin"):
             size = 11 if self.path == "/loaf.txt" else 50_000_000
             self.send_response(200)
-            self.send_header("Content-Disposition", 'attachment; filename="' + ("../../" if size > 11 else "") + self.path[1:] + '"')
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="'
+                + ("../../" if size > 11 else "")
+                + self.path[1:]
+                + '"',
+            )
             self.send_header("Content-Length", str(size))
             self.end_headers()
             try:
@@ -259,6 +302,14 @@ class Site(http.server.BaseHTTPRequestHandler):
                 <a href="/linked" style="position:absolute;left:0;top:0;width:300px;height:100px;background:#eee">link</a>
                 <input id=i value="crumbs" style="position:absolute;left:0;top:200px;width:300px;height:100px">
                 <script>i.oninput = () => document.title = 'typed ' + i.value</script>""",
+            "/drag": """<title>drag</title><body style="margin:0">
+                <div id=s draggable="true" style="position:absolute;left:50px;top:50px;width:120px;height:80px;background:#c55">card</div>
+                <div id=t style="position:absolute;left:300px;top:50px;width:180px;height:200px;background:#58c">lane</div>
+                <script>
+                s.ondragstart = e => { e.dataTransfer.setData('text/plain', 'card-1'); document.title = 'dragging' };
+                t.ondragover = e => e.preventDefault();
+                t.ondrop = e => { e.preventDefault(); document.title = 'dropped ' + e.dataTransfer.getData('text/plain') };
+                </script>""",
             "/size": """<title>s</title><body style="margin:0">loaf crumb loaf crust loaf
                 <button style="position:absolute;left:0;top:200px;width:300px;height:200px"
                     onclick="document.documentElement.requestFullscreen()">whole</button>
@@ -282,6 +333,7 @@ class Site(http.server.BaseHTTPRequestHandler):
                 });
                 </script>""",
             "/confirm": "<title>c</title><script>setTimeout(() => document.title = 'confirm ' + confirm('Sure?'), 300)</script>",
+            "/fedcm": """<script>document.title = `secure ${isSecureContext} fedcm ${typeof IdentityCredential}`</script>""",
             "/prompt": "<title>p</title><script>setTimeout(() => document.title = 'prompt ' + prompt('Name?', 'x'), 300)</script>",
             "/where": """<title>w</title><script>navigator.geolocation.getCurrentPosition(
                 () => document.title = 'place given', e => document.title = 'place error ' + e.code)</script>""",
@@ -297,7 +349,9 @@ class Site(http.server.BaseHTTPRequestHandler):
             self.wfile.write(pages[self.path].encode())
             return
         what = "login" if self.path == "/set" else "known" if known else "stranger"
-        self.wfile.write(f"<title>{what} {self.path}</title><a href=/linked target=_blank>link</a>".encode())
+        self.wfile.write(
+            f"<title>{what} {self.path}</title><a href=/linked target=_blank>link</a>".encode()
+        )
 
     def log_message(self, *_):
         pass
@@ -305,19 +359,30 @@ class Site(http.server.BaseHTTPRequestHandler):
 
 def icon_png(size=16):
     raw = b"".join(b"\x00" + b"\xc8\x4a\x2a\xff" * size for _ in range(size))
+
     def chunk(tag, data):
         body = tag + data
-        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xffffffff)
-    return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+        return (
+            struct.pack(">I", len(data))
+            + body
+            + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
 
 
 ICON = icon_png()
 
 
 def start(*args):
-    return subprocess.Popen([f"{ROOT}/target/release/breadweb", "--password-store=basic", *args], stderr=LOG)
+    return subprocess.Popen(
+        [f"{ROOT}/target/release/breadweb", "--password-store=basic", *args], stderr=LOG
+    )
 
 
 def stop(app):
@@ -417,12 +482,22 @@ def files():
     visit("loaf.txt")
     path = downloads + "/loaf.txt"
     until(lambda: os.path.exists(path))
-    check("a file is saved where it belongs", os.path.exists(path) and open(path).read() == "fresh bread",
-          os.listdir(downloads) if os.path.isdir(downloads) else "no folder")
+    check(
+        "a file is saved where it belongs",
+        os.path.exists(path) and open(path).read() == "fresh bread",
+        os.listdir(downloads) if os.path.isdir(downloads) else "no folder",
+    )
     visit("loaf.txt")
     until(lambda: os.path.exists(downloads + "/loaf (1).txt"))
-    check("another does not replace it", os.path.exists(downloads + "/loaf (1).txt"), os.listdir(downloads))
-    check("nothing is put outside the folder", not os.path.exists(os.path.dirname(os.environ["HOME"]) + "/loaf.txt"))
+    check(
+        "another does not replace it",
+        os.path.exists(downloads + "/loaf (1).txt"),
+        os.listdir(downloads),
+    )
+    check(
+        "nothing is put outside the folder",
+        not os.path.exists(os.path.dirname(os.environ["HOME"]) + "/loaf.txt"),
+    )
     visit("slow.bin")
     time.sleep(2)
     shot("saving")
@@ -430,7 +505,11 @@ def files():
     pointer.click(222, 1015)
     time.sleep(1.5)
     shot("stopped")
-    check("a file can be stopped", not any("slow" in name for name in os.listdir(downloads)), os.listdir(downloads))
+    check(
+        "a file can be stopped",
+        not any("slow" in name for name in os.listdir(downloads)),
+        os.listdir(downloads),
+    )
 
     given = os.environ["HOME"] + "/dough.txt"
     with open(given, "w") as out:
@@ -467,7 +546,10 @@ def page_processes():
         try:
             if os.environ["HOME"] not in open(f"/proc/{pid}/environ").read():
                 continue
-            names = {open(f"/proc/{pid}/task/{t}/comm").read().strip() for t in os.listdir(f"/proc/{pid}/task")}
+            names = {
+                open(f"/proc/{pid}/task/{t}/comm").read().strip()
+                for t in os.listdir(f"/proc/{pid}/task")
+            }
         except OSError:
             continue
         if "Compositor" in names and "GpuWatchdog" not in names and int(pid) != app.pid:
@@ -515,11 +597,17 @@ def questions():
     expect("a page field", r"^field ")
     pointer.click(*at(50, 30))
     pointer.tap("v", CTRL)
-    expect("Ctrl+V pastes the desktop clipboard into a page field", r"^field pasted text")
+    expect(
+        "Ctrl+V pastes the desktop clipboard into a page field", r"^field pasted text"
+    )
     pointer.tap("a", CTRL)
     pointer.tap("x", CTRL)
     time.sleep(0.4)
-    check("Ctrl+X cuts it and puts it on the clipboard", title().startswith("field ") and clipboard() == "pasted text", (title(), clipboard()))
+    check(
+        "Ctrl+X cuts it and puts it on the clipboard",
+        title().startswith("field ") and clipboard() == "pasted text",
+        (title(), clipboard()),
+    )
     visit("secret")
     time.sleep(1.5)
     shot("login")
@@ -555,10 +643,16 @@ def questions():
     shot("certificate")
     pointer.tap("enter")
     time.sleep(0.5)
-    check("Enter does not accept a bad certificate", "stranger" not in title() and "known" not in title(), title())
+    check(
+        "Enter does not accept a bad certificate",
+        "stranger" not in title() and "known" not in title(),
+        title(),
+    )
     pointer.tap("esc")
     time.sleep(0.5)
-    check("nor does Escape", "stranger" not in title() and "known" not in title(), title())
+    check(
+        "nor does Escape", "stranger" not in title() and "known" not in title(), title()
+    )
     visit("get")
     expect("a page that will crash", r"/get")
     # Killed, because a real crash is only noticed once its dump is saved.
@@ -570,6 +664,14 @@ def questions():
     pointer.tap("enter")
     time.sleep(2)
     check("a page that crashed can be reloaded", "/get" in server.seen, server.seen)
+
+
+def dragging():
+    """A page drag moves its data to the drop target."""
+    visit("drag")
+    expect("a page with a draggable card", r"^drag")
+    pointer.drag(*at(100, 90), *at(380, 150))
+    expect("dragging a card into a lane drops it", r"^dropped card-1", 3)
 
 
 def drawing(seconds=3):
@@ -594,9 +696,25 @@ port = server.server_port
 threading.Thread(target=server.serve_forever, daemon=True).start()
 folder = os.environ["HOME"]
 subprocess.run(
-    ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=wrong",
-     "-keyout", folder + "/key.pem", "-out", folder + "/cert.pem"],
-    check=True, capture_output=True)
+    [
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "2",
+        "-subj",
+        "/CN=wrong",
+        "-keyout",
+        folder + "/key.pem",
+        "-out",
+        folder + "/cert.pem",
+    ],
+    check=True,
+    capture_output=True,
+)
 safe = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
 safe_port = safe.server_port
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -630,9 +748,10 @@ try:
     pointer.click(*at(250, 252))
     expect("choosing from a dropdown with the mouse", r"pick=one")
     pointer.move(*at(1000, 700))
-    for _ in range(5):
-        pointer.wheel(1)
-    expect("scrolling down", r"scroll=[1-9]")
+    pointer.wheel(1)
+    expect("one wheel notch", r"scroll=120 ")
+    pointer.scroll_pixels(60)
+    expect("a 60 pixel gesture scrolls like GTK", r"scroll=270 ")
     for _ in range(8):
         pointer.wheel(-1)
     expect("scrolling back up", r"scroll=0 ")
@@ -691,10 +810,17 @@ try:
     pointer.tap("3", ALT)
     expect("Alt+3 shows the third", r"^login")
     names = [(s["name"], s["own_logins"], len(s["tabs"])) for s in saved()["spaces"]]
-    check("spaces are saved", names == [("Personal", False, 5), ("work", False, 1), ("school", True, 2)], names)
+    check(
+        "spaces are saved",
+        names == [("Personal", False, 5), ("work", False, 1), ("school", True, 2)],
+        names,
+    )
     icons = [s["icon"] for s in saved()["spaces"]]
     check("new spaces get different icons", len(set(icons)) == 3, icons)
-    check("the pinned tab is saved", sum(t["pinned"] for s in saved()["spaces"] for t in s["tabs"]) == 1)
+    check(
+        "the pinned tab is saved",
+        sum(t["pinned"] for s in saved()["spaces"] for t in s["tabs"]) == 1,
+    )
     stop(app)
 
     app = start()
@@ -705,7 +831,11 @@ try:
     pointer.tap("1", CTRL)
     time.sleep(0.8)
     shot("pinned-restart")
-    expect("a pinned tab is still there and opens by its url", r"^(ready|known|menu|page)", 8)
+    expect(
+        "a pinned tab is still there and opens by its url",
+        r"^(ready|known|menu|page)",
+        8,
+    )
     pointer.tap("3", ALT)
     time.sleep(0.4)
     visit("get")
@@ -720,7 +850,11 @@ try:
     pointer.tap(" ")
     pointer.tap(" ")
     time.sleep(1.5)
-    check("a space can be deleted from the keyboard", len(saved()["spaces"]) == 2, len(saved()["spaces"]))
+    check(
+        "a space can be deleted from the keyboard",
+        len(saved()["spaces"]) == 2,
+        len(saved()["spaces"]),
+    )
     stop(app)
     app = start()
     time.sleep(3)
@@ -731,6 +865,7 @@ try:
     expect("a page opens for the questions", r"/get", 15)
     basics()
     files()
+    dragging()
     questions()
     stop(app)
 
@@ -739,7 +874,11 @@ try:
     pointer.move(*at(1000, 700))
     time.sleep(3)
     rates = drawing()
-    check("nothing is drawn while nothing changes", rates and not any(map(any, rates)), rates)
+    check(
+        "nothing is drawn while nothing changes",
+        rates and not any(map(any, rates)),
+        rates,
+    )
     pointer.tap("tab", CTRL)
     pointer.tap("tab", CTRL)
     pointer.tap("t", CTRL)
@@ -777,10 +916,18 @@ try:
     pointer.move(2, 600)
     time.sleep(0.7)
     shot("sidebar-peek")
-    check("touching the left edge shows the sidebar over the page", width() == w1, (w1, width()))
+    check(
+        "touching the left edge shows the sidebar over the page",
+        width() == w1,
+        (w1, width()),
+    )
     pointer.click(224, 24)
     time.sleep(0.6)
-    check("the sidebar button keeps the peeking sidebar open", abs(width() - w0) <= 4, (w0, width()))
+    check(
+        "the sidebar button keeps the peeking sidebar open",
+        abs(width() - w0) <= 4,
+        (w0, width()),
+    )
     pointer.click(224, 24)
     time.sleep(0.6)
     check("the sidebar button collapses it", abs(width() - w1) <= 4, (w1, width()))
@@ -816,7 +963,11 @@ try:
     time.sleep(1.3)
     after = [s["name"] for s in saved()["spaces"]]
     shot("spaces-reordered")
-    check("dragging a space reorders them", after[0] == "dragtwo" and sorted(after) == sorted(before), (before, after))
+    check(
+        "dragging a space reorders them",
+        after[0] == "dragtwo" and sorted(after) == sorted(before),
+        (before, after),
+    )
     stop(app)
 
     # Pages: dark mode, a copy button, pasted images, favicons and the tab menu.
@@ -825,12 +976,18 @@ try:
     left = int(saved()["sidebar_width"]) + 8
     pointer.click(left + 60, 8 + 35)
     expect("a page's copy button reaches the clipboard", r"^copied ok true", 5)
-    check("with the text it copied", clipboard() == "hello from copy button", clipboard())
+    check(
+        "with the text it copied", clipboard() == "hello from copy button", clipboard()
+    )
     subprocess.run(["wl-copy", "--type", "image/png"], input=ICON, check=True)
     time.sleep(0.4)
     pointer.click(left + 120, 8 + 180)
     pointer.tap("v", CTRL)
-    expect("an image from another app pastes into a page", rf"^img image/png {len(ICON)}", 6)
+    expect(
+        "an image from another app pastes into a page",
+        rf"^img image/png {len(ICON)}",
+        6,
+    )
     time.sleep(1.5)
     check("the page's favicon is fetched", "/icon.png" in server.seen, server.seen[-5:])
     shot("favicon")
@@ -840,14 +997,21 @@ try:
     shot("tab-menu")
     pointer.tap("enter")
     time.sleep(0.8)
-    check("a tab's menu adds it to Essentials", sum(t["pinned"] for s in saved()["spaces"] for t in s["tabs"]) == pinned_before + 1)
+    check(
+        "a tab's menu adds it to Essentials",
+        sum(t["pinned"] for s in saved()["spaces"] for t in s["tabs"])
+        == pinned_before + 1,
+    )
     shot("essentials")
     grid_start = 8 + ((int(saved()["sidebar_width"]) - 8) - 52) // 2
     pointer.click(grid_start + 26, 116, RIGHT)
     time.sleep(0.5)
     pointer.tap("enter")
     time.sleep(0.8)
-    check("and removes it again", sum(t["pinned"] for s in saved()["spaces"] for t in s["tabs"]) == pinned_before)
+    check(
+        "and removes it again",
+        sum(t["pinned"] for s in saved()["spaces"] for t in s["tabs"]) == pinned_before,
+    )
     stop(app)
 finally:
     if app.poll() is None:

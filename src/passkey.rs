@@ -135,10 +135,9 @@ impl PasskeyFlow {
     }
 
     fn close_ui(&self) {
-        self.ui(|ui| {
-            ui.set_open(false);
-            ui.set_choices(slint::ModelRc::new(slint::VecModel::<LoginItem>::default()));
-        });
+        self.ui(|ui| ui.set_open(false));
+        // Keep the model bound in new() so later prompts show their accounts.
+        self.rows.clear();
     }
 
     fn cleanup(&self, active: &Active) {

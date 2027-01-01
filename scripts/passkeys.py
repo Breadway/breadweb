@@ -275,7 +275,10 @@ def main():
     wait(["asking"])
     time.sleep(0.8)
     shot("passkey-external")
-    keys.tap("enter")
+    # Click the account after previous prompts closed. Enter can accept an
+    # invisible default even when the picker has lost its list model.
+    seen.pop("/asserted", None)
+    keys.click(960, 620)
     page = wait(["asserted"], 15)
     check("a passkey already in Vaultwarden signs in", "asserted" in page, page)
     third = seen.get("/asserted")

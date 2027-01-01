@@ -1,3 +1,4 @@
+import { AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Button, Field, Glyph, Words } from "parts.slint";
 
@@ -28,7 +29,7 @@ export global Library {
     in-out property <int> total;
     in property <string> list-note;
     in property <[BrowserItem]> items;
-    in-out property <[string]> sections: ["General", "Search", "Privacy", "Your data"];
+    in-out property <[string]> sections: ["General", "Search", "Privacy", "Your data", "About"];
     in-out property <int> section;
     in property <[SettingItem]> settings;
     // The one that is done if it is pressed again.
@@ -142,7 +143,14 @@ export component LibraryPanel inherits Rectangle {
                         height: 0px;
                         init => { self.focus(); }
                     }
+                    if Library.section == 4: VerticalLayout {
+                        spacing: Theme.space-base;
+                        Words { text: "breadweb"; font-size: Theme.text-heading; }
+                        Words { text: "Browser shell built with Slint."; color: Theme.mute; }
+                        AboutSlint { height: 132px; }
+                    }
                     settings-list := Flickable {
+                        visible: Library.section != 4;
                         horizontal-stretch: 1;
                             content-height: settings-rows.preferred-height;
                         content-y: -clamp(Library.hit * 54px - 54px, 0px, max(0px, settings-rows.preferred-height - settings-list.height));

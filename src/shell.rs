@@ -6,7 +6,7 @@
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
@@ -85,6 +85,56 @@ struct ClosingTabs {
     remaining: VecDeque<Id>,
 }
 
+/// Which browser context keeps a transfer's cookies and cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CacheContext {
+    Shared,
+    Space(Id),
+}
+
+/// Where a page lived when it was opened, kept by its listener after it leaves.
+#[derive(Clone, Copy, Debug)]
+struct SaveOrigin {
+    space: Id,
+    private: bool,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct PendingCaches {
+    #[serde(default)]
+    shared: bool,
+    #[serde(default)]
+    spaces: Vec<Id>,
+}
+
+fn save_origin(space: (Id, bool, bool)) -> SaveOrigin {
+    SaveOrigin {
+        space: space.0,
+        private: space.2,
+    }
+}
+
+/// Only shared and non-private context keys are safe to keep on disk.
+fn pending_cache_file(
+    pending: &HashSet<CacheContext>,
+    space: impl Fn(Id) -> Option<(bool, bool)>,
+) -> PendingCaches {
+    let shared = pending.contains(&CacheContext::Shared);
+    let spaces = pending
+        .iter()
+        .filter_map(|key| match key {
+            CacheContext::Shared => None,
+            CacheContext::Space(id)
+                if space(*id).is_some_and(|(own_logins, private)| own_logins && !private) =>
+            {
+                Some(*id)
+            }
+            CacheContext::Space(_) => None,
+        })
+        .collect();
+    PendingCaches { shared, spaces }
+}
+
 pub struct Shell {
     window: slint::Weak<MainWindow>,
     gpu: OnceCell<Rc<Gpu>>,
@@ -161,8 +211,14 @@ pub struct Shell {
     icon_timer: Timer,
     /// The newest is first.
     saves: RefCell<Vec<Save>>,
-    /// The ones from private spaces, which the desktop is not told about.
-    private_saves: RefCell<HashSet<PathBuf>>,
+    /// The ones from private spaces, with the space each came from.
+    private_saves: RefCell<HashMap<PathBuf, Id>>,
+    /// Records cleared while the transfer kept going.
+    forgotten_saves: RefCell<HashSet<PathBuf>>,
+    /// Contexts of transfers that have not finished yet.
+    active_transfers: RefCell<HashSet<PathBuf>>,
+    /// Cache clears waiting for the last transfer of a context to end.
+    pending_caches: RefCell<HashSet<CacheContext>>,
     save_rows: Rc<VecModel<SaveItem>>,
     said: Timer,
 }
@@ -203,6 +259,16 @@ impl Shell {
         let history = History::load(&profile);
         let bookmarks = Bookmarks::load(&profile);
         let downloads = Downloads::load(&profile);
+        let pending_file =
+            crate::store::load_json::<PendingCaches>(&profile.join("pending-cache.json"))
+                .unwrap_or_default();
+        let mut pending_caches = HashSet::new();
+        if pending_file.shared {
+            pending_caches.insert(CacheContext::Shared);
+        }
+        for space in pending_file.spaces {
+            pending_caches.insert(CacheContext::Space(space));
+        }
         let shell = Rc::new(Self {
             window: window.as_weak(),
             gpu: OnceCell::new(),
@@ -261,6 +327,9 @@ impl Shell {
             icon_timer: Timer::default(),
             saves: RefCell::default(),
             private_saves: RefCell::default(),
+            forgotten_saves: RefCell::default(),
+            active_transfers: RefCell::default(),
+            pending_caches: RefCell::new(pending_caches),
             save_rows: Rc::default(),
             said: Timer::default(),
             find_first: Cell::default(),
@@ -276,6 +345,7 @@ impl Shell {
         library.set_settings(shell.setting_rows.clone().into());
         shell.apply_settings();
         shell.connect(window);
+        shell.start_pending_caches();
         shell.refresh();
         Ok(shell)
     }
@@ -445,6 +515,28 @@ impl Shell {
         self.pages.borrow().get(&self.shown.get()?).cloned()
     }
 
+    /// Wayland surface coordinates and Slint lengths are both logical pixels.
+    pub fn file_target(&self, x: f64, y: f64) -> Option<(Rc<Page>, f32, f32)> {
+        let window = self.window.upgrade()?;
+        let x = x as f32 - window.get_page_left();
+        let y = y as f32 - window.get_page_top();
+        if !(0.0..window.get_page_width()).contains(&x)
+            || !(0.0..window.get_page_height()).contains(&y)
+            || window.get_ask_open()
+            || window.get_editor_open()
+            || window.get_menu_open()
+            || window.get_question_open()
+            || window.get_popup_open()
+            || window.get_find_open()
+            || self.passwords.is_open()
+            || self.passkeys.is_open()
+            || window.global::<Library>().get_open()
+        {
+            return None;
+        }
+        Some((self.page()?, x, y))
+    }
+
     pub fn open(self: &Rc<Self>, url: &str) {
         self.state.borrow_mut().add_tab(url, None, true);
         self.show();
@@ -480,7 +572,7 @@ impl Shell {
             Request::Pause { on } => {
                 let private = self.private_saves.borrow();
                 for save in self.saves.borrow().iter() {
-                    let known = save.how == How::Running && !private.contains(&save.path);
+                    let known = save.how == How::Running && !private.contains_key(&save.path);
                     if known && on {
                         web::pause_saving(&save.path);
                     } else if known {
@@ -599,7 +691,7 @@ impl Shell {
                         &tab.url,
                         logins.as_mut(),
                         space.2,
-                        self.listener(tab.id),
+                        self.listener(tab.id, save_origin(space)),
                     );
                     self.pages.borrow_mut().insert(tab.id, page.clone());
                     page
@@ -611,16 +703,17 @@ impl Shell {
             }
         }
         self.refresh();
+        self.draw_saves();
     }
 
-    fn listener(self: &Rc<Self>, id: Id) -> Listener {
+    fn listener(self: &Rc<Self>, id: Id, origin: SaveOrigin) -> Listener {
         let shell = Rc::downgrade(self);
         Rc::new(move |event| {
             let shell = shell.clone();
             // Later, when nothing is borrowed.
             Timer::single_shot(Duration::ZERO, move || {
                 if let Some(shell) = shell.upgrade() {
-                    shell.heard(id, event);
+                    shell.heard(id, origin, event);
                 }
             });
         })
@@ -645,7 +738,7 @@ impl Shell {
         Some(logins)
     }
 
-    fn heard(self: &Rc<Self>, id: Id, event: Event) {
+    fn heard(self: &Rc<Self>, id: Id, origin: SaveOrigin, event: Event) {
         match event {
             Event::Address(url) => {
                 if self.shown.get() == Some(id) {
@@ -752,8 +845,8 @@ impl Shell {
                     .borrow_mut()
                     .add_tab("about:blank", Some(id), show);
                 self.pages.borrow_mut().insert(tab, page.clone());
-                page.set_private(self.private(tab));
-                page.listen(self.listener(tab));
+                page.set_private(origin.private);
+                page.listen(self.listener(tab, origin));
                 return self.show();
             }
             Event::Menu { x, y, lines } => {
@@ -762,16 +855,7 @@ impl Shell {
                 }
                 return;
             }
-            Event::Saving(save) => {
-                // A tab that was closed can no longer say that it was private.
-                let known = self.saves.borrow().iter().any(|s| s.path == save.path);
-                let private = if known {
-                    self.private_saves.borrow().contains(&save.path)
-                } else {
-                    self.private(id) || self.state.borrow().tab(id).is_none()
-                };
-                return self.saving(save, private);
-            }
+            Event::Saving(save) => return self.saving(save, origin),
             Event::Passkey(message) => {
                 let page = self.pages.borrow().get(&id).cloned();
                 if let Some(page) = page {
@@ -910,6 +994,7 @@ impl Shell {
                 self.state.borrow_mut().remove_space(home);
                 self.logins.borrow_mut().remove(&home);
                 self.private_zooms.borrow_mut().clear();
+                self.forget_private_saves(home);
             }
         } else if let (Some(home), Some(tab)) = (home, gone) {
             let mut closed = self.closed.borrow_mut();
@@ -1388,19 +1473,106 @@ impl Shell {
         self.state.borrow().is_private(tab)
     }
 
-    fn saving(&self, save: Save, private: bool) {
-        if private {
-            self.private_saves.borrow_mut().insert(save.path.clone());
+    fn saving(self: &Rc<Self>, save: Save, origin: SaveOrigin) {
+        let known = self.saves.borrow().iter().any(|s| s.path == save.path);
+        if save.how == How::Running {
+            self.active_transfers.borrow_mut().insert(save.path.clone());
         } else {
-            // The name may be free again after a private download.
+            self.finish_transfer(&save.path);
+        }
+        if origin.private
+            && !self
+                .state
+                .borrow()
+                .spaces
+                .iter()
+                .any(|s| s.id == origin.space)
+        {
+            if save.how == How::Running {
+                // Its private space went away before this transfer was seen.
+                self.finish_transfer(&save.path);
+                web::stop_saving(&save.path);
+            } else {
+                self.private_saves.borrow_mut().remove(&save.path);
+                self.forgotten_saves.borrow_mut().remove(&save.path);
+                let had = self.saves.borrow().iter().any(|s| s.path == save.path);
+                if had {
+                    self.saves.borrow_mut().retain(|s| s.path != save.path);
+                    self.draw_saves();
+                    if self.window.upgrade().is_some_and(|w| {
+                        let ui = w.global::<Library>();
+                        ui.get_open() && ui.get_mode() == "downloads"
+                    }) {
+                        self.refresh_library();
+                    }
+                }
+            }
+            return;
+        }
+        {
+            let mut private = self.private_saves.borrow_mut();
+            if origin.private {
+                // A private transfer can arrive already finished; keep it
+                // private and off the public record regardless.
+                private.insert(save.path.clone(), origin.space);
+            } else {
+                // The name may be free again after a private download.
+                private.remove(&save.path);
+            }
+        }
+        let owner = self.private_saves.borrow().get(&save.path).copied();
+        if let Some(space) = owner
+            && save.how != How::Running
+            && !self.state.borrow().spaces.iter().any(|s| s.id == space)
+        {
+            // It finished after its private space was gone.
             self.private_saves.borrow_mut().remove(&save.path);
+            self.forgotten_saves.borrow_mut().remove(&save.path);
+            self.saves.borrow_mut().retain(|old| old.path != save.path);
+            self.draw_saves();
+            return;
+        }
+        let forgotten = self.forgotten_saves.borrow().contains(&save.path);
+        if !known && forgotten {
+            let fresh = save.how == How::Running && save.received == 0;
+            if !fresh {
+                if save.how != How::Running {
+                    self.forgotten_saves.borrow_mut().remove(&save.path);
+                    self.private_saves.borrow_mut().remove(&save.path);
+                }
+                return;
+            }
+            self.forgotten_saves.borrow_mut().remove(&save.path);
+        }
+        let forgotten = self.forgotten_saves.borrow().contains(&save.path);
+        if !known && save.how == How::Failed {
+            if !origin.private && owner.is_none() && !forgotten {
+                // One that was cancelled is still told about once, as it stops.
+                self.downloads.borrow_mut().update(&save);
+            } else if owner.is_some() {
+                self.private_saves.borrow_mut().remove(&save.path);
+            }
+            return;
+        }
+        if owner.is_none() && !forgotten {
             self.downloads.borrow_mut().update(&save);
         }
         let mut saves = self.saves.borrow_mut();
         match saves.iter_mut().find(|s| s.path == save.path) {
+            Some(_) if forgotten && save.how != How::Running => {
+                saves.retain(|s| s.path != save.path);
+                drop(saves);
+                self.forgotten_saves.borrow_mut().remove(&save.path);
+                self.draw_saves();
+                if self.window.upgrade().is_some_and(|w| {
+                    let ui = w.global::<Library>();
+                    ui.get_open() && ui.get_mode() == "downloads"
+                }) {
+                    self.refresh_library();
+                }
+                return;
+            }
             Some(old) => *old = save,
-            // One that was dismissed is still told about once, as it stops.
-            None if save.how == How::Failed => return,
             None => saves.insert(0, save),
         }
         drop(saves);
@@ -1413,13 +1585,150 @@ impl Shell {
         }
     }
 
+    fn cache_context(&self, context: CacheContext) -> Option<RequestContext> {
+        match context {
+            CacheContext::Shared => web::shared_context(),
+            CacheContext::Space(id) => {
+                if let Some(logins) = self.logins.borrow().get(&id).cloned() {
+                    return Some(logins);
+                }
+                let exists = self
+                    .state
+                    .borrow()
+                    .spaces
+                    .iter()
+                    .any(|s| s.id == id && s.own_logins);
+                if exists { self.logins(id) } else { None }
+            }
+        }
+    }
+
+    fn finish_transfer(self: &Rc<Self>, path: &Path) {
+        self.active_transfers.borrow_mut().remove(path);
+        if self.active_transfers.borrow().is_empty() && !self.pending_caches.borrow().is_empty() {
+            let shell = Rc::downgrade(self);
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.flush_pending_caches();
+                }
+            });
+        }
+    }
+
+    fn flush_pending_caches(&self) {
+        if !self.active_transfers.borrow().is_empty() {
+            return;
+        }
+        let keys: Vec<_> = self.pending_caches.borrow().iter().copied().collect();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            if let Some(logins) = self.cache_context(key) {
+                web::clear_cache(&logins);
+                self.pending_caches.borrow_mut().remove(&key);
+            } else if !self.cache_context_exists(key) {
+                self.pending_caches.borrow_mut().remove(&key);
+            }
+        }
+        self.save_pending_caches();
+    }
+
+    fn cache_context_exists(&self, context: CacheContext) -> bool {
+        match context {
+            CacheContext::Shared => true,
+            CacheContext::Space(id) => {
+                self.logins.borrow().contains_key(&id)
+                    || self
+                        .state
+                        .borrow()
+                        .spaces
+                        .iter()
+                        .any(|s| s.id == id && s.own_logins)
+            }
+        }
+    }
+
+    fn save_pending_caches(&self) {
+        let file = {
+            let state = self.state.borrow();
+            let pending = self.pending_caches.borrow();
+            pending_cache_file(&pending, |id| {
+                state
+                    .spaces
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.own_logins, s.private))
+            })
+        };
+        let path = self.profile.join("pending-cache.json");
+        if !file.shared && file.spaces.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        if let Err(error) = crate::store::save_json(&path, &file) {
+            self.say(&format!("Could not save pending cache clear: {error}"));
+        }
+    }
+
+    fn start_pending_caches(&self) {
+        self.flush_pending_caches();
+    }
+
+    /// Downloads whose rows belong to the space that is showing now.
+    fn visible_saves(&self) -> Vec<Save> {
+        let state = self.state.borrow();
+        let active = state.space();
+        let private = self.private_saves.borrow();
+        self.saves
+            .borrow()
+            .iter()
+            .filter(|save| match private.get(&save.path) {
+                Some(space) => *space == active.id,
+                None => !active.private,
+            })
+            .take(4)
+            .cloned()
+            .collect()
+    }
+
+    fn clear_download_records(&self, selected: Option<&Path>) {
+        let private = self.private_saves.borrow();
+        let mut forgotten = self.forgotten_saves.borrow_mut();
+        self.saves.borrow_mut().retain(|save| {
+            if private.contains_key(&save.path) || selected.is_some_and(|path| path != save.path) {
+                return true;
+            }
+            if save.how == How::Running {
+                forgotten.insert(save.path.clone());
+                return true;
+            }
+            false
+        });
+        drop(forgotten);
+        drop(private);
+        self.draw_saves();
+    }
+
+    fn forget_private_saves(&self, space: Id) {
+        let mut private = self.private_saves.borrow_mut();
+        self.saves.borrow_mut().retain(|save| {
+            if private.get(&save.path) == Some(&space) && save.how != How::Running {
+                private.remove(&save.path);
+                self.forgotten_saves.borrow_mut().remove(&save.path);
+                return false;
+            }
+            true
+        });
+    }
+
     /// Tell the desktop what is being downloaded.
     fn tell_saves(&self) {
         let private = self.private_saves.borrow();
         let saves = self.saves.borrow();
         let running = saves
             .iter()
-            .filter(|s| s.how == How::Running && !private.contains(&s.path));
+            .filter(|s| s.how == How::Running && !private.contains_key(&s.path));
         let all: Vec<_> = running
             .map(|s| {
                 serde_json::json!({
@@ -1432,7 +1741,7 @@ impl Shell {
     }
 
     fn toggle_save_pause(&self, i: usize) {
-        let save = self.saves.borrow().get(i).cloned();
+        let save = self.visible_saves().get(i).cloned();
         if let Some(save) = save.filter(|s| s.how == How::Running) {
             if save.paused {
                 crate::web::resume_saving(&save.path);
@@ -1444,8 +1753,8 @@ impl Shell {
 
     fn draw_saves(&self) {
         self.tell_saves();
-        let saves = self.saves.borrow();
-        let items = saves.iter().take(4).map(|s| SaveItem {
+        let saves = self.visible_saves();
+        let items = saves.into_iter().map(|s| SaveItem {
             name: s.name().into(),
             note: s.note().into(),
             progress: s.progress(),
@@ -1467,25 +1776,31 @@ impl Shell {
     }
 
     fn open_save(&self, i: usize) {
-        if let Some(save) = self.saves.borrow().get(i).filter(|s| s.how == How::Done) {
+        if let Some(save) = self.visible_saves().get(i).filter(|s| s.how == How::Done) {
             saves::show(&save.path);
         }
     }
 
     fn show_save(&self, i: usize) {
-        if let Some(folder) = self.saves.borrow().get(i).and_then(|s| s.path.parent()) {
-            saves::show(folder);
+        if let Some(folder) = self
+            .visible_saves()
+            .get(i)
+            .and_then(|s| s.path.parent().map(Path::to_path_buf))
+        {
+            saves::show(&folder);
         }
     }
 
-    /// Take a file off the list, and stop it if it is not finished.
+    /// Cancel or dismiss one row. Only cancel stops a running transfer.
     fn dismiss_save(&self, i: usize) {
-        if i >= self.saves.borrow().len() {
+        let Some(save) = self.visible_saves().get(i).cloned() else {
             return;
-        }
-        let save = self.saves.borrow_mut().remove(i);
+        };
+        self.saves.borrow_mut().retain(|old| old.path != save.path);
         if save.how == How::Running {
             web::stop_saving(&save.path);
+        } else {
+            self.private_saves.borrow_mut().remove(&save.path);
         }
         self.draw_saves();
     }
@@ -2632,19 +2947,13 @@ impl Shell {
                 .remove(&url)
                 .map(|(at, visit)| RemovedEntry::Visit(at, visit)),
             Some(LibraryChoice::Path(path)) if mode == "downloads" => {
-                let active = self
-                    .saves
-                    .borrow()
-                    .iter()
-                    .any(|save| save.path == path && save.how == How::Running);
-                if active {
-                    ui.set_status("Cancel the active download before removing its record".into());
-                    return;
-                }
-                self.downloads
+                let removed = self
+                    .downloads
                     .borrow_mut()
                     .remove(&path.to_string_lossy())
-                    .map(|(at, download)| RemovedEntry::Download(at, download))
+                    .map(|(at, download)| RemovedEntry::Download(at, download));
+                self.clear_download_records(Some(&path));
+                removed
             }
             _ => None,
         };
@@ -2704,10 +3013,7 @@ impl Shell {
             self.bookmarks.borrow_mut().clear();
         } else if mode == "downloads" {
             self.downloads.borrow_mut().clear();
-            let count = self.saves.borrow().len();
-            for _ in 0..count {
-                self.dismiss_save(0);
-            }
+            self.clear_download_records(None);
         }
         if let Some(error) = self.bookmarks.borrow_mut().take_error() {
             self.say(&error);
@@ -2829,7 +3135,7 @@ impl Shell {
                     settings.copy_codes,
                 ),
             ],
-            _ => vec![
+            3 => vec![
                 button(
                     "import",
                     "Import bookmarks",
@@ -2868,6 +3174,7 @@ impl Shell {
                     "Clear all",
                 ),
             ],
+            _ => Vec::new(),
         };
         for (i, item) in rows.iter().enumerate() {
             match self.setting_rows.row_data(i) {
@@ -3044,6 +3351,7 @@ impl Shell {
             window.global::<Library>().set_can_undo(false);
         }
         let mut done = Vec::new();
+        let mut cache_pending = false;
         if matches!(what, "history" | "all") {
             self.history.borrow_mut().clear();
             done.push("history");
@@ -3058,9 +3366,31 @@ impl Shell {
                 let own = state.spaces.iter().filter(|s| s.own_logins);
                 own.map(|s| s.id).collect()
             };
-            let own: Vec<_> = own.into_iter().filter_map(|id| self.logins(id)).collect();
-            crate::web::clear_browsing_data(&own);
-            done.push("cookies and cache");
+            let mut contexts: Vec<(CacheContext, RequestContext)> = Vec::new();
+            if let Some(shared) = web::shared_context() {
+                contexts.push((CacheContext::Shared, shared));
+            }
+            for id in own {
+                if let Some(logins) = self.logins(id) {
+                    contexts.push((CacheContext::Space(id), logins));
+                }
+            }
+            let any_active = !self.active_transfers.borrow().is_empty();
+            for (key, context) in contexts {
+                web::delete_cookies(&context);
+                if any_active {
+                    self.pending_caches.borrow_mut().insert(key);
+                } else {
+                    web::clear_cache(&context);
+                }
+            }
+            if any_active {
+                cache_pending = true;
+                done.push("cookies");
+                self.save_pending_caches();
+            } else {
+                done.push("cookies and cache");
+            }
         }
         if matches!(what, "permissions" | "all") {
             crate::permissions::clear();
@@ -3069,14 +3399,16 @@ impl Shell {
         if what == "all" {
             done.push("downloads");
             self.downloads.borrow_mut().clear();
-            let count = self.saves.borrow().len();
-            for _ in 0..count {
-                self.dismiss_save(0);
-            }
+            self.clear_download_records(None);
         }
         if let Some(window) = self.window.upgrade() {
             let message = if done.is_empty() {
                 "Nothing to clear".to_owned()
+            } else if cache_pending {
+                format!(
+                    "Cleared {}; cache clears when transfers finish",
+                    done.join(", ")
+                )
             } else {
                 format!("Cleared {}", done.join(", "))
             };
@@ -3278,6 +3610,7 @@ impl Shell {
             // Its folder is still in use, so it goes at the next start.
             self.logins.borrow_mut().remove(&id);
             self.private_zooms.borrow_mut().clear();
+            self.forget_private_saves(id);
         }
         self.close_panels();
         self.show();
@@ -3463,35 +3796,190 @@ fn when(time: u64) -> String {
     }
 }
 
+const DESKTOP_FILE: &str = "breadweb.desktop";
+const DESKTOP_TEMPLATE: &str = include_str!("../data/breadweb.desktop");
+const DESKTOP_MIME_TYPES: [&str; 12] = [
+    "text/html",
+    "text/xml",
+    "application/xhtml+xml",
+    "x-scheme-handler/http",
+    "x-scheme-handler/https",
+    "application/x-extension-htm",
+    "application/x-extension-html",
+    "application/x-extension-shtml",
+    "application/x-extension-xhtml",
+    "application/x-extension-xht",
+    "x-scheme-handler/about",
+    "x-scheme-handler/unknown",
+];
+
 fn install_desktop_entry() -> std::io::Result<()> {
     let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .unwrap_or_default();
     let data = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".local/share"));
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    std::fs::create_dir_all(&config)?;
     let apps = data.join("applications");
-    std::fs::create_dir_all(&apps)?;
+    let installed = installed_desktop_entry(&data);
     let exe = std::env::current_exe()?;
-    let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=breadweb\nComment=The web browser for Bread OS\nExec=\"{}\" %U\nTerminal=false\nCategories=Network;WebBrowser;\nMimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;\n",
-        exe.display()
-    );
-    let file = apps.join("breadweb.desktop");
-    std::fs::write(&file, entry)?;
-    let _ = std::process::Command::new("xdg-settings")
-        .args(["set", "default-web-browser", "breadweb.desktop"])
-        .status();
-    for scheme in ["http", "https"] {
-        let _ = std::process::Command::new("xdg-mime")
-            .args([
-                "default",
-                "breadweb.desktop",
-                &format!("x-scheme-handler/{scheme}"),
-            ])
+    install_desktop_entry_files(&data, installed.as_deref(), &exe)?;
+    if apps.is_dir() {
+        let _ = std::process::Command::new("update-desktop-database")
+            .arg(&apps)
             .status();
     }
+    register_defaults(|program, args| {
+        Ok(std::process::Command::new(program)
+            .args(args)
+            .status()?
+            .success())
+    })
+}
+
+fn install_desktop_entry_files(
+    data: &Path,
+    installed: Option<&Path>,
+    exe: &Path,
+) -> std::io::Result<()> {
+    let apps = data.join("applications");
+    let local = apps.join(DESKTOP_FILE);
+    if installed.is_some() {
+        match std::fs::remove_file(&local) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    } else {
+        std::fs::create_dir_all(&apps)?;
+        let program = desktop_program(data, exe)?;
+        std::fs::write(&local, desktop_entry(&program))
+    }
+}
+
+fn register_defaults(
+    mut run: impl FnMut(&str, &[&str]) -> std::io::Result<bool>,
+) -> std::io::Result<()> {
+    let _ = run(
+        "xdg-settings",
+        &["set", "default-web-browser", DESKTOP_FILE],
+    );
+    for mime in DESKTOP_MIME_TYPES {
+        if !run("xdg-mime", &["default", DESKTOP_FILE, mime])? {
+            return Err(std::io::Error::other(format!(
+                "xdg-mime default {mime} failed"
+            )));
+        }
+    }
     Ok(())
+}
+
+fn installed_desktop_entry(data: &Path) -> Option<PathBuf> {
+    let dirs = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    installed_desktop_entry_in(data, &dirs)
+}
+
+fn installed_desktop_entry_in(data: &Path, dirs: &std::ffi::OsStr) -> Option<PathBuf> {
+    let local = data.join("applications").join(DESKTOP_FILE);
+    std::env::split_paths(dirs)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("applications").join(DESKTOP_FILE))
+        .filter(|file| !same_file(file, &local))
+        .find(|file| file.is_file())
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn desktop_program(data: &Path, exe: &Path) -> std::io::Result<String> {
+    if let Some(program) = plain_exec_path(exe) {
+        return Ok(program);
+    }
+    let launcher = launcher_for(data, exe)?;
+    plain_exec_path(&launcher).ok_or_else(|| {
+        std::io::Error::other(format!(
+            "{} cannot be written in a desktop entry",
+            launcher.display()
+        ))
+    })
+}
+
+fn desktop_entry(program: &str) -> String {
+    DESKTOP_TEMPLATE.replace("Exec=breadweb %U", &format!("Exec={program} %U"))
+}
+
+fn plain_exec_path(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if !path.is_absolute() || text.is_empty() {
+        return None;
+    }
+    let reserved = text.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(
+                ch,
+                '\\' | '"'
+                    | '\''
+                    | '$'
+                    | '`'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '#'
+                    | '~'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '%'
+                    | '!'
+                    | '='
+            )
+    });
+    if reserved {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn launcher_for(data: &Path, exe: &Path) -> std::io::Result<PathBuf> {
+    let dir = data.join("breadweb-launcher");
+    std::fs::create_dir_all(&dir)?;
+    let launcher = dir.join("breadweb");
+    let temp = dir.join(format!("breadweb.{}", std::process::id()));
+    match std::fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::os::unix::fs::symlink(exe, &temp)?;
+    if let Err(error) = std::fs::rename(&temp, &launcher) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(launcher)
 }
 
 fn essential_columns(width: f32) -> i32 {
@@ -3633,5 +4121,190 @@ mod tests {
             0
         );
         assert_eq!(kept_hit(&choices, None), 0);
+    }
+
+    #[test]
+    fn the_desktop_entry_uses_an_unquoted_exec_and_lists_every_mime_type() {
+        let entry = desktop_entry("/usr/local/share/breadweb-launcher/breadweb");
+        assert!(
+            entry.contains("\nExec=/usr/local/share/breadweb-launcher/breadweb %U\n"),
+            "{entry}"
+        );
+        assert!(!entry.contains("Exec=\""), "{entry}");
+        assert_eq!(
+            DESKTOP_TEMPLATE
+                .lines()
+                .find_map(|line| line.strip_prefix("MimeType=")),
+            Some(format!("{};", DESKTOP_MIME_TYPES.join(";"))).as_deref()
+        );
+    }
+
+    #[test]
+    fn the_packaged_desktop_entry_uses_the_installed_program() {
+        assert!(DESKTOP_TEMPLATE.contains("\nExec=breadweb %U\n"));
+        assert!(!DESKTOP_TEMPLATE.contains("Exec=\""), "{DESKTOP_TEMPLATE}");
+    }
+
+    #[test]
+    fn paths_that_desktop_files_cannot_parse_become_a_launcher() {
+        let root =
+            std::env::temp_dir().join(format!("breadweb-desktop-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("Bread Ecosystem/breadweb");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let data = root.join("data");
+        let program = desktop_program(&data, &exe).unwrap();
+        assert_eq!(
+            program,
+            data.join("breadweb-launcher/breadweb")
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert_eq!(
+            std::fs::read_link(&program)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            exe.canonicalize().unwrap()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn plain_paths_are_used_directly_in_the_desktop_entry() {
+        let path = Path::new("/home/breadway/.local/bin/breadweb");
+        assert_eq!(
+            desktop_program(Path::new("/tmp/unused"), path).unwrap(),
+            path.to_string_lossy()
+        );
+        assert!(plain_exec_path(Path::new("/tmp/100% complete")).is_none());
+        assert!(plain_exec_path(Path::new("/tmp/with space")).is_none());
+    }
+
+    #[test]
+    fn a_data_folder_that_is_also_unsafe_is_reported() {
+        let root = std::env::temp_dir().join(format!(
+            "breadweb-desktop-entry-data-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("Bread Ecosystem/breadweb");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let data = root.join("data folder");
+        let error = desktop_program(&data, &exe).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn installed_entries_ignore_relative_empty_and_local_paths() {
+        let root =
+            std::env::temp_dir().join(format!("breadweb-desktop-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("local");
+        let system = root.join("system");
+        let local_entry = data.join("applications").join(DESKTOP_FILE);
+        let system_entry = system.join("applications").join(DESKTOP_FILE);
+        std::fs::create_dir_all(local_entry.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(system_entry.parent().unwrap()).unwrap();
+        std::fs::write(&local_entry, b"local").unwrap();
+        std::fs::write(&system_entry, b"system").unwrap();
+        let dirs =
+            std::ffi::OsString::from(format!(":relative:{}:{}", data.display(), system.display()));
+        assert_eq!(
+            installed_desktop_entry_in(&data, &dirs),
+            Some(system_entry.clone())
+        );
+        let only_local = std::ffi::OsString::from(format!(":relative:{}", data.display()));
+        assert_eq!(installed_desktop_entry_in(&data, &only_local), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_installed_entry_removes_the_local_override() {
+        let root =
+            std::env::temp_dir().join(format!("breadweb-desktop-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("local");
+        let local = data.join("applications").join(DESKTOP_FILE);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, b"stale").unwrap();
+        let installed = root.join("system/applications").join(DESKTOP_FILE);
+        install_desktop_entry_files(&data, Some(&installed), Path::new("/unused")).unwrap();
+        assert!(!local.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn no_installed_entry_writes_a_parseable_local_entry() {
+        let root =
+            std::env::temp_dir().join(format!("breadweb-desktop-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("local");
+        let exe = root.join("bin/breadweb");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        install_desktop_entry_files(&data, None, &exe).unwrap();
+        let local = std::fs::read_to_string(data.join("applications").join(DESKTOP_FILE)).unwrap();
+        assert!(
+            local.contains(&format!("\nExec={} %U\n", exe.display())),
+            "{local}"
+        );
+        assert!(!local.contains("Exec=\""), "{local}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn registering_the_default_browser_covers_every_mime_type() {
+        let mut calls: Vec<(String, Vec<String>)> = Vec::new();
+        register_defaults(|program, args| {
+            calls.push((
+                program.to_owned(),
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            calls
+                .first()
+                .map(|(program, args)| (program.as_str(), args)),
+            Some((
+                "xdg-settings",
+                &vec![
+                    "set".to_owned(),
+                    "default-web-browser".to_owned(),
+                    DESKTOP_FILE.to_owned(),
+                ]
+            ))
+        );
+        assert_eq!(calls.len(), 1 + DESKTOP_MIME_TYPES.len());
+        for mime in DESKTOP_MIME_TYPES {
+            assert!(
+                calls.iter().any(|(program, args)| program == "xdg-mime"
+                    && args == &["default", DESKTOP_FILE, mime]),
+                "{mime} was not registered: {calls:?}"
+            );
+        }
+        let error = register_defaults(|program, _| Ok(program != "xdg-mime")).unwrap_err();
+        assert!(error.to_string().contains("xdg-mime default"), "{error}");
+    }
+
+    #[test]
+    fn pending_cache_file_keeps_private_contexts_out() {
+        let mut pending = HashSet::new();
+        pending.insert(CacheContext::Shared);
+        pending.insert(CacheContext::Space(3));
+        pending.insert(CacheContext::Space(4));
+        pending.insert(CacheContext::Space(5));
+        let file = pending_cache_file(&pending, |id| match id {
+            3 => Some((true, false)),
+            4 => Some((true, true)),
+            _ => None,
+        });
+        assert!(file.shared);
+        assert_eq!(file.spaces, vec![3]);
     }
 }

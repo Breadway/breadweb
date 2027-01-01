@@ -3,10 +3,13 @@ mod browse;
 mod clipboard;
 mod downloads;
 mod fields;
+mod file_drop;
 mod files;
 mod gpu;
 mod history;
 mod icons;
+mod keyguard;
+mod keymap;
 mod keys;
 mod notes;
 mod passkey;
@@ -41,6 +44,10 @@ use slint::{
     ComponentHandle, Timer, TimerMode,
     language::{KeyboardModifiers, PointerEventButton, PointerEventKind},
     wgpu_30::{WGPUConfiguration, WGPUSettings, wgpu},
+    winit_030::{
+        EventResult, WinitWindowAccessor,
+        winit::event::{ElementState, MouseScrollDelta, WindowEvent},
+    },
 };
 
 use shell::Shell;
@@ -53,8 +60,8 @@ pub use ui::{
     SaveItem, SettingItem, SpaceItem, TabItem, Theme, Vault,
 };
 
-/// CEF may have work that it does not ask for, so it is never left for longer.
-const LONGEST_WAIT: Duration = Duration::from_millis(33);
+/// CEF and GLib can have work without a wakeup. Keep a low-rate idle fallback.
+const LONGEST_WAIT: Duration = Duration::from_millis(250);
 
 thread_local! {
     static PUMP: Timer = Timer::default();
@@ -62,7 +69,7 @@ thread_local! {
     static DRAWN: Cell<u64> = const { Cell::new(0) };
     static SHELL: RefCell<std::rc::Weak<Shell>> = RefCell::default();
     static PUMPING: Cell<bool> = const { Cell::new(false) };
-    static PUMP_ARMED: Cell<bool> = const { Cell::new(false) };
+    static PUMP_DUE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 #[link(name = "glib-2.0")]
@@ -83,19 +90,24 @@ fn pump_glib() {
 }
 
 fn pump_in(delay: Duration) {
-    if PUMP_ARMED.replace(true) {
+    let delay = delay.min(LONGEST_WAIT);
+    let due = Instant::now() + delay;
+    // An immediate request must preempt the fallback, never postpone it.
+    if PUMP_DUE.get().is_some_and(|pending| pending <= due) {
         return;
     }
-    PUMP.with(|timer| timer.start(TimerMode::SingleShot, delay.min(LONGEST_WAIT), pump));
+    PUMP_DUE.set(Some(due));
+    PUMP.with(|timer| timer.start(TimerMode::SingleShot, delay, pump));
 }
 
 fn pump() {
-    PUMP_ARMED.set(false);
+    PUMP_DUE.set(None);
     if !PUMPING.replace(true) {
         pump_glib();
         do_message_loop_work();
         PUMPING.set(false);
     }
+    pump_in(LONGEST_WAIT);
 }
 
 wrap_app! {
@@ -122,7 +134,9 @@ wrap_app! {
                 // tiny popup windows, and here those are tabs.
                 let name = "disable-features".into();
                 let others = CefString::from(&line.switch_value(Some(&name))).to_string();
-                let all = format!("FileChooserMinWindowSize,{others}");
+                // Windowless CEF 158 crashes in IdentityDialogController when
+                // showing FedCM verification. Let sites use fallback sign-in.
+                let all = format!("FileChooserMinWindowSize,FedCm,{others}");
                 line.append_switch_with_value(
                     Some(&name),
                     Some(&all.trim_end_matches(',').into()),
@@ -286,6 +300,29 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
         };
         page.button(button, down, x, y, modifiers);
     });
+    // Slint converts line deltas to pixels before hit testing. Keep the raw
+    // notches for wheel scrolls. Pixel deltas are trackpad gestures, which
+    // GTK and browser apps scale up before scrolling the page.
+    let notches = std::rc::Rc::new(Cell::new(None));
+    let pending = notches.clone();
+    let physical = std::rc::Rc::new(Cell::new(None));
+    let physical_event = physical.clone();
+    window.window().on_winit_window_event(move |_, event| {
+        pending.set(match event {
+            WindowEvent::MouseWheel {
+                delta: MouseScrollDelta::LineDelta(x, y),
+                ..
+            } => Some((*x, *y)),
+            _ => None,
+        });
+        physical_event.set(match event {
+            WindowEvent::KeyboardInput { event, .. } => {
+                keys::physical(event).map(|key| (event.state == ElementState::Pressed, key))
+            }
+            _ => None,
+        });
+        EventResult::Propagate
+    });
     let shell = std::rc::Rc::downgrade(all);
     window.on_scrolled(move |x, y, dx, dy, modifiers| {
         let shell = shell.upgrade();
@@ -293,14 +330,33 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
             shell.close_hints();
         }
         if let Some(page) = shell.and_then(|s| s.page()) {
+            let (dx, dy) = match notches.take() {
+                Some((x, y)) => (x * 120.0, y * 120.0),
+                None => (dx * 2.5, dy * 2.5),
+            };
             page.scrolled(x, y, dx, dy, flags(&modifiers));
         }
     });
     let shell = std::rc::Rc::downgrade(all);
     window.on_key(move |text, modifiers, down| {
         if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
-            page.key(&text, flags(&modifiers), down);
+            let key = physical
+                .take()
+                .and_then(|(pressed, key)| (pressed == down).then_some(key));
+            page.key(&text, flags(&modifiers), down, key);
         }
+    });
+}
+
+/// Let breadd know of a panic, so that the user can report it. The message stays
+/// out of it, since it can quote what the user has open.
+fn report_panics() {
+    use bread_utils::bug::panic::{Config, configure};
+    configure(Config {
+        app: "web".into(),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        socket: bread_shared::resolve_socket_path(),
+        include_message: false,
     });
 }
 
@@ -324,8 +380,14 @@ fn main() -> anyhow::Result<()> {
     if code >= 0 {
         std::process::exit(code);
     }
+    report_panics();
 
     let profile = profile()?;
+    let command_line: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = keyguard::ensure_profile_opens(&profile, &command_line) {
+        keyguard::tell_user(&error.to_string());
+        std::process::exit(1);
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -389,6 +451,9 @@ fn main() -> anyhow::Result<()> {
     for address in launch_addresses(std::env::args_os().skip(1), &folder) {
         shell.open(&address);
     }
+    let drops = std::rc::Rc::new(RefCell::new(None));
+    let listener = drops.clone();
+    let view = window.as_weak();
     let weak = std::rc::Rc::downgrade(&shell);
     window
         .window()
@@ -417,10 +482,19 @@ fn main() -> anyhow::Result<()> {
             {
                 let gpu = gpu::Gpu::new(device.clone(), queue.clone());
                 let shell = weak.clone();
+                let view = view.clone();
+                let listener = listener.clone();
                 // After this frame, when the window has its size.
                 Timer::single_shot(Duration::ZERO, move || {
                     if let Some(shell) = shell.upgrade() {
                         shell.start(gpu);
+                        if let Some(window) = view.upgrade() {
+                            let timer = file_drop::listen(window.window(), shell);
+                            if timer.is_none() {
+                                eprintln!("breadweb: no Wayland drop listener");
+                            }
+                            listener.replace(timer);
+                        }
                     }
                 });
             }
@@ -449,6 +523,7 @@ fn main() -> anyhow::Result<()> {
 
     pump();
     window.run()?;
+    drops.take();
 
     // CEF must see every page go before it can stop.
     shell.close_all();

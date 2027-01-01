@@ -100,15 +100,41 @@ pub fn deliver_sponsor(number: u64, video: &str, segments: &serde_json::Value) {
     }
 }
 
-/// Delete the cookies and the cache of the shared logins, and of these.
-pub fn clear_browsing_data(others: &[RequestContext]) {
-    let shared = request_context_get_global_context();
-    for context in shared.iter().chain(others) {
-        if let Some(cookies) = context.cookie_manager(None) {
-            cookies.delete_cookies(None, None, None);
-        }
-        context.clear_http_cache(None);
+/// The logins shared by spaces without their own.
+pub fn shared_context() -> Option<RequestContext> {
+    request_context_get_global_context()
+}
+
+/// Forget the cookies stored by this context.
+pub fn delete_cookies(context: &RequestContext) {
+    if let Some(cookies) = context.cookie_manager(None) {
+        cookies.delete_cookies(None, None, None);
     }
+}
+
+wrap_completion_callback! {
+    struct CacheCleared;
+
+    impl CompletionCallback {}
+}
+
+wrap_task! {
+    struct ClearCache {
+        context: RequestContext,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let mut done = CacheCleared::new();
+            self.context.clear_http_cache(Some(&mut done));
+        }
+    }
+}
+
+/// Forget the HTTP cache stored by this context, from CEF's own event loop.
+pub fn clear_cache(context: &RequestContext) {
+    let mut task = ClearCache::new(context.clone());
+    post_task(ThreadId::UI, Some(&mut task));
 }
 
 /// What a line in the right-click menu does.
@@ -236,6 +262,10 @@ pub struct Page {
     /// The mouse buttons that are held.
     buttons: Cell<u32>,
     clicks: Cell<Clicks>,
+    /// A page drag that has not dropped or ended yet.
+    drag: RefCell<Option<Dragging>>,
+    /// Invalidates pending file transfers when a tab changes or navigates.
+    pub file_epoch: Cell<u64>,
     /// A page asked to copy, and is still waiting for the answer to that.
     copying: Cell<bool>,
     /// Messages from Chromium's own debugging protocol, and their numbers.
@@ -273,6 +303,12 @@ struct Clicks {
     count: i32,
 }
 
+struct Dragging {
+    data: DragData,
+    ops: DragOperationsMask,
+    entered: bool,
+}
+
 impl Page {
     fn new(
         window: slint::Weak<MainWindow>,
@@ -303,6 +339,8 @@ impl Page {
             screen: Cell::default(),
             buttons: Cell::default(),
             clicks: Cell::default(),
+            drag: RefCell::default(),
+            file_epoch: Cell::default(),
             shown: Cell::default(),
             closing: Cell::default(),
             saving: RefCell::default(),
@@ -485,9 +523,11 @@ impl Page {
     }
 
     pub fn hide(&self) {
+        self.file_epoch.set(self.file_epoch.get() + 1);
         self.shown.set(false);
         self.paused.set(false);
         self.buttons.set(0);
+        self.drag.borrow_mut().take();
         if let Some(window) = self.window.upgrade() {
             window.set_popup_open(false);
             window.set_popup(Default::default());
@@ -1138,6 +1178,43 @@ impl Page {
         }
     }
 
+    /// CEF fixes the drag data at enter. Advertise Files with an inert name,
+    /// then replace that drag with the actual files only after a Wayland drop.
+    pub fn file_over(&self, x: f32, y: f32, enter: bool) {
+        if let Some(host) = self.host() {
+            let event = self.mouse(x, y, 0);
+            let copy = cef::sys::cef_drag_operations_mask_t::DRAG_OPERATION_COPY.into();
+            if enter && let Some(mut data) = drag_data_create() {
+                data.add_file(Some(&"/dev/null/file".into()), None);
+                host.drag_target_drag_enter(Some(&mut data), Some(&event), copy);
+            }
+            host.drag_target_drag_over(Some(&event), copy);
+        }
+    }
+
+    pub fn file_leave(&self) {
+        if let Some(host) = self.host() {
+            host.drag_target_drag_leave();
+        }
+    }
+
+    pub fn file_drop(&self, x: f32, y: f32, paths: &[String]) {
+        let (Some(host), Some(mut data)) = (self.host(), drag_data_create()) else {
+            return;
+        };
+        for path in paths {
+            data.add_file(Some(&path.as_str().into()), None);
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.invoke_focus_page();
+        }
+        let event = self.mouse(x, y, 0);
+        let copy = cef::sys::cef_drag_operations_mask_t::DRAG_OPERATION_COPY.into();
+        host.drag_target_drag_enter(Some(&mut data), Some(&event), copy);
+        host.drag_target_drag_over(Some(&event), copy);
+        host.drag_target_drop(Some(&event));
+    }
+
     fn mouse(&self, x: f32, y: f32, modifiers: u32) -> MouseEvent {
         MouseEvent {
             x: x as i32,
@@ -1146,10 +1223,64 @@ impl Page {
         }
     }
 
+    /// Send a drag over the page. Returns false if there is no drag.
+    fn dragging(&self, x: f32, y: f32, modifiers: u32) -> bool {
+        let Some(host) = self.host() else {
+            return false;
+        };
+        let (mut data, ops, enter) = {
+            let mut all = self.drag.borrow_mut();
+            let Some(drag) = all.as_mut() else {
+                return false;
+            };
+            let enter = !drag.entered;
+            drag.entered = true;
+            (Clone::clone(&drag.data), drag.ops, enter)
+        };
+        let event = self.mouse(x, y, modifiers);
+        if enter {
+            host.drag_target_drag_enter(Some(&mut data), Some(&event), ops);
+        }
+        host.drag_target_drag_over(Some(&event), ops);
+        true
+    }
+
+    fn end_drag(&self, event: &MouseEvent) -> bool {
+        let Some(drag) = self.drag.borrow_mut().take() else {
+            return false;
+        };
+        let Some(host) = self.host() else {
+            return true;
+        };
+        let mut data = drag.data;
+        if !drag.entered {
+            host.drag_target_drag_enter(Some(&mut data), Some(event), drag.ops);
+        }
+        host.drag_target_drop(Some(event));
+        use cef::sys::cef_drag_operations_mask_t as Op;
+        let allowed: Op = drag.ops.into();
+        let op = if (allowed & Op::DRAG_OPERATION_MOVE) != Op::DRAG_OPERATION_NONE {
+            Op::DRAG_OPERATION_MOVE
+        } else if (allowed & Op::DRAG_OPERATION_COPY) != Op::DRAG_OPERATION_NONE {
+            Op::DRAG_OPERATION_COPY
+        } else {
+            Op::DRAG_OPERATION_NONE
+        };
+        host.drag_source_ended_at(event.x, event.y, DragOperationsMask::from(op));
+        host.drag_source_system_drag_ended();
+        true
+    }
+
     pub fn moved(&self, x: f32, y: f32, modifiers: u32) {
+        if self.dragging(x, y, modifiers) {
+            return;
+        }
         if let Some(host) = self.host() {
             host.send_mouse_move_event(Some(&self.mouse(x, y, modifiers)), 0);
         }
+        // CEF calls back into start_dragging during the move that begins a
+        // drag, so tell the page where the pointer is before the next move.
+        let _ = self.dragging(x, y, modifiers);
     }
 
     pub fn button(&self, button: MouseButtonType, down: bool, x: f32, y: f32, modifiers: u32) {
@@ -1177,6 +1308,12 @@ impl Page {
                 count: if again { last.count % 3 + 1 } else { 1 },
             });
         }
+        if self.drag.borrow().is_some() {
+            if button == MouseButtonType::LEFT && !down {
+                self.end_drag(&event);
+            }
+            return;
+        }
         if let Some(host) = self.host() {
             host.send_mouse_click_event(
                 Some(&event),
@@ -1203,14 +1340,20 @@ impl Page {
         }
     }
 
-    pub fn key(self: &std::rc::Rc<Self>, text: &str, modifiers: u32, down: bool) {
+    pub fn key(
+        self: &std::rc::Rc<Self>,
+        text: &str,
+        modifiers: u32,
+        down: bool,
+        physical: Option<keys::Physical>,
+    ) {
         if is_text_commit(text) {
             if down && modifiers & (keys::CONTROL | keys::ALT) == 0 {
                 self.insert(text);
             }
             return;
         }
-        let (Some(host), Some(key)) = (self.host(), keys::pressed(text)) else {
+        let (Some(host), Some(key)) = (self.host(), keys::resolve(text, physical)) else {
             return;
         };
         let mut event = KeyEvent {
@@ -1221,6 +1364,7 @@ impl Page {
             },
             modifiers,
             windows_key_code: key.code,
+            native_key_code: key.native,
             character: key.types,
             unmodified_character: key.types,
             ..Default::default()
@@ -1413,6 +1557,24 @@ wrap_render_handler! {
     }
 
     impl RenderHandler {
+        fn start_dragging(
+            &self,
+            _browser: Option<&mut Browser>,
+            drag_data: Option<&mut DragData>,
+            allowed_ops: DragOperationsMask,
+            _x: i32,
+            _y: i32,
+        ) -> i32 {
+            let Some(drag_data) = drag_data else { return 0 };
+            drag_data.reset_file_contents();
+            *self.page.drag.borrow_mut() = Some(Dragging {
+                data: Clone::clone(drag_data),
+                ops: allowed_ops,
+                entered: false,
+            });
+            1
+        }
+
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
                 (rect.width, rect.height) = self.page.size.get();
@@ -1591,6 +1753,12 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition: TransitionType) {
+            if frame.is_some_and(|frame| frame.is_main() != 0) {
+                self.page.file_epoch.set(self.page.file_epoch.get() + 1);
+            }
+        }
+
         fn on_load_end(
             &self,
             _browser: Option<&mut Browser>,
