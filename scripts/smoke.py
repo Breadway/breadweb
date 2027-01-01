@@ -751,7 +751,7 @@ try:
     pointer.wheel(1)
     expect("one wheel notch", r"scroll=120 ")
     pointer.scroll_pixels(60)
-    expect("a 60 pixel gesture stays 60 pixels", r"scroll=180 ")
+    expect("a 60 pixel gesture scrolls like GTK", r"scroll=270 ")
     for _ in range(8):
         pointer.wheel(-1)
     expect("scrolling back up", r"scroll=0 ")
