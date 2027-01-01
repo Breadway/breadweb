@@ -1340,14 +1340,20 @@ impl Page {
         }
     }
 
-    pub fn key(self: &std::rc::Rc<Self>, text: &str, modifiers: u32, down: bool) {
+    pub fn key(
+        self: &std::rc::Rc<Self>,
+        text: &str,
+        modifiers: u32,
+        down: bool,
+        physical: Option<keys::Physical>,
+    ) {
         if is_text_commit(text) {
             if down && modifiers & (keys::CONTROL | keys::ALT) == 0 {
                 self.insert(text);
             }
             return;
         }
-        let (Some(host), Some(key)) = (self.host(), keys::pressed(text)) else {
+        let (Some(host), Some(key)) = (self.host(), keys::resolve(text, physical)) else {
             return;
         };
         let mut event = KeyEvent {
@@ -1358,6 +1364,7 @@ impl Page {
             },
             modifiers,
             windows_key_code: key.code,
+            native_key_code: key.native,
             character: key.types,
             unmodified_character: key.types,
             ..Default::default()

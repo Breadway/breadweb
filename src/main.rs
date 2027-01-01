@@ -9,6 +9,7 @@ mod gpu;
 mod history;
 mod icons;
 mod keyguard;
+mod keymap;
 mod keys;
 mod notes;
 mod passkey;
@@ -45,7 +46,7 @@ use slint::{
     wgpu_30::{WGPUConfiguration, WGPUSettings, wgpu},
     winit_030::{
         EventResult, WinitWindowAccessor,
-        winit::event::{MouseScrollDelta, WindowEvent},
+        winit::event::{ElementState, MouseScrollDelta, WindowEvent},
     },
 };
 
@@ -303,12 +304,20 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
     // notches for page scrolls, but let Slint handle pixel scaling and routing.
     let notches = std::rc::Rc::new(Cell::new(None));
     let pending = notches.clone();
+    let physical = std::rc::Rc::new(Cell::new(None));
+    let physical_event = physical.clone();
     window.window().on_winit_window_event(move |_, event| {
         pending.set(match event {
             WindowEvent::MouseWheel {
                 delta: MouseScrollDelta::LineDelta(x, y),
                 ..
             } => Some((*x, *y)),
+            _ => None,
+        });
+        physical_event.set(match event {
+            WindowEvent::KeyboardInput { event, .. } => {
+                keys::physical(event).map(|key| (event.state == ElementState::Pressed, key))
+            }
             _ => None,
         });
         EventResult::Propagate
@@ -330,7 +339,10 @@ fn connect(window: &MainWindow, all: &std::rc::Rc<Shell>) {
     let shell = std::rc::Rc::downgrade(all);
     window.on_key(move |text, modifiers, down| {
         if let Some(page) = shell.upgrade().and_then(|s| s.page()) {
-            page.key(&text, flags(&modifiers), down);
+            let key = physical
+                .take()
+                .and_then(|(pressed, key)| (pressed == down).then_some(key));
+            page.key(&text, flags(&modifiers), down, key);
         }
     });
 }
