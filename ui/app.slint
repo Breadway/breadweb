@@ -385,7 +385,7 @@ export component MainWindow inherits Window {
     callback show-space(id: int);
     callback edit-space(id: int);
     callback new-space();
-    callback sidebar-resized(width: length);
+    callback sidebar-resized(width: length, done: bool);
     callback sidebar-toggled();
     callback open-settings();
     callback space-moved(from: int, to: int);
@@ -1145,11 +1145,11 @@ export component MainWindow inherits Window {
                             root.sidebar-resizing-at = self.mouse-x;
                         } else if (event.kind == PointerEventKind.move && root.sidebar-resizing) {
                             root.sidebar-width = clamp(root.sidebar-resizing-from + self.mouse-x - root.sidebar-resizing-at, 180px, 480px);
-                            root.sidebar-resized(root.sidebar-width);
+                            root.sidebar-resized(root.sidebar-width, false);
                         } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
                             if (root.sidebar-resizing) {
                                 root.sidebar-resizing = false;
-                                root.sidebar-resized(root.sidebar-width);
+                                root.sidebar-resized(root.sidebar-width, true);
                             }
                         }
                     }

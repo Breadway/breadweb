@@ -222,20 +222,29 @@ pub struct Shell {
     said: Timer,
 }
 
+/// The state to open, and the state that was on disk before it. A loaded
+/// state that drops tabs at a normal startup differs from the disk copy, so
+/// the first save writes the kept tabs and a later crash cannot bring back
+/// the ones that were closed.
+fn reopened_state(mut state: State, reopen_tabs: bool, resumed: bool) -> (State, Option<State>) {
+    let saved = Some(state.clone());
+    state.for_reopen(reopen_tabs, resumed);
+    (state, saved)
+}
+
 impl Shell {
     pub fn new(window: &MainWindow, profile: PathBuf) -> anyhow::Result<Rc<Self>> {
         let settings = Settings::load(&profile);
         let file = profile.join("spaces.json");
-        let state = match State::load(&file) {
-            Ok(Some(mut state)) => {
+        let (state, saved_state) = match State::load(&file) {
+            Ok(Some(state)) => {
                 forget_removed_spaces(&profile, &state);
-                state.for_reopen(settings.reopen_tabs, resumed());
-                state
+                reopened_state(state, settings.reopen_tabs, resumed())
             }
             Ok(None) => {
                 let mut state = State::default();
                 state.add_tab("https://bos.breadway.dev", None, true);
-                state
+                (state, None)
             }
             Err(error) => {
                 let kept = crate::store::broken_path(&file);
@@ -244,10 +253,9 @@ impl Shell {
                     kept.display()
                 );
                 std::fs::rename(&file, &kept)?;
-                State::default()
+                (State::default(), None)
             }
         };
-        let saved_state = state.clone();
         let last_public = Cell::new(if state.space().private {
             None
         } else {
@@ -277,7 +285,7 @@ impl Shell {
             gpu: OnceCell::new(),
             profile,
             state: RefCell::new(state),
-            saved: RefCell::new(Some(saved_state)),
+            saved: RefCell::new(saved_state),
             last_public,
             pages: RefCell::default(),
             logins: RefCell::default(),
@@ -372,8 +380,8 @@ impl Shell {
         on!(on_new_tab, |shell| shell.act(Action::NewTab));
         on!(on_edit_address, |shell| shell.act(Action::Address));
         on!(on_new_space, |shell| shell.act(Action::NewSpace));
-        on!(on_sidebar_resized, |shell, width| shell
-            .sidebar_resized(width));
+        on!(on_sidebar_resized, |shell, width, done| shell
+            .sidebar_resized(width, done));
         on!(on_sidebar_toggled, |shell| shell.sidebar_toggled());
         on!(on_space_moved, |shell, from, to| shell
             .move_space(from as usize, to as usize));
@@ -2383,7 +2391,7 @@ impl Shell {
         }
     }
 
-    pub fn sidebar_resized(self: &Rc<Self>, width: f32) {
+    pub fn sidebar_resized(self: &Rc<Self>, width: f32, done: bool) {
         let width = width.clamp(180.0, 480.0);
         self.state.borrow_mut().sidebar_width = width;
         if let Some(window) = self.window.upgrade() {
@@ -2392,7 +2400,11 @@ impl Shell {
             }
             window.set_essential_cols(essential_columns(width));
         }
-        self.save_soon();
+        if done {
+            self.save_spaces();
+        } else {
+            self.save_soon();
+        }
     }
 
     pub fn sidebar_toggled(self: &Rc<Self>) {
@@ -4117,6 +4129,25 @@ mod tests {
         assert!(!update_rows(&rows, vec![tab(3), tab(1), tab(2)]));
         let same = [(3, false, false), (1, false, false), (2, false, false)];
         assert_eq!(told(&rows), same);
+    }
+
+    #[test]
+    fn pruning_at_startup_is_saved_so_a_crash_cannot_bring_tabs_back() {
+        let mut state = State::default();
+        let keep = state.add_tab("https://keep.test", None, true);
+        let close = state.add_tab("https://close.test", None, true);
+        state.tab_mut(keep).unwrap().pinned = true;
+        state.show_tab(close);
+        let (normal, saved) = reopened_state(state.clone(), false, false);
+        assert_eq!(normal.space().tabs.len(), 1);
+        assert_ne!(saved.as_ref(), Some(&normal));
+        let file = std::env::temp_dir().join(format!("breadweb-reopen-{}.json", std::process::id()));
+        normal.save(&file).unwrap();
+        let back = State::load(&file).unwrap().unwrap();
+        let (recovered, _) = reopened_state(back, false, true);
+        assert_eq!(recovered.space().tabs.len(), 1);
+        assert_eq!(recovered.space().tabs[0].url, "https://keep.test");
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]
