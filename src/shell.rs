@@ -4141,7 +4141,8 @@ mod tests {
         let (normal, saved) = reopened_state(state.clone(), false, false);
         assert_eq!(normal.space().tabs.len(), 1);
         assert_ne!(saved.as_ref(), Some(&normal));
-        let file = std::env::temp_dir().join(format!("breadweb-reopen-{}.json", std::process::id()));
+        let file =
+            std::env::temp_dir().join(format!("breadweb-reopen-{}.json", std::process::id()));
         normal.save(&file).unwrap();
         let back = State::load(&file).unwrap().unwrap();
         let (recovered, _) = reopened_state(back, false, true);
