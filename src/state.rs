@@ -36,6 +36,18 @@ pub struct Space {
     pub active: Option<Id>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedTab {
+    pub space: Id,
+    pub url: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub at: usize,
+}
+
 impl Space {
     /// Its tabs as the sidebar shows them.
     pub fn order(&self) -> Vec<&Tab> {
@@ -57,6 +69,9 @@ pub struct State {
     pub sidebar_width: f32,
     #[serde(default = "sidebar_open_default")]
     pub sidebar_open: bool,
+    /// Closed tabs that can be opened again, the oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<ClosedTab>,
 }
 
 fn sidebar_width_default() -> f32 {
@@ -75,6 +90,7 @@ impl Default for State {
             next: 1,
             sidebar_width: sidebar_width_default(),
             sidebar_open: sidebar_open_default(),
+            closed: Vec::new(),
         };
         state.add_space("Personal", "globe", false);
         state
@@ -155,6 +171,14 @@ impl State {
             space.tabs.retain(|t| t.pinned);
             let here = |id: &Id| space.tabs.iter().any(|t| t.id == *id);
             space.active = space.active.filter(here);
+        }
+    }
+
+    /// What to bring back at startup. A crash recovery keeps every saved tab,
+    /// even when the setting says not to reopen tabs.
+    pub fn for_reopen(&mut self, reopen_tabs: bool, resumed: bool) {
+        if !reopen_tabs && !resumed {
+            self.keep_essentials();
         }
     }
 
@@ -302,6 +326,8 @@ impl State {
         {
             kept.active = first.id;
         }
+        kept.closed
+            .retain(|tab| kept.spaces.iter().any(|space| space.id == tab.space));
         crate::store::save_json(file, &kept)?;
         Ok(())
     }
@@ -390,6 +416,55 @@ mod tests {
         state.keep_essentials();
         assert_eq!(state.space().tabs.len(), 1);
         assert_eq!(state.space().active, None);
+    }
+
+    #[test]
+    fn crash_recovery_keeps_every_tab_even_when_reopen_is_off() {
+        let (mut state, ids) = with_tabs(2);
+        state.tab_mut(ids[0]).unwrap().pinned = true;
+        state.show_tab(ids[1]);
+        let mut normal = state.clone();
+        normal.for_reopen(false, false);
+        assert_eq!(normal.space().tabs.len(), 1);
+        let mut resumed = state.clone();
+        resumed.for_reopen(false, true);
+        assert_eq!(resumed, state);
+        assert_eq!(resumed.space().active, Some(ids[1]));
+        let mut reopen_on = state.clone();
+        reopen_on.for_reopen(true, false);
+        assert_eq!(reopen_on, state);
+    }
+
+    #[test]
+    fn closed_tabs_are_kept_for_public_spaces_only() {
+        let file = std::env::temp_dir().join(format!("breadweb-closed-{}", std::process::id()));
+        let (mut state, ids) = with_tabs(2);
+        let public = state.active;
+        state.closed.push(ClosedTab {
+            space: public,
+            url: "https://closed.test".into(),
+            pinned: false,
+            muted: true,
+            at: 0,
+        });
+        let private = state.show_private();
+        let secret = state.add_tab("https://secret.test", None, true);
+        state.remove_tab(secret);
+        state.closed.push(ClosedTab {
+            space: private,
+            url: "https://secret.test".into(),
+            pinned: false,
+            muted: false,
+            at: 0,
+        });
+        state.show_tab(ids[0]);
+        state.save(&file).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("closed.test") && !text.contains("secret"));
+        let back = State::load(&file).unwrap().unwrap();
+        assert_eq!(back.closed.len(), 1);
+        assert_eq!(back.closed[0].url, "https://closed.test");
+        fs::remove_file(file).unwrap();
     }
 
     #[test]

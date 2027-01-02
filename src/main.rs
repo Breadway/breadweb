@@ -522,10 +522,11 @@ fn main() -> anyhow::Result<()> {
     }
 
     pump();
-    window.run()?;
+    let run = window.run();
     drops.take();
 
-    // CEF must see every page go before it can stop.
+    // CEF must see every page go before it can stop. Also save when the
+    // window could not run, such as when Knead went away.
     shell.close_all();
     let limit = Instant::now() + Duration::from_secs(5);
     while web::open_pages() > 0 && Instant::now() < limit {
@@ -533,6 +534,7 @@ fn main() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     }
     shutdown();
+    run?;
     Ok(())
 }
 

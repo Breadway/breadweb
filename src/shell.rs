@@ -26,7 +26,7 @@ use crate::{
     question::Typed,
     saves::{self, How, Save},
     settings::Settings,
-    state::{Id, State},
+    state::{ClosedTab, Id, State},
     web::{self, Event, Listener, Page},
     words::{self, Action},
 };
@@ -48,14 +48,6 @@ struct PendingLogins {
     name: String,
     icon: String,
     own_logins: bool,
-}
-
-struct ClosedTab {
-    space: Id,
-    url: String,
-    pinned: bool,
-    muted: bool,
-    at: usize,
 }
 
 enum RemovedEntry {
@@ -114,6 +106,10 @@ fn save_origin(space: (Id, bool, bool)) -> SaveOrigin {
     }
 }
 
+fn resumed() -> bool {
+    std::env::var_os("KNEAD_RESUME").is_some_and(|value| value == "1")
+}
+
 /// Only shared and non-private context keys are safe to keep on disk.
 fn pending_cache_file(
     pending: &HashSet<CacheContext>,
@@ -140,12 +136,15 @@ pub struct Shell {
     gpu: OnceCell<Rc<Gpu>>,
     profile: PathBuf,
     state: RefCell<State>,
+    /// The last state written to disk, so unchanged state is not saved twice.
+    saved: RefCell<Option<State>>,
+    /// The public space shown before the private one.
+    last_public: Cell<Option<Id>>,
     /// The tabs that have been opened since the start.
     pages: RefCell<HashMap<Id, Rc<Page>>>,
     /// Where the spaces with their own logins keep them.
     logins: RefCell<HashMap<Id, RequestContext>>,
     shown: Cell<Option<Id>>,
-    closed: RefCell<Vec<ClosedTab>>,
     unload_queue: RefCell<VecDeque<Id>>,
     unload_waiting: Cell<Option<Id>>,
     pending_logins: RefCell<Option<PendingLogins>>,
@@ -230,9 +229,7 @@ impl Shell {
         let state = match State::load(&file) {
             Ok(Some(mut state)) => {
                 forget_removed_spaces(&profile, &state);
-                if !settings.reopen_tabs {
-                    state.keep_essentials();
-                }
+                state.for_reopen(settings.reopen_tabs, resumed());
                 state
             }
             Ok(None) => {
@@ -250,6 +247,12 @@ impl Shell {
                 State::default()
             }
         };
+        let saved_state = state.clone();
+        let last_public = Cell::new(if state.space().private {
+            None
+        } else {
+            Some(state.active)
+        });
         window.set_sidebar_width(state.sidebar_width.clamp(180.0, 480.0));
         window.set_essential_cols(essential_columns(state.sidebar_width));
         window.set_sidebar(state.sidebar_open);
@@ -274,10 +277,11 @@ impl Shell {
             gpu: OnceCell::new(),
             profile,
             state: RefCell::new(state),
+            saved: RefCell::new(Some(saved_state)),
+            last_public,
             pages: RefCell::default(),
             logins: RefCell::default(),
             shown: Cell::default(),
-            closed: RefCell::default(),
             unload_queue: RefCell::default(),
             unload_waiting: Cell::default(),
             pending_logins: RefCell::default(),
@@ -628,9 +632,7 @@ impl Shell {
     }
 
     pub fn close_all(&self) {
-        if let Err(error) = self.state.borrow().save(&self.profile.join("spaces.json")) {
-            eprintln!("breadweb: could not save the spaces: {error}");
-        }
+        self.save_spaces();
         crate::browse::flush_history();
         let pages: Vec<_> = self.pages.borrow_mut().drain().collect();
         for (_, page) in pages {
@@ -997,16 +999,16 @@ impl Shell {
                 self.forget_private_saves(home);
             }
         } else if let (Some(home), Some(tab)) = (home, gone) {
-            let mut closed = self.closed.borrow_mut();
-            closed.push(ClosedTab {
+            let mut state = self.state.borrow_mut();
+            state.closed.push(ClosedTab {
                 space: home,
                 url: tab.url,
                 pinned: tab.pinned,
                 muted: tab.muted,
                 at: at.unwrap_or(usize::MAX),
             });
-            if closed.len() > 50 {
-                closed.remove(0);
+            if state.closed.len() > 50 {
+                state.closed.remove(0);
             }
         }
         self.close_page(id);
@@ -1254,10 +1256,6 @@ impl Shell {
                     }
                 }
                 self.refresh();
-                let file = self.profile.join("spaces.json");
-                if let Err(error) = self.state.borrow().save(&file) {
-                    eprintln!("breadweb: could not save the spaces: {error}");
-                }
             }
             TabAction::Reload => {
                 let page = self.pages.borrow().get(&id).cloned();
@@ -1316,10 +1314,6 @@ impl Shell {
                     page.set_muted(muted);
                 }
                 self.refresh();
-                let file = self.profile.join("spaces.json");
-                if let Err(error) = self.state.borrow().save(&file) {
-                    eprintln!("breadweb: could not save the spaces: {error}");
-                }
             }
             TabAction::Close => self.leave_tab(id),
             TabAction::CloseOthers => {
@@ -2098,17 +2092,19 @@ impl Shell {
                 }
             }
             Action::ReopenTab => {
-                let last = self.closed.borrow_mut().pop();
-                if let Some(tab) = last {
-                    {
-                        let mut state = self.state.borrow_mut();
-                        if state
+                let reopened = {
+                    let mut state = self.state.borrow_mut();
+                    let last = state.closed.pop();
+                    if let Some(tab) = &last
+                        && state
                             .reopen_tab(tab.space, tab.url.clone(), tab.pinned, tab.muted, tab.at)
                             .is_none()
-                        {
-                            state.add_tab(&tab.url, None, true);
-                        }
+                    {
+                        state.add_tab(&tab.url, None, true);
                     }
+                    last.is_some()
+                };
+                if reopened {
                     self.show();
                 }
             }
@@ -2138,10 +2134,6 @@ impl Shell {
                     }
                 }
                 self.refresh();
-                let file = self.profile.join("spaces.json");
-                if let Err(error) = self.state.borrow().save(&file) {
-                    eprintln!("breadweb: could not save the spaces: {error}");
-                }
             }
             Action::Reload => {
                 if let Some(page) = page {
@@ -2409,7 +2401,7 @@ impl Shell {
             window.set_sidebar(open);
             window.set_peek(false);
             self.state.borrow_mut().sidebar_open = open;
-            self.save_soon();
+            self.save_spaces();
         }
     }
 
@@ -2417,15 +2409,43 @@ impl Shell {
         let shell = Rc::downgrade(self);
         self.saving.start(
             TimerMode::SingleShot,
-            Duration::from_millis(400),
+            Duration::from_millis(200),
             move || {
                 let Some(shell) = shell.upgrade() else { return };
-                let file = shell.profile.join("spaces.json");
-                if let Err(error) = shell.state.borrow().save(&file) {
-                    eprintln!("breadweb: could not save the spaces: {error}");
-                }
+                shell.save_spaces();
             },
         );
+    }
+
+    /// Save the spaces now when their contents changed, so a crash loses as
+    /// little as possible.
+    fn save_spaces(&self) {
+        let mut state = self.state.borrow().clone();
+        if !state.space().private {
+            self.last_public.set(Some(state.active));
+        } else {
+            let last = self
+                .last_public
+                .get()
+                .filter(|id| state.spaces.iter().any(|s| s.id == *id && !s.private));
+            state.active = last
+                .or_else(|| state.spaces.iter().find(|s| !s.private).map(|s| s.id))
+                .unwrap_or(state.active);
+        }
+        state.spaces.retain(|s| !s.private);
+        let public: HashSet<Id> = state.spaces.iter().map(|s| s.id).collect();
+        state.closed.retain(|tab| public.contains(&tab.space));
+        {
+            let saved = self.saved.borrow();
+            if saved.as_ref() == Some(&state) {
+                return;
+            }
+        }
+        let file = self.profile.join("spaces.json");
+        match state.save(&file) {
+            Ok(()) => *self.saved.borrow_mut() = Some(state),
+            Err(error) => eprintln!("breadweb: could not save the spaces: {error}"),
+        }
     }
 
     pub fn move_space(self: &Rc<Self>, from: usize, to: usize) {
@@ -3602,11 +3622,15 @@ impl Shell {
 
     fn delete_space(self: &Rc<Self>) {
         if let Some(id) = self.editing.take() {
-            let tabs = self.state.borrow_mut().remove_space(id);
+            let tabs = {
+                let mut state = self.state.borrow_mut();
+                let tabs = state.remove_space(id);
+                state.closed.retain(|tab| tab.space != id);
+                tabs
+            };
             for tab in tabs {
                 self.close_page(tab);
             }
-            self.closed.borrow_mut().retain(|tab| tab.space != id);
             // Its folder is still in use, so it goes at the next start.
             self.logins.borrow_mut().remove(&id);
             self.private_zooms.borrow_mut().clear();
@@ -3747,19 +3771,7 @@ impl Shell {
         drop(state);
         self.show_question(&window);
 
-        // Not put off again, as a busy page would do that for as long as it loads.
-        if self.saving.running() {
-            return from;
-        }
-        let shell = Rc::downgrade(self);
-        let soon = Duration::from_secs(1);
-        self.saving.start(TimerMode::SingleShot, soon, move || {
-            let Some(shell) = shell.upgrade() else { return };
-            let file = shell.profile.join("spaces.json");
-            if let Err(error) = shell.state.borrow().save(&file) {
-                eprintln!("breadweb: could not save the spaces: {error}");
-            }
-        });
+        self.save_spaces();
         from
     }
 }
