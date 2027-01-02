@@ -1,71 +1,21 @@
 name: release build
 
-# Builds releases, and publishes them on GitHub.
-# The publisher on the build host puts the artifact on dl.breadway.dev.
 on:
   push:
     tags: ['v*', '!v*-rc.*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version for a manual run (X.Y.Z)"
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
+  packages: read
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install native build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake libasound2-dev libatk-bridge2.0-dev \
-            libcups2-dev libegl1-mesa-dev libfontconfig1-dev libgbm-dev libglib2.0-dev \
-            libgtk-3-dev libnss3-dev libudev-dev libwayland-dev libxkbcommon-dev
-      - name: Install Rust
-        run: rustup toolchain install 1.97.1 --profile minimal
-      - name: Build and test
-        env:
-          RUSTUP_TOOLCHAIN: 1.97.1
-        run: |
-          scripts/build.sh test --workspace --locked
-          scripts/build.sh build --release --workspace --locked
-      - name: install cargo-about
-        env:
-          RUSTUP_TOOLCHAIN: 1.97.1
-        run: cargo install cargo-about --locked --version 0.9.3 --features cli
-
-      - name: generate third-party notices
-        env:
-          RUSTUP_TOOLCHAIN: 1.97.1
-        run: cargo about generate --locked --config about.toml --output-file THIRD_PARTY_NOTICES.txt about.hbs
-
-      - name: Collect the files
-        run: |
-          scripts/stage-bakery.sh dist target
-          for f in breadweb breadweb-vault; do
-            cp "target/release/$f" "dist/$f.unstripped"
-          done
-          cp "LICENSE" dist/
-          cp "THIRD_PARTY_NOTICES.txt" dist/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: breadweb-binaries
-          path: dist/
-
-  github-release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: breadweb-binaries
-          path: dist
-      - name: Publish the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" --title "breadweb $GITHUB_REF_NAME" --generate-notes dist/*
+  release:
+    uses: Breadway/ci/.github/workflows/release.yml@v5
+    with:
+      track: stable
+      version: ${{ inputs.version }}
